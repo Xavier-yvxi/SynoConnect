@@ -344,6 +344,9 @@ class ProximityService : Service() {
         }
     }
 
+    private var inboxFailedSeq: Long = -1L
+    private var inboxFailedCount: Int = 0
+
     private fun pollInterconnectInbox(host: String) {
         val after = applicationContext.lastPcInboxSeq
         val items = InterconnectClient.pollPcInbox(applicationContext, host, after)
@@ -440,7 +443,25 @@ class ProximityService : Service() {
                     SynoNotificationService.openNotificationByKey(applicationContext, item.url, item.fileName)
                 }
             }
-            if (!itemHandled) break
+            if (!itemHandled) {
+                if (inboxFailedSeq == item.seq) {
+                    inboxFailedCount++
+                } else {
+                    inboxFailedSeq = item.seq
+                    inboxFailedCount = 1
+                }
+                if (inboxFailedCount < 3) {
+                    break
+                }
+                Log.w(TAG, "Inbox item seq=${item.seq} failed $inboxFailedCount times, skipping to unblock queue")
+                val label = item.fileName ?: item.kind
+                showInboxNotification("接收电脑内容失败已跳过", "请检查存储权限或网络后重发：$label", Intent(this, MainActivity::class.java))
+                inboxFailedSeq = -1L
+                inboxFailedCount = 0
+            } else if (inboxFailedSeq == item.seq) {
+                inboxFailedSeq = -1L
+                inboxFailedCount = 0
+            }
             if (item.seq > applicationContext.lastPcInboxSeq) {
                 applicationContext.lastPcInboxSeq = item.seq
             }

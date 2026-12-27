@@ -8,6 +8,16 @@ namespace BtProximity.App;
 
 public sealed partial class MainWindow : Window
 {
+    string? _inFlightPhoneClipText;
+    Task<bool>? _inFlightPhoneClipTask;
+
+    long NextPcClipboardSeqLocked()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        _pcClipboardSeq = now > _pcClipboardSeq ? now : _pcClipboardSeq + 1;
+        return _pcClipboardSeq;
+    }
+
     void InitClipboardSync()
     {
         SwClipboardSync.IsOn = _config.ClipboardSyncEnabled;
@@ -77,20 +87,40 @@ public sealed partial class MainWindow : Window
         if (op == ClipboardSyncOp.PushAndPull && !string.IsNullOrEmpty(incomingText) && !IsSecretClipboardText(incomingText))
         {
             bool shouldApply = false;
+            Task<bool>? existingInFlight = null;
+            TaskCompletionSource<bool>? newTcs = null;
             lock (_clipboardGate)
             {
-                if (!string.Equals(incomingText, _pcClipboardText, StringComparison.Ordinal) &&
-                    !string.Equals(incomingText, _lastQueuedFromPhoneText, StringComparison.Ordinal))
+                if (string.Equals(incomingText, _inFlightPhoneClipText, StringComparison.Ordinal) &&
+                    _inFlightPhoneClipTask is { IsCompleted: false } activeTask)
+                {
+                    existingInFlight = activeTask;
+                }
+                else if (!string.Equals(incomingText, _pcClipboardText, StringComparison.Ordinal) &&
+                         !string.Equals(incomingText, _lastQueuedFromPhoneText, StringComparison.Ordinal))
                 {
                     _lastQueuedFromPhoneText = incomingText;
                     _pendingPhoneClipApplies++;
                     shouldApply = true;
+                    newTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _inFlightPhoneClipText = incomingText;
+                    _inFlightPhoneClipTask = newTcs.Task;
                 }
             }
 
-            if (shouldApply)
+            if (existingInFlight is not null)
             {
-                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                bool ok = existingInFlight.Wait(2000) && existingInFlight.Result;
+                if (!ok) return (ClipboardSyncStatus.Error, 0, null);
+                lock (_clipboardGate)
+                {
+                    return (ClipboardSyncStatus.NoChange, _pcClipboardSeq, null);
+                }
+            }
+
+            if (shouldApply && newTcs is not null)
+            {
+                var tcs = newTcs;
                 int state = 0; // 0=pending, 1=running, 2=timed out
                 int pendingReleased = 0;
                 void ReleasePendingOnce()
@@ -101,6 +131,11 @@ public sealed partial class MainWindow : Window
                         if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
                         if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
                             _lastQueuedFromPhoneText = null;
+                        if (ReferenceEquals(_inFlightPhoneClipTask, tcs.Task))
+                        {
+                            _inFlightPhoneClipTask = null;
+                            _inFlightPhoneClipText = null;
+                        }
                     }
                 }
 
@@ -121,25 +156,37 @@ public sealed partial class MainWindow : Window
                     {
                         tcs.TrySetResult(false);
                     }
+                    finally
+                    {
+                        lock (_clipboardGate)
+                        {
+                            if (ReferenceEquals(_inFlightPhoneClipTask, tcs.Task))
+                            {
+                                _inFlightPhoneClipTask = null;
+                                _inFlightPhoneClipText = null;
+                            }
+                        }
+                    }
                 });
                 if (!enqueued)
                 {
                     ReleasePendingOnce();
+                    tcs.TrySetResult(false);
                     return (ClipboardSyncStatus.Error, 0, null);
                 }
 
                 bool completed = tcs.Task.Wait(900);
                 if (!completed)
                 {
-                    // 若任务尚未开始，置为 timed out 并立即释放一次挂起计数；若已在执行则等待其真实结果返回
+                    // 若任务尚未开始，置为 timed out 并立即释放一次挂起计数；若已在执行则有界等待其完成
                     if (Interlocked.CompareExchange(ref state, 2, 0) == 1)
                     {
-                        tcs.Task.Wait();
-                        completed = true;
+                        completed = tcs.Task.Wait(2000);
                     }
                     else
                     {
                         ReleasePendingOnce();
+                        tcs.TrySetResult(false);
                     }
                 }
                 if (!completed || !tcs.Task.Result)
@@ -189,7 +236,7 @@ public sealed partial class MainWindow : Window
             {
                 _lastAppliedFromPhoneText = text;
                 _pcClipboardText = text;
-                _pcClipboardSeq = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                NextPcClipboardSeqLocked();
                 if (string.Equals(_lastQueuedFromPhoneText, text, StringComparison.Ordinal))
                     _lastQueuedFromPhoneText = null;
             }
@@ -254,7 +301,7 @@ public sealed partial class MainWindow : Window
                     else
                     {
                         _pcClipboardText = text;
-                        _pcClipboardSeq = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        NextPcClipboardSeqLocked();
                         isNewLocalCopy = true;
                     }
                 }

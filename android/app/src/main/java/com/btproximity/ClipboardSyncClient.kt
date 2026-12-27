@@ -366,12 +366,11 @@ object ClipboardSyncClient {
                 mainHandler.removeCallbacks(runnable)
                 return false
             }
-            // 已开始在主线程执行，等待其真实完成，避免「已开始写入却先报失败」
-            try {
-                latch.await()
-                finished = true
+            // 已开始在主线程执行，有界等待其完成，避免系统剪贴板卡死时无限阻塞
+            finished = try {
+                latch.await(2000L, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
-                finished = false
+                false
             }
         }
         return finished && writeOk

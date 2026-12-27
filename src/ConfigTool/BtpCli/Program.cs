@@ -27,6 +27,7 @@ switch (args.FirstOrDefault())
         try
         {
             store.Save(id, key);
+            new PairingV2Store().Delete();
             code = PairingCode.Encode(id, key);
         }
         catch (Exception ex) when (ex is ArgumentException or CryptographicException or UnauthorizedAccessException or IOException)

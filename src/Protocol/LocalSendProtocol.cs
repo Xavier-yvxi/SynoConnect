@@ -578,6 +578,11 @@ public sealed class LocalSendReceiverServer : IDisposable
                 await fs.FlushAsync(uploadCts.Token).ConfigureAwait(false);
             }
 
+            if (entry.ExpectedSize >= 0 && bytesWritten != entry.ExpectedSize)
+            {
+                throw new InvalidDataException($"Size mismatch: expected {entry.ExpectedSize}, got {bytesWritten}");
+            }
+
             if (Volatile.Read(ref entry.State) == 3 || ct.IsCancellationRequested || uploadCts.IsCancellationRequested)
             {
                 TryDeleteFile(partPath);

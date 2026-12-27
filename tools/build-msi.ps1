@@ -48,17 +48,15 @@ Get-ChildItem "$stage\app" -Directory | Where-Object {
 
 Write-Host "3/5 Staging CP, APK, docs & scripts..."
 $cpDll = "$root\src\CredentialProvider\build_release\Release\BtProximityCP.dll"
-if (-not (Test-Path $cpDll)) {
-    $cmakeCmd = Get-Command cmake -ErrorAction SilentlyContinue
-    $vcvarsTmp = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-    if ($cmakeCmd -and (Test-Path $vcvarsTmp)) {
-        Write-Host "  Building missing BtProximityCP.dll via CMake..."
-        $cpDir = "$root\src\CredentialProvider"
-        cmd /c "`"$vcvarsTmp`" && cmake -S `"$cpDir`" -B `"$cpDir\build_release`" -A x64 && cmake --build `"$cpDir\build_release`" --config Release"
-        if ($LASTEXITCODE -ne 0) { throw "CP DLL build failed" }
-    } else {
-        throw "BtProximityCP.dll not found and cmake/BuildTools unavailable: $cpDll"
-    }
+$cmakeCmd = Get-Command cmake -ErrorAction SilentlyContinue
+$vcvarsTmp = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if ($cmakeCmd -and (Test-Path $vcvarsTmp)) {
+    Write-Host "  Building BtProximityCP.dll via CMake..."
+    $cpDir = "$root\src\CredentialProvider"
+    cmd /c "`"$vcvarsTmp`" && cmake -S `"$cpDir`" -B `"$cpDir\build_release`" -A x64 && cmake --build `"$cpDir\build_release`" --config Release"
+    if ($LASTEXITCODE -ne 0) { throw "CP DLL build failed" }
+} elseif (-not (Test-Path $cpDll)) {
+    throw "BtProximityCP.dll not found and cmake/BuildTools unavailable: $cpDll"
 }
 Copy-Item $cpDll "$stage\cp\BtProximityCP.dll" -Force
 Copy-Item "$root\tools\uninstall-service.ps1" "$stage\uninstall-service.ps1" -Force

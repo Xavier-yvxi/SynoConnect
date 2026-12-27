@@ -827,31 +827,33 @@ private object KeystoreWorker {
             val curCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode.toInt() else @Suppress("DEPRECATION") pi.versionCode
             val curName = pi.versionName ?: "3.32"
             val host = resolveOrDiscoverHost(appCtx)
-            var res: InterconnectClient.AppUpdateCheckResult? = null
-            var sourceLabel = ""
+            var p2pCandidate: InterconnectClient.AppUpdateCheckResult? = null
             var fallbackP2p: InterconnectClient.AppUpdateCheckResult? = null
             if (!host.isNullOrBlank()) {
                 updateSnapshot { it.copy(updateStatusText = "正在向配对电脑 ($host) 检查更新…") }
                 val p2pRes = InterconnectClient.checkAppUpdate(appCtx, host, curCode, curName)
                 if (p2pRes.ok) {
                     if (p2pRes.hasUpdate) {
-                        res = p2pRes
-                        sourceLabel = "来自 $host"
+                        p2pCandidate = p2pRes
                     } else {
                         fallbackP2p = p2pRes
                     }
                 }
             }
-            if (res == null) {
-                updateSnapshot { it.copy(updateStatusText = "正在从 GitHub Release 检查更新…") }
-                val ghRes = InterconnectClient.checkGitHubAppUpdate(curName)
-                if (ghRes.ok || fallbackP2p == null) {
-                    res = ghRes
-                    sourceLabel = "来自 GitHub"
-                } else {
-                    res = fallbackP2p
-                    sourceLabel = "来自 $host"
-                }
+            updateSnapshot { it.copy(updateStatusText = "正在从 GitHub Release 检查更新…") }
+            val ghRes = InterconnectClient.checkGitHubAppUpdate(curName)
+            val useGhOverP2p = ghRes.ok && ghRes.hasUpdate && (
+                p2pCandidate == null ||
+                    InterconnectClient.compareVersionNames(ghRes.versionName, p2pCandidate.versionName) > 0 ||
+                    (InterconnectClient.compareVersionNames(ghRes.versionName, p2pCandidate.versionName) == 0 &&
+                        ghRes.versionCode > p2pCandidate.versionCode)
+                )
+            val (res, sourceLabel) = when {
+                useGhOverP2p -> ghRes to "来自 GitHub"
+                p2pCandidate != null -> p2pCandidate to "来自 $host"
+                ghRes.ok -> ghRes to "来自 GitHub"
+                fallbackP2p != null -> fallbackP2p to "来自 $host"
+                else -> ghRes to "来自 GitHub"
             }
             if (!res.ok) {
                 val msg = res.message ?: "检查更新失败"

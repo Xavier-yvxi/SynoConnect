@@ -38,8 +38,8 @@ android {
         release {
             isMinifyEnabled = false
             val relCfg = signingConfigs.getByName("release")
-            if (cfgProp("BTP_REQUIRE_RELEASE_SIGNING") == "1" && relCfg.storeFile == null) {
-                throw org.gradle.api.GradleException("Release signing keystore is required when BTP_REQUIRE_RELEASE_SIGNING=1.")
+            if (relCfg.storeFile == null && cfgProp("BTP_ALLOW_DEBUG_RELEASE_SIGNING") != "1") {
+                throw org.gradle.api.GradleException("Release signing keystore is required (set BTP_KEYSTORE_PATH or BTP_ALLOW_DEBUG_RELEASE_SIGNING=1).")
             }
             signingConfig = if (relCfg.storeFile != null) relCfg else signingConfigs.getByName("debug")
         }

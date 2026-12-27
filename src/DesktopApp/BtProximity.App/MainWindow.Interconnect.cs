@@ -662,7 +662,7 @@ public sealed partial class MainWindow : Window
                         }
                         peerLabel = !string.IsNullOrWhiteSpace(devName) ? $"{devName} ({req.RemoteIp})" : req.RemoteIp;
                     }
-                    var doneMsg = $"传输完成：{peerLabel} 已接收 {file.FileName} ({file.FileSize / 1024.0:0.#} KB)";
+                    var doneMsg = $"已发送全部数据至 {peerLabel}：{file.FileName} ({file.FileSize / 1024.0:0.#} KB)，等待手机保存确认";
                     AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {doneMsg}");
                     DispatcherQueue.TryEnqueue(() =>
                     {
@@ -1472,14 +1472,13 @@ public sealed partial class MainWindow : Window
         lock (_interconnectGate)
         {
             PrunePendingPcFilesLocked(now);
-            while (_pendingPcFiles.Count >= 50)
+            if (_pendingPcFiles.Count >= 50)
             {
-                var oldestKey = _pendingPcFiles.OrderBy(kv => kv.Value.AddedAt).First().Key;
-                if (_pendingPcFiles.Remove(oldestKey, out var evicted))
-                {
-                    CleanupTempZipLocked(evicted.TempCleanupPath);
-                    AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] 待发队列已满(50)，已移除最早待发项: {evicted.FileName}");
-                }
+                CleanupTempZipLocked(isTempZip ? filePath : null);
+                AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] 待发队列已满(50)，未加入: {fileName}");
+                SetTransferProgress(false, 0, "待发队列已满（50 项），请等待手机接收后再试");
+                ShowInfoBar(statusBar, false, "待发队列已满（50 项），请等待手机接收后再试");
+                return (false, fileName, 0);
             }
             _pendingPcFiles[fileId] = new PendingPcFileEntry(
                 fileName,

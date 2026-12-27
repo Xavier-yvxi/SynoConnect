@@ -736,6 +736,8 @@ object InterconnectClient {
         }
     }
 
+    fun compareVersionNames(a: String, b: String): Int = compareDotVersion(a, b)
+
     private fun compareDotVersion(a: String, b: String): Int {
         val pa = a.trim().trimStart('v', 'V').split('.').map { it.toIntOrNull() ?: 0 }
         val pb = b.trim().trimStart('v', 'V').split('.').map { it.toIntOrNull() ?: 0 }
