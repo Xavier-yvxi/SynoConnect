@@ -406,7 +406,8 @@ public static partial class SystemBridge
         try
         {
             new CredentialStore().Delete();
-            return (true, "已清除本机保存的自动解锁凭据");
+            LsaCredentialStore.Delete();
+            return (true, "已清除本机保存的自动解锁凭据（DPAPI 与 LSA）");
         }
         catch (Exception ex)
         {

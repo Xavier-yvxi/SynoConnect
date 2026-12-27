@@ -156,7 +156,18 @@ internal class MirrorFrameQueue(
     fun offer(f: Frame, nowMs: Long): OfferResult = synchronized(lock) {
         if (closed) return NONE
         val result = when (f.kind) {
-            MirrorKinds.STATUS, MirrorKinds.H264 -> {
+            MirrorKinds.STATUS -> {
+                add(f)
+                NONE
+            }
+            MirrorKinds.H264 -> {
+                while (q.size >= 60) {
+                    val idx = q.indexOfFirst { it.kind != MirrorKinds.STATUS }
+                    if (idx < 0) break
+                    val removed = q.removeAt(idx)
+                    queuedBytes = (queuedBytes - removed.length).coerceAtLeast(0L)
+                    droppedFrames++
+                }
                 add(f)
                 NONE
             }

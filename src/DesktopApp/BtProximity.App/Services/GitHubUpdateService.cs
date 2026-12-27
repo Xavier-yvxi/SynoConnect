@@ -20,7 +20,7 @@ public sealed record GitHubUpdateInfo(
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.6.97";
+    public const string CurrentVersion = "0.6.98";
     const string LatestReleaseApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest";
 
     static readonly HttpClient Http = CreateClient();
@@ -125,8 +125,22 @@ public static class GitHubUpdateService
             var langSuffix = AppLoc.IsEnglish ? "en-US" : "zh-CN";
             var msiName = $"SynoConnect-{cleanTag}-{langSuffix}.msi";
             var dlUrl = $"https://github.com/Xavier-yvxi/SynoConnect/releases/download/{tag}/{msiName}";
+            string? expectedSha = null;
+            try
+            {
+                using var assetsResp = await webClient.GetAsync($"https://github.com/Xavier-yvxi/SynoConnect/releases/expanded_assets/{Uri.EscapeDataString(tag)}", ct).ConfigureAwait(false);
+                if (assetsResp.IsSuccessStatusCode)
+                {
+                    var html = await assetsResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    var m = System.Text.RegularExpressions.Regex.Match(
+                        html,
+                        System.Text.RegularExpressions.Regex.Escape(msiName) + @"[\s\S]{0,600}?sha256:([0-9a-fA-F]{64})");
+                    if (m.Success) expectedSha = m.Groups[1].Value.ToLowerInvariant();
+                }
+            }
+            catch { }
             bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion);
-            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, null, msiName, dlUrl, null, loc, null);
+            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, null, msiName, dlUrl, expectedSha, loc, null);
         }
         catch
         {

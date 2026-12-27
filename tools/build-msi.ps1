@@ -47,7 +47,20 @@ Get-ChildItem "$stage\app" -Directory | Where-Object {
 } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host "3/5 Staging CP, APK, docs & scripts..."
-Copy-Item "$root\src\CredentialProvider\build_release\Release\BtProximityCP.dll" "$stage\cp\BtProximityCP.dll" -Force
+$cpDll = "$root\src\CredentialProvider\build_release\Release\BtProximityCP.dll"
+if (-not (Test-Path $cpDll)) {
+    $cmakeCmd = Get-Command cmake -ErrorAction SilentlyContinue
+    $vcvarsTmp = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+    if ($cmakeCmd -and (Test-Path $vcvarsTmp)) {
+        Write-Host "  Building missing BtProximityCP.dll via CMake..."
+        $cpDir = "$root\src\CredentialProvider"
+        cmd /c "`"$vcvarsTmp`" && cmake -S `"$cpDir`" -B `"$cpDir\build_release`" -A x64 && cmake --build `"$cpDir\build_release`" --config Release"
+        if ($LASTEXITCODE -ne 0) { throw "CP DLL build failed" }
+    } else {
+        throw "BtProximityCP.dll not found and cmake/BuildTools unavailable: $cpDll"
+    }
+}
+Copy-Item $cpDll "$stage\cp\BtProximityCP.dll" -Force
 Copy-Item "$root\tools\uninstall-service.ps1" "$stage\uninstall-service.ps1" -Force
 if (Test-Path "C:\Program Files\BtProximity\使用说明.md") {
     Copy-Item "C:\Program Files\BtProximity\使用说明.md" "$stage\使用说明.md" -Force
@@ -90,8 +103,8 @@ if ($LASTEXITCODE -ne 0) { throw "cl InstallerAction.cpp failed" }
 
 Write-Host "5/5 Building single-language MSIs (zh-CN & en-US)..."
 $productCode = "{" + ([guid]::NewGuid().ToString().ToUpper()) + "}"
-$msiZh = "$root\SynoConnect-0.6.97-zh-CN.msi"
-$msiEn = "$root\SynoConnect-0.6.97-en-US.msi"
+$msiZh = "$root\SynoConnect-0.6.98-zh-CN.msi"
+$msiEn = "$root\SynoConnect-0.6.98-en-US.msi"
 
 wix build "$root\src\Installer\BtProximity.wxs" `
     -arch x64 `

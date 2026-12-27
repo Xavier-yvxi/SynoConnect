@@ -61,7 +61,8 @@ switch (args.FirstOrDefault())
         try
         {
             store.Delete();
-            Console.WriteLine("已删除配对。手机端也请点\"取消配对\"。");
+            new PairingV2Store().Delete();
+            Console.WriteLine("已删除配对（v1 与 v2 公钥）。手机端也请点\"取消配对\"。");
             return 0;
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)

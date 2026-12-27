@@ -1,8 +1,17 @@
-﻿plugins {
+﻿import java.util.Properties
+
+plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun cfgProp(name: String): String? =
+    System.getenv(name)?.takeIf { it.isNotBlank() } ?: localProps.getProperty(name)?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.btproximity"
@@ -11,13 +20,25 @@ android {
         applicationId = "com.btproximity"
         minSdk = 26
         targetSdk = 35
-        versionCode = 52
-        versionName = "3.34"
+        versionCode = 53
+        versionName = "3.35"
+    }
+    signingConfigs {
+        create("release") {
+            val ksPath = cfgProp("BTP_KEYSTORE_PATH")
+            if (ksPath != null && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storePassword = cfgProp("BTP_KEYSTORE_PASSWORD")
+                keyAlias = cfgProp("BTP_KEY_ALIAS")
+                keyPassword = cfgProp("BTP_KEY_PASSWORD")
+            }
+        }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            val relCfg = signingConfigs.getByName("release")
+            signingConfig = if (relCfg.storeFile != null) relCfg else signingConfigs.getByName("debug")
         }
     }
     buildFeatures {

@@ -136,6 +136,7 @@ public sealed partial class MainWindow : Window
             {
                 _lastAppliedFromPhoneText = text;
                 _pcClipboardText = text;
+                _pcClipboardSeq = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 if (string.Equals(_lastQueuedFromPhoneText, text, StringComparison.Ordinal))
                     _lastQueuedFromPhoneText = null;
             }

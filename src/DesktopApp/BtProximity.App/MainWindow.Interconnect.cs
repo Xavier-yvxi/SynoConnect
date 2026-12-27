@@ -644,15 +644,9 @@ public sealed partial class MainWindow : Window
                     lock (_interconnectGate)
                     {
                         var now = DateTimeOffset.UtcNow;
-                        if (!string.IsNullOrEmpty(file.TargetIp))
+                        if (_pendingPcFiles.ContainsKey(d.FileId))
                         {
-                            if (_pendingPcFiles.Remove(d.FileId, out var removed))
-                            {
-                                CleanupTempZipLocked(removed.TempCleanupPath);
-                            }
-                        }
-                        else if (_pendingPcFiles.ContainsKey(d.FileId))
-                        {
+                            // 保留 1 分钟宽限窗口再清理，防止末块发出后手机写盘失败重试时找不到文件
                             _pendingPcFiles[d.FileId] = file with { AddedAt = now.AddMinutes(-14) };
                         }
                     }
@@ -1478,12 +1472,13 @@ public sealed partial class MainWindow : Window
         lock (_interconnectGate)
         {
             PrunePendingPcFilesLocked(now);
-            while (_pendingPcFiles.Count >= 5)
+            while (_pendingPcFiles.Count >= 20)
             {
                 var oldestKey = _pendingPcFiles.OrderBy(kv => kv.Value.AddedAt).First().Key;
                 if (_pendingPcFiles.Remove(oldestKey, out var evicted))
                 {
                     CleanupTempZipLocked(evicted.TempCleanupPath);
+                    AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] 待发队列已满(20)，已移除最早待发项: {evicted.FileName}");
                 }
             }
             _pendingPcFiles[fileId] = new PendingPcFileEntry(

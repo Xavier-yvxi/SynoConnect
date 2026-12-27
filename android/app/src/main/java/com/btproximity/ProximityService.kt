@@ -340,9 +340,7 @@ class ProximityService : Service() {
         val items = InterconnectClient.pollPcInbox(applicationContext, host, after)
         if (items.isEmpty()) return
         for (item in items) {
-            if (item.seq > applicationContext.lastPcInboxSeq) {
-                applicationContext.lastPcInboxSeq = item.seq
-            }
+            var itemHandled = true
             when (item.kind) {
                 "url" -> {
                     val u = item.url ?: continue
@@ -362,36 +360,46 @@ class ProximityService : Service() {
                     startFindPhoneRing()
                 }
                 "file" -> {
-                    val fid = item.fileId ?: continue
-                    val tmpDir = java.io.File(cacheDir, "inbox_dl").apply { mkdirs() }
-                    val labelName = item.fileName ?: "文件"
-                    var lastProgTick = 0L
-                    val showProg = item.fileSize > 2 * 1024 * 1024L
-                    if (showProg) updateDownloadProgressNotification(labelName, 0L, item.fileSize)
-                    val downloaded = try {
-                        InterconnectClient.downloadPcFileToFile(applicationContext, host, fid, tmpDir) { recv, total ->
-                            if (showProg) {
-                                val now = android.os.SystemClock.elapsedRealtime()
-                                if (now - lastProgTick >= 800L) {
-                                    lastProgTick = now
-                                    updateDownloadProgressNotification(labelName, recv, total)
+                    val fid = item.fileId
+                    if (fid == null) {
+                        itemHandled = false
+                    } else {
+                        val tmpDir = java.io.File(cacheDir, "inbox_dl").apply { mkdirs() }
+                        val labelName = item.fileName ?: "文件"
+                        var lastProgTick = 0L
+                        val showProg = item.fileSize > 2 * 1024 * 1024L
+                        if (showProg) updateDownloadProgressNotification(labelName, 0L, item.fileSize)
+                        val downloaded = try {
+                            InterconnectClient.downloadPcFileToFile(applicationContext, host, fid, tmpDir) { recv, total ->
+                                if (showProg) {
+                                    val now = android.os.SystemClock.elapsedRealtime()
+                                    if (now - lastProgTick >= 800L) {
+                                        lastProgTick = now
+                                        updateDownloadProgressNotification(labelName, recv, total)
+                                    }
                                 }
                             }
+                        } finally {
+                            if (showProg) cancelDownloadProgressNotification()
                         }
-                    } finally {
-                        if (showProg) cancelDownloadProgressNotification()
-                    } ?: continue
-                    val savedName = try {
-                        saveDownloadedFile(downloaded.first, downloaded.second)
-                    } finally {
-                        downloaded.second.delete()
-                    }
-                    if (savedName != null) {
-                        val tapIntent = Intent(this, MainActivity::class.java).apply {
-                            action = ACTION_OPEN_DOWNLOADS_DIR
-                            putExtra(EXTRA_SAVED_FILE_NAME, savedName)
+                        if (downloaded == null) {
+                            itemHandled = false
+                        } else {
+                            val savedName = try {
+                                saveDownloadedFile(downloaded.first, downloaded.second)
+                            } finally {
+                                downloaded.second.delete()
+                            }
+                            if (savedName != null) {
+                                val tapIntent = Intent(this, MainActivity::class.java).apply {
+                                    action = ACTION_OPEN_DOWNLOADS_DIR
+                                    putExtra(EXTRA_SAVED_FILE_NAME, savedName)
+                                }
+                                showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
+                            } else {
+                                itemHandled = false
+                            }
                         }
-                        showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
                     }
                 }
                 "mirror_start" -> {
@@ -410,6 +418,10 @@ class ProximityService : Service() {
                     }
                     SynoNotificationService.openNotificationByKey(applicationContext, item.url, item.fileName)
                 }
+            }
+            if (!itemHandled) break
+            if (item.seq > applicationContext.lastPcInboxSeq) {
+                applicationContext.lastPcInboxSeq = item.seq
             }
         }
     }

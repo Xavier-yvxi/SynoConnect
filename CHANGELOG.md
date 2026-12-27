@@ -4,6 +4,17 @@ All notable changes to **SynoConnect (BtProximity)** are documented in this file
 
 ---
 
+## [v0.6.98] / Android v3.35 (2026-12-27)
+
+### Bug Fixes & Hardening
+- **安全与解绑完整清理**：桌面端清除解锁凭据时同步删除 DPAPI 与 LSA Secrets（`LsaCredentialStore.Delete`）；`btp unpair` 同步删除 v2 硬件公钥（`PairingV2Store.Delete`）。
+- **Android 正式 Release 签名**：支持通过独立 keystore 签发 Release APK，不再依赖调试签名导致跨构建机无法覆盖安装。
+- **更新器限流兜底增强 SHA256 校验**：Windows 端在 GitHub API 限流兜底路径中自动解析 `expanded_assets` 的 `sha256` 摘要，保持强制完整性校验；更新弹窗支持内置进度条与取消下载。
+- **文件互传与多设备剪贴板可靠性**：扩大 PC 待发文件队列上限至 20 并增加末块 1 分钟重试宽限；Android 仅在文件下载并保存成功后推进 `lastPcInboxSeq`；手机写入 PC 剪贴板后同步递增 `_pcClipboardSeq` 以广播给其余已配对手机；`MirrorPipeline` 为 H.264 兜底队列增加 60 帧上限。
+- **界面与打包完善**：新增 PC/Android「关于」页面与高清应用图标；切回纯中文/纯英文原生 `.msi` 安装包；`build-msi.ps1` 支持自动通过 CMake 编译缺失的 `BtProximityCP.dll`。
+
+---
+
 ## [v0.6.97] / Android v3.34 (2026-12-27)
 
 ### Highlights
