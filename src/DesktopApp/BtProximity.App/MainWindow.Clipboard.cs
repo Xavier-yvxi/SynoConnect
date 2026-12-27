@@ -8,9 +8,11 @@ namespace BtProximity.App;
 
 public sealed partial class MainWindow : Window
 {
-    readonly Dictionary<string, Task<bool>> _inFlightPhoneClipTasks = new(StringComparer.Ordinal);
+    string? _latestInFlightClipText;
+    Task<bool>? _latestInFlightClipTask;
     long _nextPhoneClipOpId;
     long _latestPhoneClipOpId;
+    bool _clipboardSeqWriteWarned;
 
     static string ClipboardSeqFilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -39,9 +41,18 @@ public sealed partial class MainWindow : Window
         {
             var dir = Path.GetDirectoryName(ClipboardSeqFilePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(ClipboardSeqFilePath, _pcClipboardSeq.ToString());
+            var tmp = ClipboardSeqFilePath + ".tmp";
+            File.WriteAllText(tmp, _pcClipboardSeq.ToString());
+            File.Move(tmp, ClipboardSeqFilePath, overwrite: true);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            if (!_clipboardSeqWriteWarned)
+            {
+                _clipboardSeqWriteWarned = true;
+                AppendClipboardHistory($"[警告] 剪贴板序号持久化失败: {ex.Message}");
+            }
+        }
         return _pcClipboardSeq;
     }
 
@@ -118,9 +129,11 @@ public sealed partial class MainWindow : Window
             Task<bool>? existingInFlight = null;
             TaskCompletionSource<bool>? newTcs = null;
             long opId = 0;
+            long prevLatestOpId = 0;
             lock (_clipboardGate)
             {
-                if (_inFlightPhoneClipTasks.TryGetValue(incomingText, out var activeTask) && !activeTask.IsCompleted)
+                if (string.Equals(incomingText, _latestInFlightClipText, StringComparison.Ordinal) &&
+                    _latestInFlightClipTask is { IsCompleted: false } activeTask)
                 {
                     existingInFlight = activeTask;
                 }
@@ -131,15 +144,16 @@ public sealed partial class MainWindow : Window
                     _pendingPhoneClipApplies++;
                     shouldApply = true;
                     newTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    _inFlightPhoneClipTasks[incomingText] = newTcs.Task;
+                    _latestInFlightClipText = incomingText;
+                    _latestInFlightClipTask = newTcs.Task;
                     opId = Interlocked.Increment(ref _nextPhoneClipOpId);
-                    Volatile.Write(ref _latestPhoneClipOpId, opId);
+                    prevLatestOpId = Volatile.Read(ref _latestPhoneClipOpId);
                 }
             }
 
             if (existingInFlight is not null)
             {
-                bool ok = existingInFlight.Wait(2000) && existingInFlight.Result;
+                bool ok = existingInFlight.Wait(5000) && existingInFlight.Result;
                 if (!ok) return (ClipboardSyncStatus.Error, 0, null);
                 lock (_clipboardGate)
                 {
@@ -160,11 +174,16 @@ public sealed partial class MainWindow : Window
                         if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
                         if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
                             _lastQueuedFromPhoneText = null;
-                        if (_inFlightPhoneClipTasks.TryGetValue(incomingText, out var cur) && ReferenceEquals(cur, tcs.Task))
-                            _inFlightPhoneClipTasks.Remove(incomingText);
+                        if (ReferenceEquals(_latestInFlightClipTask, tcs.Task))
+                        {
+                            _latestInFlightClipTask = null;
+                            _latestInFlightClipText = null;
+                        }
                     }
                 }
 
+                // 先发布 opId 再入队；若入队失败则立即回滚为之前的 opId，避免作废已排队的旧请求
+                Volatile.Write(ref _latestPhoneClipOpId, opId);
                 bool enqueued = DispatcherQueue.TryEnqueue(() =>
                 {
                     if (Interlocked.CompareExchange(ref state, 1, 0) != 0)
@@ -186,13 +205,17 @@ public sealed partial class MainWindow : Window
                     {
                         lock (_clipboardGate)
                         {
-                            if (_inFlightPhoneClipTasks.TryGetValue(incomingText, out var cur) && ReferenceEquals(cur, tcs.Task))
-                                _inFlightPhoneClipTasks.Remove(incomingText);
+                            if (ReferenceEquals(_latestInFlightClipTask, tcs.Task))
+                            {
+                                _latestInFlightClipTask = null;
+                                _latestInFlightClipText = null;
+                            }
                         }
                     }
                 });
                 if (!enqueued)
                 {
+                    Interlocked.CompareExchange(ref _latestPhoneClipOpId, prevLatestOpId, opId);
                     ReleasePendingOnce();
                     tcs.TrySetResult(false);
                     return (ClipboardSyncStatus.Error, 0, null);
@@ -201,13 +224,14 @@ public sealed partial class MainWindow : Window
                 bool completed = tcs.Task.Wait(900);
                 if (!completed)
                 {
-                    // 若任务尚未开始，置为 timed out 并立即释放一次挂起计数；若已在执行则有界等待其完成
+                    // 若任务尚未开始，置为 timed out 并立即释放一次挂起计数；若已在执行则等待其真实结果（上限 5s）
                     if (Interlocked.CompareExchange(ref state, 2, 0) == 1)
                     {
-                        completed = tcs.Task.Wait(2000);
+                        completed = tcs.Task.Wait(5000);
                     }
                     else
                     {
+                        Interlocked.CompareExchange(ref _latestPhoneClipOpId, prevLatestOpId, opId);
                         ReleasePendingOnce();
                         tcs.TrySetResult(false);
                     }

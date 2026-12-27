@@ -1,5 +1,6 @@
 ﻿param(
-    [switch]$BundleApk
+    [switch]$BundleApk,
+    [switch]$AllowPrebuiltCp
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,17 +57,17 @@ if (Test-Path $vcvarsTmp) {
     cmd /c "`"$vcvarsTmp`" && cmake -S `"$cpDir`" -B `"$cpBuild`" -A x64 && cmake --build `"$cpBuild`" --config Release"
     if ($LASTEXITCODE -ne 0) { throw "CP DLL build failed" }
     $cpDll = "$cpBuild\Release\BtProximityCP.dll"
-} elseif (Test-Path $cpDll) {
+} elseif ($AllowPrebuiltCp -and (Test-Path $cpDll)) {
     $dllTime = (Get-Item $cpDll).LastWriteTimeUtc
     $newestSrc = Get-ChildItem "$root\src\CredentialProvider" -Recurse -File -Include *.cpp,*.h,*.hpp,CMakeLists.txt,*.def |
         Where-Object { $_.FullName -notmatch '\\build(_release)?\\' } |
         Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     if ($newestSrc -and $newestSrc.LastWriteTimeUtc -gt $dllTime) {
-        throw "Prebuilt BtProximityCP.dll is older than $($newestSrc.Name) and cmake/vcvars64.bat is unavailable."
+        throw "Prebuilt BtProximityCP.dll is older than $($newestSrc.Name)."
     }
-    Write-Host "  Using up-to-date prebuilt BtProximityCP.dll ($cpDll)"
+    Write-Host "  Using verified prebuilt BtProximityCP.dll ($cpDll)"
 } else {
-    throw "BtProximityCP.dll not found and cmake/BuildTools unavailable: $cpDll"
+    throw "Cannot build BtProximityCP.dll: vcvars64.bat not found (pass -AllowPrebuiltCp to use an existing DLL)."
 }
 Copy-Item $cpDll "$stage\cp\BtProximityCP.dll" -Force
 Copy-Item "$root\tools\uninstall-service.ps1" "$stage\uninstall-service.ps1" -Force

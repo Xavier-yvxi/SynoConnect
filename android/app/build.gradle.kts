@@ -42,9 +42,11 @@ android {
         }
     }
     gradle.taskGraph.whenReady {
-        val buildingRelease = allTasks.any { it.name.contains("Release", ignoreCase = true) }
+        val packagingRelease = allTasks.any {
+            it.name in setOf("packageRelease", "bundleRelease", "assembleRelease")
+        }
         val relCfg = signingConfigs.getByName("release")
-        if (buildingRelease && relCfg.storeFile == null && cfgProp("BTP_ALLOW_DEBUG_RELEASE_SIGNING") != "1") {
+        if (packagingRelease && relCfg.storeFile == null && cfgProp("BTP_ALLOW_DEBUG_RELEASE_SIGNING") != "1") {
             throw org.gradle.api.GradleException("Release signing keystore is required (set BTP_KEYSTORE_PATH or BTP_ALLOW_DEBUG_RELEASE_SIGNING=1).")
         }
     }

@@ -711,10 +711,27 @@ object InterconnectClient {
                 ?: return null
             val relPath = m.groupValues[1]
             val apkVer = m.groupValues[2]
-            val hasNew = compareDotVersion(apkVer, currentName) > 0
+            var parsedCode = 0
+            try {
+                val tagConn = (java.net.URL("https://github.com/Xavier-yvxi/SynoConnect/releases/tag/$tag").openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    setRequestProperty("User-Agent", "SynoConnect-Android/$currentName")
+                }
+                if (tagConn.responseCode in 200..299) {
+                    val tagHtml = tagConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    parsedCode = Regex("""versionCode[:\s`<>/a-zA-Z"]*?(\d+)""", RegexOption.IGNORE_CASE)
+                        .find(tagHtml)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                }
+            } catch (_: Exception) {
+            }
+            val cmp = compareDotVersion(apkVer, currentName)
+            val hasNew = cmp > 0 || (cmp == 0 && parsedCode > currentCode)
             AppUpdateCheckResult(
                 ok = true,
                 hasUpdate = hasNew,
+                versionCode = parsedCode,
                 versionName = apkVer,
                 message = if (hasNew) "GitHub 发现新版本 v$apkVer" else "当前已是最新版本 ($currentName)",
                 downloadUrl = "https://github.com$relPath"

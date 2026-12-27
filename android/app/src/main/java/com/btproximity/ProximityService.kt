@@ -350,9 +350,80 @@ class ProximityService : Service() {
         var attempts: Int,
     )
 
+    private data class PendingFileAck(
+        val fileId: String,
+        val ok: Boolean,
+        val savedName: String?,
+        val error: String?,
+    )
+
     private var inboxFailedSeq: Long = -1L
     private var inboxFailedCount: Int = 0
     private val deferredInboxItems = LinkedHashMap<Long, DeferredInboxEntry>()
+    private var deferredLoaded = false
+    private val pendingFileAcks = LinkedHashMap<String, PendingFileAck>()
+
+    private fun ensureDeferredLoaded() {
+        if (deferredLoaded) return
+        deferredLoaded = true
+        try {
+            val raw = getSharedPreferences("btp_inbox_retry", MODE_PRIVATE).getString("items", null) ?: return
+            val arr = org.json.JSONArray(raw)
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val seq = o.optLong("seq", -1L)
+                val fid = o.optString("fileId", "").takeIf { it.isNotBlank() } ?: continue
+                val item = PcInboxItem(
+                    seq = seq,
+                    kind = "file",
+                    url = null,
+                    fileId = fid,
+                    fileName = o.optString("fileName", "").takeIf { it.isNotBlank() },
+                    fileSize = o.optLong("fileSize", 0L),
+                )
+                deferredInboxItems[seq] = DeferredInboxEntry(item, nowMs, o.optInt("attempts", 1))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun persistDeferredItems() {
+        try {
+            val arr = org.json.JSONArray()
+            for (d in deferredInboxItems.values) {
+                arr.put(
+                    org.json.JSONObject()
+                        .put("seq", d.item.seq)
+                        .put("fileId", d.item.fileId)
+                        .put("fileName", d.item.fileName ?: "")
+                        .put("fileSize", d.item.fileSize)
+                        .put("attempts", d.attempts)
+                )
+            }
+            getSharedPreferences("btp_inbox_retry", MODE_PRIVATE)
+                .edit()
+                .putString("items", arr.toString())
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun sendOrQueueFileAck(host: String, ack: PendingFileAck) {
+        val sent = InterconnectClient.ackPcFileSaved(
+            applicationContext,
+            host,
+            ack.fileId,
+            ack.ok,
+            ack.savedName,
+            ack.error,
+        )
+        if (sent) {
+            pendingFileAcks.remove(ack.fileId)
+        } else {
+            pendingFileAcks[ack.fileId] = ack
+        }
+    }
 
     private fun handleInboxFileItem(host: String, item: PcInboxItem): Boolean {
         val fid = item.fileId ?: run {
@@ -395,7 +466,7 @@ class ProximityService : Service() {
                         file.delete()
                     }
                     if (savedName != null) {
-                        InterconnectClient.ackPcFileSaved(applicationContext, host, fid, true, savedName)
+                        sendOrQueueFileAck(host, PendingFileAck(fid, true, savedName, null))
                         val tapIntent = Intent(this, MainActivity::class.java).apply {
                             action = ACTION_OPEN_DOWNLOADS_DIR
                             putExtra(EXTRA_SAVED_FILE_NAME, savedName)
@@ -403,7 +474,7 @@ class ProximityService : Service() {
                         showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
                         true
                     } else {
-                        InterconnectClient.ackPcFileSaved(applicationContext, host, fid, false, fname, "手机端写入下载目录失败")
+                        sendOrQueueFileAck(host, PendingFileAck(fid, false, fname, "手机端写入下载目录失败"))
                         false
                     }
                 }
@@ -412,17 +483,29 @@ class ProximityService : Service() {
     }
 
     private fun pollInterconnectInbox(host: String) {
+        ensureDeferredLoaded()
+        if (pendingFileAcks.isNotEmpty()) {
+            val ackList = pendingFileAcks.values.toList()
+            for (ack in ackList) {
+                sendOrQueueFileAck(host, ack)
+            }
+        }
+
         val nowMs = android.os.SystemClock.elapsedRealtime()
         if (deferredInboxItems.isNotEmpty()) {
             val due = deferredInboxItems.values.filter { it.nextRetryMs <= nowMs }.take(2)
+            var changed = false
             for (d in due) {
                 if (handleInboxFileItem(host, d.item)) {
                     deferredInboxItems.remove(d.item.seq)
+                    changed = true
                 } else {
                     d.attempts++
                     d.nextRetryMs = nowMs + 30_000L
+                    changed = true
                 }
             }
+            if (changed) persistDeferredItems()
         }
 
         val after = applicationContext.lastPcInboxSeq
@@ -478,13 +561,10 @@ class ProximityService : Service() {
                 if (inboxFailedCount < 3) {
                     break
                 }
-                Log.w(TAG, "Inbox item seq=${item.seq} failed $inboxFailedCount times, deferring for retry to unblock queue")
+                Log.w(TAG, "Inbox item seq=${item.seq} failed $inboxFailedCount times, deferring for persistent retry to unblock queue")
                 if (item.kind == "file" && !deferredInboxItems.containsKey(item.seq)) {
-                    if (deferredInboxItems.size >= 10) {
-                        val oldestKey = deferredInboxItems.keys.firstOrNull()
-                        if (oldestKey != null) deferredInboxItems.remove(oldestKey)
-                    }
                     deferredInboxItems[item.seq] = DeferredInboxEntry(item, nowMs + 30_000L, inboxFailedCount)
+                    persistDeferredItems()
                 }
                 val label = item.fileName ?: item.kind
                 showInboxNotification("接收电脑内容暂缓重试", "请检查存储权限或网络，稍后将自动重试：$label", Intent(this, MainActivity::class.java))

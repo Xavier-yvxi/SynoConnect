@@ -108,6 +108,8 @@ public sealed partial class MainWindow : Window
         try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
     }
 
+    readonly Dictionary<string, HashSet<string>> _ackedPcFileIps = new(StringComparer.Ordinal);
+
     void PrunePendingPcFilesLocked(DateTimeOffset now)
     {
         var expired = _pendingPcFiles
@@ -116,6 +118,7 @@ public sealed partial class MainWindow : Window
             .ToList();
         foreach (var k in expired)
         {
+            _ackedPcFileIps.Remove(k);
             if (_pendingPcFiles.Remove(k, out var oldFile))
             {
                 CleanupTempZipLocked(oldFile.TempCleanupPath);
@@ -568,23 +571,36 @@ public sealed partial class MainWindow : Window
                     return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
 
                 PendingPcFileEntry? entry = null;
-                string peerLabel = string.IsNullOrWhiteSpace(req.RemoteIp) ? "手机" : req.RemoteIp;
+                string remoteIp = req.RemoteIp ?? "";
+                string peerLabel = string.IsNullOrWhiteSpace(remoteIp) ? "手机" : remoteIp;
                 lock (_interconnectGate)
                 {
-                    if (ack.Ok)
+                    _pendingPcFiles.TryGetValue(ack.FileId, out entry);
+                    if (ack.Ok && entry is not null)
                     {
-                        if (_pendingPcFiles.Remove(ack.FileId, out entry))
-                            CleanupTempZipLocked(entry.TempCleanupPath);
+                        bool shouldRemove = !string.IsNullOrWhiteSpace(entry.TargetIp);
+                        if (!shouldRemove)
+                        {
+                            if (!_ackedPcFileIps.TryGetValue(ack.FileId, out var ackedSet))
+                            {
+                                ackedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                _ackedPcFileIps[ack.FileId] = ackedSet;
+                            }
+                            if (!string.IsNullOrWhiteSpace(remoteIp)) ackedSet.Add(remoteIp);
+                            shouldRemove = _onlinePhones.Count <= 1 ||
+                                           _onlinePhones.Keys.All(ip => ackedSet.Contains(ip));
+                        }
+                        if (shouldRemove && _pendingPcFiles.Remove(ack.FileId, out var removed))
+                        {
+                            _ackedPcFileIps.Remove(ack.FileId);
+                            CleanupTempZipLocked(removed.TempCleanupPath);
+                        }
                     }
-                    else
-                    {
-                        _pendingPcFiles.TryGetValue(ack.FileId, out entry);
-                    }
-                    if (!string.IsNullOrWhiteSpace(req.RemoteIp) &&
-                        _onlinePhones.TryGetValue(req.RemoteIp, out var onlineInfo) &&
+                    if (!string.IsNullOrWhiteSpace(remoteIp) &&
+                        _onlinePhones.TryGetValue(remoteIp, out var onlineInfo) &&
                         !string.IsNullOrWhiteSpace(onlineInfo.DeviceName))
                     {
-                        peerLabel = $"{onlineInfo.DeviceName} ({req.RemoteIp})";
+                        peerLabel = $"{onlineInfo.DeviceName} ({remoteIp})";
                     }
                 }
                 var label = ack.SavedName ?? entry?.FileName ?? ack.FileId;
@@ -593,6 +609,12 @@ public sealed partial class MainWindow : Window
                     var msg = $"传输完成：{peerLabel} 已保存 {label}";
                     SetTransferProgress(false, 100, msg);
                     AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {msg}");
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (_closed) return;
+                        ShowInfoBar(InterconnectStatusBar, true, msg);
+                    });
+                    _toastService?.ShowToast("SynoConnect", "文件传输完成", $"{peerLabel} 已保存 {label}", _trayIcon);
                 }
                 else
                 {
@@ -600,6 +622,11 @@ public sealed partial class MainWindow : Window
                     var msg = $"{peerLabel} 保存 {label} 失败：{err}";
                     SetTransferProgress(false, 0, msg);
                     AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {msg}");
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (_closed) return;
+                        ShowInfoBar(InterconnectStatusBar, false, msg);
+                    });
                 }
                 return new InterconnectResponse(InterconnectStatus.Ok, null, null);
             }
@@ -690,8 +717,8 @@ public sealed partial class MainWindow : Window
                         var now = DateTimeOffset.UtcNow;
                         if (_pendingPcFiles.ContainsKey(d.FileId))
                         {
-                            // 保留 1 分钟宽限窗口再清理，防止末块发出后手机写盘失败重试时找不到文件
-                            _pendingPcFiles[d.FileId] = file with { AddedAt = now.AddMinutes(-14) };
+                            // 保留 5 分钟宽限窗口再清理，防止末块发出后手机写盘/回执重试时找不到文件
+                            _pendingPcFiles[d.FileId] = file with { AddedAt = now.AddMinutes(-10) };
                         }
                     }
 
@@ -708,12 +735,7 @@ public sealed partial class MainWindow : Window
                     }
                     var doneMsg = $"已发送全部数据至 {peerLabel}：{file.FileName} ({file.FileSize / 1024.0:0.#} KB)，等待手机保存确认";
                     AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {doneMsg}");
-                    DispatcherQueue.TryEnqueue(() =>
-                    {
-                        if (_closed) return;
-                        ShowInfoBar(InterconnectStatusBar, true, doneMsg);
-                    });
-                    _toastService?.ShowToast("SynoConnect", "文件传输完成", $"{peerLabel} 已接收 {file.FileName}", _trayIcon);
+                    SetTransferProgress(true, 100, doneMsg);
                 }
 
                 return new InterconnectResponse(InterconnectStatus.Ok, metaJson, outBytes);

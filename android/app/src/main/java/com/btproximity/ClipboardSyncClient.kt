@@ -322,7 +322,7 @@ object ClipboardSyncClient {
     ): Boolean {
         val appCtx = context.applicationContext
         val opId = nextApplyOpId.incrementAndGet()
-        latestApplyOpId.set(opId)
+        val prevOpId = latestApplyOpId.getAndSet(opId)
         val looper = android.os.Looper.getMainLooper()
         if (android.os.Looper.myLooper() == looper) {
             return try {
@@ -359,6 +359,7 @@ object ClipboardSyncClient {
             }
         }
         if (!mainHandler.post(runnable)) {
+            latestApplyOpId.compareAndSet(opId, prevOpId)
             return false
         }
         var finished = try {
@@ -368,12 +369,13 @@ object ClipboardSyncClient {
         }
         if (!finished) {
             if (state.compareAndSet(0, 2)) {
+                latestApplyOpId.compareAndSet(opId, prevOpId)
                 mainHandler.removeCallbacks(runnable)
                 return false
             }
-            // 已开始在主线程执行，有界等待其完成，避免系统剪贴板卡死时无限阻塞
+            // 已开始在主线程执行，等待其完成（上限 5s），避免先报失败后写入
             finished = try {
-                latch.await(2000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                latch.await(5000L, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 false
             }
