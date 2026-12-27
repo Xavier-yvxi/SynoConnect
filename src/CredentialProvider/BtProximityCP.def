@@ -1,0 +1,4 @@
+LIBRARY BtProximityCP
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE

@@ -1,0 +1,99 @@
+<Window
+    x:Class="BtProximity.App.PhoneMirrorWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="SynoConnect · 手机投屏与触控">
+
+    <Grid x:Name="RootMirrorGrid"
+          RowDefinitions="Auto,*,Auto"
+          Background="#12141A"
+          KeyDown="RootMirrorGrid_KeyDown">
+        <!-- 顶部状态栏 -->
+        <Grid Grid.Row="0" Padding="14,10" ColumnSpacing="8" Background="#1B1E26">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Spacing="2">
+                <TextBlock x:Name="TxtMirrorStatus"
+                           Text="等待手机连接投屏…"
+                           Foreground="#F0F3F9"
+                           FontWeight="SemiBold"
+                           FontSize="13" />
+                <TextBlock x:Name="TxtMirrorHint"
+                           Text="左键点击/拖动 = 触屏 · 滚轮 = 滑动 · Ctrl+V = 粘贴文字到手机"
+                           Foreground="#9AA4B8"
+                           FontSize="11"
+                           TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <ToggleButton x:Name="BtnPinTop"
+                              Content="置顶"
+                              Click="BtnPinTop_Click"
+                              Padding="10,5"
+                              FontSize="12" />
+                <Button Content="存图"
+                        Click="BtnSaveMirrorFrame_Click"
+                        Padding="10,5"
+                        FontSize="12" />
+                <Button Content="断开"
+                        Click="BtnStopMirror_Click"
+                        Padding="12,5"
+                        FontSize="12" />
+            </StackPanel>
+        </Grid>
+
+        <!-- 手机画面区 -->
+        <Grid Grid.Row="1"
+              Padding="10"
+              Background="#0C0E12"
+              IsTabStop="True"
+              PointerPressed="MirrorStage_PointerPressed">
+            <TextBlock x:Name="TxtWaitingOverlay"
+                       Text="正在呼叫手机端开启 Root 投屏…&#x0a;（手机将在 1-2 秒内自动连接，也可在手机「互联」页点击立即投屏）"
+                       Foreground="#8E98AC"
+                       TextAlignment="Center"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       FontSize="13"
+                       LineHeight="22" />
+            <Image x:Name="MirrorImage"
+                   Stretch="Uniform"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Center"
+                   PointerPressed="MirrorImage_PointerPressed"
+                   PointerMoved="MirrorImage_PointerMoved"
+                   PointerReleased="MirrorImage_PointerReleased"
+                   PointerCanceled="MirrorImage_PointerCanceled"
+                   PointerWheelChanged="MirrorImage_PointerWheelChanged" />
+        </Grid>
+
+        <!-- 底部文字输入 + 导航与快捷按键 -->
+        <StackPanel Grid.Row="2" Padding="8,8" Spacing="6" Background="#1B1E26">
+            <Grid ColumnSpacing="6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="TxtPhoneInput"
+                         Grid.Column="0"
+                         PlaceholderText="输入中英文按回车发往手机当前输入框…"
+                         FontSize="12"
+                         KeyDown="TxtPhoneInput_KeyDown" />
+                <Button Grid.Column="1"
+                        Content="发送文字"
+                        Click="BtnSendPhoneText_Click"
+                        Padding="10,5"
+                        FontSize="12" />
+            </Grid>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="5">
+                <Button Content="返回" Tag="4" Click="BtnNavKey_Click" Padding="9,5" FontSize="12" />
+                <Button Content="桌面" Tag="3" Click="BtnNavKey_Click" Padding="9,5" FontSize="12" />
+                <Button Content="任务" Tag="187" Click="BtnNavKey_Click" Padding="9,5" FontSize="12" />
+                <Button Content="电源" Tag="26" Click="BtnNavKey_Click" Padding="9,5" FontSize="12" />
+                <Button Content="音量+" Tag="24" Click="BtnNavKey_Click" Padding="9,5" FontSize="12" />
+                <Button Content="音量-" Tag="25" Click="BtnNavKey_Click" Padding="9,5" FontSize="12" />
+            </StackPanel>
+        </StackPanel>
+    </Grid>
+</Window>

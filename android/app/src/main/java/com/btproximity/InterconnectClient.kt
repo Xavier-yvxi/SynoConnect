@@ -1,0 +1,881 @@
+package com.btproximity
+
+import android.content.Context
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.EOFException
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+data class PcInboxItem(
+    val seq: Long,
+    val kind: String,
+    val url: String?,
+    val fileId: String?,
+    val fileName: String?,
+    val fileSize: Long,
+)
+
+data class InterconnectResult(
+    val ok: Boolean,
+    val status: Byte = 0,
+    val jsonMeta: String? = null,
+    val binaryPayload: ByteArray? = null,
+    val message: String? = null,
+)
+
+object InterconnectClient {
+    const val DEFAULT_PORT = 47824
+    const val DEFAULT_TIMEOUT_MS = 15000
+    const val MAC_LEN = 32
+    const val IV_LEN = 12
+    const val TAG_LEN = 16
+    const val SERVER_HELLO_LEN = BtpProtocol.CHALLENGE_LEN + MAC_LEN // 57
+    const val MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
+    const val STREAM_CHUNK_BYTES = 1024 * 1024
+    const val STREAM_THRESHOLD_BYTES = 2 * 1024 * 1024
+    const val MAX_STREAM_FILE_BYTES = 2L * 1024 * 1024 * 1024
+
+    const val OP_SEND_FILE: Byte = 1
+    const val OP_PUSH_NOTIFICATION: Byte = 2
+    const val OP_MEDIA_CONTROL: Byte = 3
+    const val OP_OPEN_URL: Byte = 4
+    const val OP_POLL_PC_INBOX: Byte = 5
+    const val OP_DOWNLOAD_PC_FILE: Byte = 6
+    const val OP_CHECK_APP_UPDATE: Byte = 7
+    const val OP_DOWNLOAD_APP_UPDATE: Byte = 8
+    const val OP_MIRROR_STREAM: Byte = 9
+    const val OP_SEND_FILE_START: Byte = 10
+    const val OP_SEND_FILE_CHUNK: Byte = 11
+    const val OP_SEND_FILE_FINISH: Byte = 12
+    const val OP_CALL_STATE: Byte = 13
+    const val OP_FIND_PC: Byte = 14
+    const val OP_DEVICE_STATUS: Byte = 15
+    const val OP_CLIPBOARD_IMAGE: Byte = 16
+    const val OP_REMOTE_INPUT: Byte = 17
+
+    const val STATUS_OK: Byte = 0
+    const val STATUS_NO_DATA: Byte = 1
+
+    const val MEDIA_PLAY_PAUSE: Byte = 1
+    const val MEDIA_NEXT: Byte = 2
+    const val MEDIA_PREVIOUS: Byte = 3
+    const val MEDIA_VOL_UP: Byte = 4
+    const val MEDIA_VOL_DOWN: Byte = 5
+    const val MEDIA_VOL_MUTE: Byte = 6
+
+    private val SERVER_LABEL = "BTP1-XCON-SRV".toByteArray(Charsets.US_ASCII)
+    private val ENC_LABEL = "BTP1-XCON-ENC".toByteArray(Charsets.US_ASCII)
+    private val REQ_MAC_LABEL = "BTP1-XCON-MAC".toByteArray(Charsets.US_ASCII)
+    private val RSP_MAC_LABEL = "BTP1-XCON-RSP".toByteArray(Charsets.US_ASCII)
+    private val rng = SecureRandom()
+
+    fun buildServerChallengeMacInput(pcId: ByteArray, challenge: ByteArray): ByteArray =
+        ByteArray(SERVER_LABEL.size + pcId.size + challenge.size).apply {
+            System.arraycopy(SERVER_LABEL, 0, this, 0, SERVER_LABEL.size)
+            System.arraycopy(pcId, 0, this, SERVER_LABEL.size, pcId.size)
+            System.arraycopy(challenge, 0, this, SERVER_LABEL.size + pcId.size, challenge.size)
+        }
+
+    fun buildSessionKeyInput(pcId: ByteArray, challenge: ByteArray): ByteArray =
+        ByteArray(ENC_LABEL.size + pcId.size + challenge.size).apply {
+            System.arraycopy(ENC_LABEL, 0, this, 0, ENC_LABEL.size)
+            System.arraycopy(pcId, 0, this, ENC_LABEL.size, pcId.size)
+            System.arraycopy(challenge, 0, this, ENC_LABEL.size + pcId.size, challenge.size)
+        }
+
+    fun buildFrameMacInput(
+        label: ByteArray,
+        pcId: ByteArray,
+        challenge: ByteArray,
+        code: Byte,
+        iv: ByteArray,
+        cipherAndTag: ByteArray,
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(
+            label.size + pcId.size + challenge.size + 1 + iv.size + 4 + cipherAndTag.size
+        ).order(ByteOrder.BIG_ENDIAN)
+        buf.put(label)
+        buf.put(pcId)
+        buf.put(challenge)
+        buf.put(code)
+        buf.put(iv)
+        buf.putInt(cipherAndTag.size)
+        buf.put(cipherAndTag)
+        return buf.array()
+    }
+
+    fun buildRequestMacInput(
+        pcId: ByteArray, challenge: ByteArray, op: Byte, iv: ByteArray, cipherAndTag: ByteArray
+    ): ByteArray = buildFrameMacInput(REQ_MAC_LABEL, pcId, challenge, op, iv, cipherAndTag)
+
+    fun buildResponseMacInput(
+        pcId: ByteArray, challenge: ByteArray, status: Byte, iv: ByteArray, cipherAndTag: ByteArray
+    ): ByteArray = buildFrameMacInput(RSP_MAC_LABEL, pcId, challenge, status, iv, cipherAndTag)
+
+    fun execute(
+        context: Context,
+        host: String,
+        op: Byte,
+        jsonMeta: String? = null,
+        binaryPayload: ByteArray? = null,
+        port: Int = DEFAULT_PORT,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+    ): InterconnectResult {
+        val initialHost = host.trim().ifEmpty { KeyVault.discoverPcIpThrottled(context).orEmpty() }
+        val first = executeOnce(context, initialHost, op, jsonMeta, binaryPayload, port, timeoutMs)
+        if (!first.ok && first.message != null &&
+            (first.message.contains("超时") || first.message.contains("失败") || first.message.contains("未发现"))
+        ) {
+            val discovered = KeyVault.discoverPcIpThrottled(context)
+            if (!discovered.isNullOrBlank() && discovered != initialHost) {
+                return executeOnce(context, discovered, op, jsonMeta, binaryPayload, port, timeoutMs)
+            }
+        }
+        return first
+    }
+
+    private fun executeOnce(
+        context: Context,
+        host: String,
+        op: Byte,
+        jsonMeta: String? = null,
+        binaryPayload: ByteArray? = null,
+        port: Int = DEFAULT_PORT,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+    ): InterconnectResult {
+        val trimmed = host.trim()
+        if (trimmed.isEmpty()) return InterconnectResult(ok = false, message = "未发现电脑 IP")
+        if (!KeyVault.isPaired(context)) return InterconnectResult(ok = false, message = "尚未配对")
+
+        var sessionKey: ByteArray? = null
+        return try {
+            Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.soTimeout = timeoutMs
+                socket.connect(InetSocketAddress(trimmed, port), 3500)
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+
+                val hello = readExact(input, SERVER_HELLO_LEN)
+                val challenge = hello.copyOfRange(0, BtpProtocol.CHALLENGE_LEN)
+                val serverMac = hello.copyOfRange(BtpProtocol.CHALLENGE_LEN, SERVER_HELLO_LEN)
+                if (!KeyVault.verifyInterconnectServerChallenge(context, challenge, serverMac)) {
+                    return InterconnectResult(ok = false, message = "电脑端设备互联身份验证失败")
+                }
+
+                sessionKey = KeyVault.deriveInterconnectSessionKey(context, challenge)
+                    ?: return InterconnectResult(ok = false, message = "派生互联会话密钥失败")
+
+                val iv = ByteArray(IV_LEN)
+                var cipherAndTag = ByteArray(0)
+                if (!jsonMeta.isNullOrEmpty() || (binaryPayload != null && binaryPayload.isNotEmpty())) {
+                    val metaBytes = jsonMeta?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
+                    val binLen = binaryPayload?.size ?: 0
+                    val totalPlain = 4 + metaBytes.size + binLen
+                    if (totalPlain > MAX_PAYLOAD_BYTES) {
+                        return InterconnectResult(ok = false, message = "文件过大（超过 32MB 上限）")
+                    }
+                    val plain = ByteArray(totalPlain)
+                    ByteBuffer.wrap(plain).order(ByteOrder.BIG_ENDIAN).putInt(metaBytes.size)
+                    if (metaBytes.isNotEmpty()) System.arraycopy(metaBytes, 0, plain, 4, metaBytes.size)
+                    if (binLen > 0) System.arraycopy(binaryPayload!!, 0, plain, 4 + metaBytes.size, binLen)
+
+                    rng.nextBytes(iv)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, iv))
+                    cipherAndTag = cipher.doFinal(plain)
+                    plain.fill(0)
+                }
+
+                val reqMac = KeyVault.signInterconnectRequest(context, challenge, op, iv, cipherAndTag)
+                    ?: return InterconnectResult(ok = false, message = "签名互联请求失败")
+
+                val reqBuf = ByteBuffer.allocate(1 + IV_LEN + 4 + cipherAndTag.size + MAC_LEN).order(ByteOrder.BIG_ENDIAN)
+                reqBuf.put(op)
+                reqBuf.put(iv)
+                reqBuf.putInt(cipherAndTag.size)
+                reqBuf.put(cipherAndTag)
+                reqBuf.put(reqMac)
+                output.write(reqBuf.array())
+                output.flush()
+
+                val rspHdr = readExact(input, 1 + IV_LEN + 4)
+                val rspBuf = ByteBuffer.wrap(rspHdr).order(ByteOrder.BIG_ENDIAN)
+                val status = rspBuf.get()
+                val rspIv = ByteArray(IV_LEN).also { rspBuf.get(it) }
+                val rspCipherLen = rspBuf.getInt()
+                if (rspCipherLen < 0 || rspCipherLen > MAX_PAYLOAD_BYTES + TAG_LEN) {
+                    return InterconnectResult(ok = false, message = "电脑端返回非法长度")
+                }
+
+                val rspCipher = if (rspCipherLen > 0) readExact(input, rspCipherLen) else ByteArray(0)
+                val rspMac = readExact(input, MAC_LEN)
+                if (!KeyVault.verifyInterconnectResponse(context, challenge, status, rspIv, rspCipher, rspMac)) {
+                    return InterconnectResult(ok = false, message = "电脑端互联响应验签失败")
+                }
+
+                var outMeta: String? = null
+                var outBin: ByteArray? = null
+                if (status == STATUS_OK && rspCipher.size >= TAG_LEN + 4) {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, rspIv))
+                    val plain = cipher.doFinal(rspCipher)
+                    try {
+                        val metaLen = ByteBuffer.wrap(plain, 0, 4).order(ByteOrder.BIG_ENDIAN).getInt()
+                        if (metaLen < 0 || 4 + metaLen > plain.size) {
+                            return InterconnectResult(ok = false, message = "响应元数据损坏")
+                        }
+                        if (metaLen > 0) outMeta = String(plain, 4, metaLen, Charsets.UTF_8)
+                        val binLen = plain.size - 4 - metaLen
+                        if (binLen > 0) outBin = plain.copyOfRange(4 + metaLen, plain.size)
+                    } finally {
+                        plain.fill(0)
+                    }
+                }
+
+                InterconnectResult(
+                    ok = status == STATUS_OK || status == STATUS_NO_DATA,
+                    status = status,
+                    jsonMeta = outMeta,
+                    binaryPayload = outBin,
+                    message = if (status == STATUS_OK || status == STATUS_NO_DATA) "成功" else "电脑端拒绝请求",
+                )
+            }
+        } catch (_: SocketTimeoutException) {
+            InterconnectResult(ok = false, message = "连接电脑设备互联超时（请确认桌面端 SynoConnect 已打开）")
+        } catch (e: Exception) {
+            InterconnectResult(ok = false, message = "设备互联失败: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            sessionKey?.fill(0)
+        }
+    }
+
+    fun sendFile(context: Context, host: String, fileName: String, data: ByteArray): InterconnectResult {
+        val meta = JSONObject().put("fileName", fileName).put("fileSize", data.size).toString()
+        return execute(context, host, OP_SEND_FILE, meta, data, timeoutMs = 30000)
+    }
+
+    internal data class DownloadChunkMeta(
+        val fileName: String,
+        val fileSize: Long,
+        val offset: Long,
+        val eof: Boolean,
+    )
+
+    private fun jsonEscape(value: String): String = buildString(value.length + 8) {
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code < 0x20) append("\\u%04x".format(ch.code)) else append(ch)
+            }
+        }
+    }
+
+    internal fun buildSendFileStartJson(fileId: String, fileName: String, fileSize: Long): String =
+        """{"fileId":"${jsonEscape(fileId)}","fileName":"${jsonEscape(fileName)}","fileSize":$fileSize}"""
+
+    internal fun buildSendFileChunkJson(fileId: String, offset: Long): String =
+        """{"fileId":"${jsonEscape(fileId)}","offset":$offset}"""
+
+    internal fun buildSendFileFinishJson(fileId: String, sha256: String): String =
+        """{"fileId":"${jsonEscape(fileId)}","sha256":"${jsonEscape(sha256)}"}"""
+
+    internal fun buildDownloadFileChunkRequestJson(
+        fileId: String,
+        offset: Long? = null,
+        maxBytes: Int? = null,
+    ): String = buildString {
+        append("""{"fileId":"${jsonEscape(fileId)}"""")
+        if (offset != null) append(""","offset":$offset""")
+        if (maxBytes != null) append(""","maxBytes":$maxBytes""")
+        append('}')
+    }
+
+    private fun extractJsonStringField(json: String, key: String): String? {
+        val m = Regex(""""${Regex.escape(key)}"\s*:\s*"((?:\\.|[^"\\])*)"""").find(json) ?: return null
+        val raw = m.groupValues[1]
+        return buildString(raw.length) {
+            var i = 0
+            while (i < raw.length) {
+                val c = raw[i]
+                if (c == '\\' && i + 1 < raw.length) {
+                    val nxt = raw[i + 1]
+                    when (nxt) {
+                        '\\', '"', '/' -> { append(nxt); i += 2 }
+                        'n' -> { append('\n'); i += 2 }
+                        'r' -> { append('\r'); i += 2 }
+                        't' -> { append('\t'); i += 2 }
+                        'u' -> if (i + 5 < raw.length) {
+                            val code = raw.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) { append(code.toChar()); i += 6 } else { append(c); i++ }
+                        } else { append(c); i++ }
+                        else -> { append(nxt); i += 2 }
+                    }
+                } else {
+                    append(c)
+                    i++
+                }
+            }
+        }
+    }
+
+    private fun extractJsonLongField(json: String, key: String): Long? {
+        val m = Regex(""""${Regex.escape(key)}"\s*:\s*(-?\d+)""").find(json) ?: return null
+        return m.groupValues[1].toLongOrNull()
+    }
+
+    private fun extractJsonBoolField(json: String, key: String): Boolean? {
+        val m = Regex(""""${Regex.escape(key)}"\s*:\s*(true|false)""").find(json) ?: return null
+        return m.groupValues[1] == "true"
+    }
+
+    internal fun parseDownloadChunkMeta(jsonMeta: String?, receivedBytes: Int = 0): DownloadChunkMeta {
+        if (jsonMeta.isNullOrBlank()) {
+            return DownloadChunkMeta(fileName = "syno_file.bin", fileSize = 0L, offset = 0L, eof = true)
+        }
+        val fileName = extractJsonStringField(jsonMeta, "fileName")?.ifBlank { "syno_file.bin" } ?: "syno_file.bin"
+        val fileSize = extractJsonLongField(jsonMeta, "fileSize") ?: 0L
+        val offset = extractJsonLongField(jsonMeta, "offset") ?: 0L
+        val explicitEof = extractJsonBoolField(jsonMeta, "eof")
+        val eof = explicitEof ?: !(fileSize > 0L && offset + receivedBytes < fileSize)
+        return DownloadChunkMeta(fileName = fileName, fileSize = fileSize, offset = offset, eof = eof)
+    }
+
+    internal fun generateStreamFileId(): String {
+        val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+        return buildString(10) {
+            repeat(10) { append(chars[rng.nextInt(chars.length)]) }
+        }
+    }
+
+    internal fun toHexLower(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it) }
+
+    fun sendFileStream(
+        context: Context,
+        host: String,
+        fileName: String,
+        uri: Uri,
+        totalSize: Long,
+        onProgress: (Float) -> Unit = {},
+    ): InterconnectResult {
+        if (totalSize > MAX_STREAM_FILE_BYTES) {
+            return InterconnectResult(ok = false, message = "$fileName 超过 2GB 上限")
+        }
+        val fileId = generateStreamFileId()
+        val startMeta = buildSendFileStartJson(fileId, fileName, totalSize.coerceAtLeast(0L))
+        val startRes = execute(context, host, OP_SEND_FILE_START, startMeta, null, timeoutMs = 15000)
+        if (!startRes.ok || startRes.status != STATUS_OK) {
+            return startRes
+        }
+
+        val input = try {
+            context.contentResolver.openInputStream(uri)
+        } catch (e: Exception) {
+            return InterconnectResult(ok = false, message = "无法读取文件: ${e.message ?: e.javaClass.simpleName}")
+        } ?: return InterconnectResult(ok = false, message = "无法读取文件: $fileName")
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(STREAM_CHUNK_BYTES)
+        var offset = 0L
+        try {
+            input.use { stream ->
+                while (true) {
+                    var chunkLen = 0
+                    while (chunkLen < buf.size) {
+                        val n = stream.read(buf, chunkLen, buf.size - chunkLen)
+                        if (n < 0) break
+                        chunkLen += n
+                    }
+                    if (chunkLen <= 0) break
+                    if (offset + chunkLen > MAX_STREAM_FILE_BYTES) {
+                        return InterconnectResult(ok = false, message = "$fileName 超过 2GB 上限")
+                    }
+                    digest.update(buf, 0, chunkLen)
+                    val payload = if (chunkLen == buf.size) buf else buf.copyOf(chunkLen)
+                    val chunkMeta = buildSendFileChunkJson(fileId, offset)
+                    val chunkRes = execute(context, host, OP_SEND_FILE_CHUNK, chunkMeta, payload, timeoutMs = 30000)
+                    if (!chunkRes.ok || chunkRes.status != STATUS_OK) {
+                        return chunkRes
+                    }
+                    offset += chunkLen
+                    if (totalSize > 0L) {
+                        onProgress((offset.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            return InterconnectResult(ok = false, message = "读取或发送分片失败: ${e.message ?: e.javaClass.simpleName}")
+        }
+
+        onProgress(1f)
+        val sha256 = toHexLower(digest.digest())
+        val finishMeta = buildSendFileFinishJson(fileId, sha256)
+        return execute(context, host, OP_SEND_FILE_FINISH, finishMeta, null, timeoutMs = 30000)
+    }
+
+    fun pushNotification(
+        context: Context,
+        host: String,
+        packageName: String,
+        appName: String,
+        title: String,
+        text: String,
+        timestampMs: Long,
+        notifKey: String? = null,
+        iconPng: ByteArray? = null,
+    ): InterconnectResult {
+        val meta = JSONObject()
+            .put("packageName", packageName)
+            .put("appName", appName)
+            .put("title", title)
+            .put("text", text)
+            .put("timestampMs", timestampMs)
+            .apply {
+                if (!notifKey.isNullOrBlank()) put("notifKey", notifKey)
+            }
+            .toString()
+        val safeIcon = iconPng?.takeIf { it.size in 8..65536 }
+        return execute(context, host, OP_PUSH_NOTIFICATION, meta, safeIcon, timeoutMs = 4500)
+    }
+
+    fun sendMediaControl(context: Context, host: String, action: Byte): InterconnectResult {
+        val meta = JSONObject().put("action", action.toInt()).toString()
+        return execute(context, host, OP_MEDIA_CONTROL, meta, null, timeoutMs = 3500)
+    }
+
+    fun openUrlOnPc(context: Context, host: String, url: String): InterconnectResult {
+        val meta = JSONObject().put("url", url).toString()
+        return execute(context, host, OP_OPEN_URL, meta, null, timeoutMs = 3500)
+    }
+
+    fun pollPcInbox(context: Context, host: String, afterSeq: Long): List<PcInboxItem> {
+        val devName = try {
+            val market = android.provider.Settings.Global.getString(context.contentResolver, "market_name")?.trim()
+            val custom = android.provider.Settings.Global.getString(context.contentResolver, "device_name")?.trim()
+            val model = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
+            market?.takeIf { it.isNotEmpty() } ?: custom?.takeIf { it.isNotEmpty() } ?: model
+        } catch (_: Exception) {
+            android.os.Build.MODEL ?: "Android"
+        }
+        val meta = JSONObject()
+            .put("afterSeq", afterSeq)
+            .put("deviceName", devName)
+            .toString()
+        val res = execute(context, host, OP_POLL_PC_INBOX, meta, null, timeoutMs = 3000)
+        if (!res.ok || res.status != STATUS_OK || res.jsonMeta.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(res.jsonMeta)
+            val list = ArrayList<PcInboxItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    PcInboxItem(
+                        seq = o.optLong("seq", 0L),
+                        kind = o.optString("kind", ""),
+                        url = o.optString("url").takeIf { it.isNotEmpty() && it != "null" },
+                        fileId = o.optString("fileId").takeIf { it.isNotEmpty() && it != "null" },
+                        fileName = o.optString("fileName").takeIf { it.isNotEmpty() && it != "null" },
+                        fileSize = o.optLong("fileSize", 0L),
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun downloadPcFileToFile(
+        context: Context,
+        host: String,
+        fileId: String,
+        destDir: File,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): Pair<String, File>? {
+        destDir.mkdirs()
+        val tempFile = File.createTempFile("syno_dl_", ".part", destDir)
+        var offset = 0L
+        var resolvedName = "syno_file.bin"
+        return try {
+            FileOutputStream(tempFile).use { fos ->
+                while (true) {
+                    val reqMeta = buildDownloadFileChunkRequestJson(
+                        fileId = fileId,
+                        offset = offset,
+                        maxBytes = STREAM_CHUNK_BYTES,
+                    )
+                    var res = execute(context, host, OP_DOWNLOAD_PC_FILE, reqMeta, null, timeoutMs = 30000)
+                    if (!res.ok && res.status != STATUS_NO_DATA) {
+                        try { Thread.sleep(600L) } catch (_: InterruptedException) {}
+                        res = execute(context, host, OP_DOWNLOAD_PC_FILE, reqMeta, null, timeoutMs = 30000)
+                    }
+                    if (!res.ok || res.status != STATUS_OK) {
+                        tempFile.delete()
+                        return null
+                    }
+                    val chunk = res.binaryPayload ?: ByteArray(0)
+                    val meta = parseDownloadChunkMeta(res.jsonMeta, chunk.size)
+                    if (offset == 0L) {
+                        resolvedName = meta.fileName
+                    }
+                    if (chunk.isNotEmpty()) {
+                        fos.write(chunk)
+                        offset += chunk.size
+                        onProgress?.invoke(offset, meta.fileSize)
+                    }
+                    if (meta.eof || chunk.isEmpty()) {
+                        break
+                    }
+                }
+                fos.flush()
+            }
+            resolvedName to tempFile
+        } catch (_: Exception) {
+            tempFile.delete()
+            null
+        }
+    }
+
+    data class AppUpdateCheckResult(
+        val ok: Boolean,
+        val hasUpdate: Boolean = false,
+        val versionCode: Int = 0,
+        val versionName: String = "",
+        val fileSize: Long = 0L,
+        val sha256: String = "",
+        val message: String? = null,
+        val downloadUrl: String? = null,
+    )
+
+    fun checkGitHubAppUpdate(currentName: String): AppUpdateCheckResult {
+        return try {
+            val conn = (java.net.URL("https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", "SynoConnect-Android/$currentName")
+                setRequestProperty("Accept", "application/vnd.github+json")
+            }
+            val code = conn.responseCode
+            if (code == 403 || code == 429) {
+                checkGitHubAppUpdateViaWeb(currentName)?.let { return it }
+            }
+            if (code !in 200..299) {
+                return AppUpdateCheckResult(ok = false, message = "GitHub 检查更新失败 (HTTP $code)")
+            }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val root = JSONObject(body)
+            val assets = root.optJSONArray("assets")
+            var apkUrl: String? = null
+            var apkSize = 0L
+            var apkVer = ""
+            var apkSha256 = ""
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val name = a.optString("name", "")
+                    if (name.startsWith("SynoConnect-", ignoreCase = true) && name.endsWith(".apk", ignoreCase = true)) {
+                        apkUrl = a.optString("browser_download_url", "").takeIf { it.isNotBlank() }
+                        apkSize = a.optLong("size", 0L)
+                        apkVer = name.removePrefix("SynoConnect-").removeSuffix(".apk")
+                        val dig = a.optString("digest", "").trim()
+                        if (dig.startsWith("sha256:", ignoreCase = true)) {
+                            apkSha256 = dig.substring(7).trim()
+                        }
+                        break
+                    }
+                }
+            }
+            if (apkUrl.isNullOrBlank()) {
+                return AppUpdateCheckResult(ok = false, message = "GitHub Release 未包含 APK 附件")
+            }
+            val hasNew = compareDotVersion(apkVer, currentName) > 0
+            AppUpdateCheckResult(
+                ok = true,
+                hasUpdate = hasNew,
+                versionName = apkVer,
+                fileSize = apkSize,
+                sha256 = apkSha256,
+                message = if (hasNew) "GitHub 发现新版本 v$apkVer" else "当前已是最新版本 ($currentName)",
+                downloadUrl = apkUrl
+            )
+        } catch (e: Exception) {
+            AppUpdateCheckResult(ok = false, message = "GitHub 检查更新异常: ${e.message}")
+        }
+    }
+
+    private fun checkGitHubAppUpdateViaWeb(currentName: String): AppUpdateCheckResult? {
+        return try {
+            val conn = (java.net.URL("https://github.com/Xavier-yvxi/SynoConnect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", "SynoConnect-Android/$currentName")
+            }
+            val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+            val marker = "/releases/tag/"
+            val idx = loc.indexOf(marker, ignoreCase = true)
+            if (idx < 0) return null
+            val tag = loc.substring(idx + marker.length).trim().trim('/')
+            val assetsConn = (java.net.URL("https://github.com/Xavier-yvxi/SynoConnect/releases/expanded_assets/$tag").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", "SynoConnect-Android/$currentName")
+            }
+            if (assetsConn.responseCode !in 200..299) return null
+            val html = assetsConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val m = Regex("""href="(/Xavier-yvxi/SynoConnect/releases/download/[^"]+/SynoConnect-([^"/]+)\.apk)"""").find(html)
+                ?: return null
+            val relPath = m.groupValues[1]
+            val apkVer = m.groupValues[2]
+            val hasNew = compareDotVersion(apkVer, currentName) > 0
+            AppUpdateCheckResult(
+                ok = true,
+                hasUpdate = hasNew,
+                versionName = apkVer,
+                message = if (hasNew) "GitHub 发现新版本 v$apkVer" else "当前已是最新版本 ($currentName)",
+                downloadUrl = "https://github.com$relPath"
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun downloadGitHubApk(context: Context, downloadUrl: String, expectedSha256: String = ""): File? {
+        return try {
+            val conn = (java.net.URL(downloadUrl).openConnection() as java.net.HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15000
+                readTimeout = 60000
+                setRequestProperty("User-Agent", "SynoConnect-Android")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val out = File(dir, "synoconnect_github_update.apk")
+            val md = MessageDigest.getInstance("SHA-256")
+            conn.inputStream.use { inp ->
+                FileOutputStream(out).use { fos ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                        fos.write(buf, 0, n)
+                    }
+                }
+            }
+            if (!out.exists() || out.length() <= 100_000L) return null
+            if (expectedSha256.isNotBlank()) {
+                val actualHex = md.digest().joinToString("") { "%02x".format(it) }
+                if (!actualHex.equals(expectedSha256.trim(), ignoreCase = true)) {
+                    out.delete()
+                    return null
+                }
+            }
+            out
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun compareDotVersion(a: String, b: String): Int {
+        val pa = a.trim().trimStart('v', 'V').split('.').map { it.toIntOrNull() ?: 0 }
+        val pb = b.trim().trimStart('v', 'V').split('.').map { it.toIntOrNull() ?: 0 }
+        val n = maxOf(pa.size, pb.size)
+        for (i in 0 until n) {
+            val va = pa.getOrElse(i) { 0 }
+            val vb = pb.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
+    }
+
+    fun checkAppUpdate(context: Context, host: String, currentCode: Int, currentName: String): AppUpdateCheckResult {
+        val meta = JSONObject()
+            .put("versionCode", currentCode)
+            .put("versionName", currentName)
+            .toString()
+        val res = execute(context, host, OP_CHECK_APP_UPDATE, meta, null, timeoutMs = 4000)
+        if (!res.ok || res.jsonMeta.isNullOrBlank()) {
+            return AppUpdateCheckResult(ok = false, message = res.message ?: "检查更新失败")
+        }
+        return try {
+            val o = JSONObject(res.jsonMeta)
+            val macs = o.optJSONArray("pcMacs")
+            if (macs != null && macs.length() > 0) {
+                val firstMac = macs.optString(0).trim()
+                if (firstMac.isNotEmpty()) {
+                    with(KeyVault) { context.pcMacAddress = firstMac }
+                }
+            }
+            AppUpdateCheckResult(
+                ok = true,
+                hasUpdate = o.optBoolean("hasUpdate", false),
+                versionCode = o.optInt("versionCode", 0),
+                versionName = o.optString("versionName", ""),
+                fileSize = o.optLong("fileSize", 0L),
+                sha256 = o.optString("sha256", ""),
+                message = o.optString("message").takeIf { it.isNotEmpty() && it != "null" },
+            )
+        } catch (e: Exception) {
+            AppUpdateCheckResult(ok = false, message = "解析更新信息失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 校验 P2P 更新包：必须提供 64 位十六进制 SHA-256 且匹配；若检查更新时给出了文件大小则必须一致。
+     * 旧实现在 sha256 为空时直接跳过校验（fail-open），且从不比较大小，随后可能被 Root `pm install -d` 静默安装。
+     */
+    internal fun verifyUpdatePayload(bytes: ByteArray, expectedSha256: String, expectedSize: Long): Boolean {
+        val sha = expectedSha256.trim()
+        if (sha.length != 64 || !sha.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return false
+        if (bytes.isEmpty()) return false
+        if (expectedSize > 0 && bytes.size.toLong() != expectedSize) return false
+        val actual = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        val expected = ByteArray(32) { i -> sha.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        return java.security.MessageDigest.isEqual(actual, expected)
+    }
+
+    fun downloadAppUpdate(
+        context: Context,
+        host: String,
+        expectedSha256: String,
+        expectedSize: Long = 0L,
+    ): java.io.File? {
+        val res = execute(context, host, OP_DOWNLOAD_APP_UPDATE, null, null, timeoutMs = 45000)
+        if (!res.ok || res.status != STATUS_OK || res.binaryPayload == null) return null
+        val bytes = res.binaryPayload
+        if (!verifyUpdatePayload(bytes, expectedSha256, expectedSize)) return null
+        val dir = java.io.File(context.cacheDir, "updates").apply { mkdirs() }
+        val outFile = java.io.File(dir, "synoconnect_update.apk")
+        val tmp = java.io.File(dir, "synoconnect_update.apk.part")
+        return try {
+            // 先写临时文件再改名，避免安装器读到写了一半的 APK（磁盘满等 IO 异常时也不会留下损坏文件）
+            tmp.writeBytes(bytes)
+            if (outFile.exists()) outFile.delete()
+            if (!tmp.renameTo(outFile)) {
+                tmp.delete()
+                null
+            } else {
+                outFile
+            }
+        } catch (_: Exception) {
+            tmp.delete()
+            null
+        }
+    }
+
+    fun sendCallState(context: Context, host: String, state: String, caller: String? = null): InterconnectResult {
+        val meta = JSONObject().apply {
+            put("state", state)
+            if (!caller.isNullOrBlank()) put("caller", caller)
+        }.toString()
+        return execute(context, host, OP_CALL_STATE, meta, null, timeoutMs = 4000)
+    }
+
+    fun findPc(context: Context, host: String): InterconnectResult =
+        execute(context, host, OP_FIND_PC, null, null, timeoutMs = 5000)
+
+    fun sendDeviceStatus(
+        context: Context,
+        host: String,
+        batteryPct: Int,
+        isCharging: Boolean,
+        wifiSsid: String?,
+        deviceName: String?,
+    ): InterconnectResult {
+        val meta = JSONObject().apply {
+            put("batteryPct", batteryPct)
+            put("isCharging", isCharging)
+            if (!wifiSsid.isNullOrBlank()) put("wifiSsid", wifiSsid)
+            if (!deviceName.isNullOrBlank()) put("deviceName", deviceName)
+        }.toString()
+        return execute(context, host, OP_DEVICE_STATUS, meta, null, timeoutMs = 4000)
+    }
+
+    fun sendClipboardImage(context: Context, host: String, fileName: String, imageBytes: ByteArray): InterconnectResult {
+        val meta = JSONObject().apply {
+            put("fileName", fileName)
+        }.toString()
+        return execute(context, host, OP_CLIPBOARD_IMAGE, meta, imageBytes, timeoutMs = 15000)
+    }
+
+    fun sendRemoteInput(
+        context: Context,
+        host: String,
+        kind: String,
+        dx: Int = 0,
+        dy: Int = 0,
+        delta: Int = 0,
+        button: String? = null,
+        action: String? = null,
+    ): InterconnectResult {
+        val meta = JSONObject().apply {
+            put("kind", kind)
+            if (dx != 0) put("dx", dx)
+            if (dy != 0) put("dy", dy)
+            if (delta != 0) put("delta", delta)
+            if (!button.isNullOrBlank()) put("button", button)
+            if (!action.isNullOrBlank()) put("action", action)
+        }.toString()
+        return execute(context, host, OP_REMOTE_INPUT, meta, null, timeoutMs = 2500)
+    }
+
+    /** 发送局域网 Wake-on-LAN Magic Packet (UDP 端口 9)。 */
+    fun sendWakeOnLan(macAddress: String, targetHostIp: String? = null): Result<String> = runCatching {
+        val cleaned = macAddress.trim().replace(":", "").replace("-", "").replace(".", "")
+        require(cleaned.length == 12 && cleaned.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            "MAC 地址格式无效（示例：AA:BB:CC:DD:EE:FF）"
+        }
+        val mac = ByteArray(6) { i -> cleaned.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        val packet = ByteArray(102)
+        java.util.Arrays.fill(packet, 0, 6, 0xFF.toByte())
+        for (i in 0 until 16) {
+            System.arraycopy(mac, 0, packet, 6 + i * 6, 6)
+        }
+        val targets = linkedSetOf("255.255.255.255")
+        if (!targetHostIp.isNullOrBlank()) {
+            val parts = targetHostIp.trim().split('.')
+            if (parts.size == 4) targets.add("${parts[0]}.${parts[1]}.${parts[2]}.255")
+        }
+        java.net.DatagramSocket().use { sock ->
+            sock.broadcast = true
+            for (ip in targets) {
+                val addr = java.net.InetAddress.getByName(ip)
+                sock.send(java.net.DatagramPacket(packet, packet.size, addr, 9))
+            }
+        }
+        "已发送 WoL 唤醒包至 $macAddress"
+    }
+
+    private fun readExact(input: InputStream, len: Int): ByteArray {
+        val buf = ByteArray(len)
+        var off = 0
+        while (off < len) {
+            val n = input.read(buf, off, len - off)
+            if (n < 0) throw EOFException("对端关闭连接")
+            off += n
+        }
+        return buf
+    }
+}

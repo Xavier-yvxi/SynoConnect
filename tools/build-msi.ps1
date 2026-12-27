@@ -1,0 +1,133 @@
+﻿param(
+    [switch]$BundleApk
+)
+
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+$stage = Join-Path $env:TEMP "btp_msi_stage"
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Path "$stage\app", "$stage\cp" | Out-Null
+
+$commonPubArgs = @(
+    "-c", "Release",
+    "-r", "win-x64",
+    "--self-contained", "true",
+    "-p:PublishReadyToRun=false",
+    "-p:DebugType=None",
+    "-p:DebugSymbols=false",
+    "-p:SatelliteResourceLanguages=zh-Hans%3Bzh-CN%3Ben"
+)
+
+Write-Host "1/5 Publishing BtProximity.App..."
+dotnet publish "$root\src\DesktopApp\BtProximity.App\BtProximity.App.csproj" `
+    @commonPubArgs -p:Platform=x64 -o "$stage\app"
+if ($LASTEXITCODE -ne 0) { throw "publish App failed" }
+
+Write-Host "2/5 Publishing BtProximity.Service, LockHelper & ConfigTool (btp) into shared runtime..."
+dotnet publish "$root\src\Service\BtProximity.Service\BtProximity.Service.csproj" `
+    @commonPubArgs -o "$stage\app"
+if ($LASTEXITCODE -ne 0) { throw "publish Service failed" }
+
+dotnet publish "$root\src\Service\LockHelper\LockHelper.csproj" `
+    @commonPubArgs -o "$stage\app"
+if ($LASTEXITCODE -ne 0) { throw "publish LockHelper failed" }
+
+$cliProj = Get-ChildItem "$root\src\ConfigTool" -Recurse -Filter "*.csproj" | Select-Object -First 1
+if (-not $cliProj) { throw "Cannot find ConfigTool .csproj" }
+dotnet publish $cliProj.FullName `
+    @commonPubArgs -o "$stage\app"
+if ($LASTEXITCODE -ne 0) { throw "publish CLI failed" }
+
+# 清理残留 .pdb 与非中/英多语言卫星资源目录，进一步精简体积
+Get-ChildItem "$stage\app" -Recurse -Filter "*.pdb" -File | Remove-Item -Force -ErrorAction SilentlyContinue
+$keepCultures = @("zh-CN", "zh-Hans", "en", "en-US")
+Get-ChildItem "$stage\app" -Directory | Where-Object {
+    ($_.Name -match '^[a-z]{2}(-[A-Za-z0-9]{2,8})?$') -and ($keepCultures -notcontains $_.Name)
+} | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+Write-Host "3/5 Staging CP, APK, docs & scripts..."
+Copy-Item "$root\src\CredentialProvider\build_release\Release\BtProximityCP.dll" "$stage\cp\BtProximityCP.dll" -Force
+Copy-Item "$root\tools\uninstall-service.ps1" "$stage\uninstall-service.ps1" -Force
+if (Test-Path "C:\Program Files\BtProximity\使用说明.md") {
+    Copy-Item "C:\Program Files\BtProximity\使用说明.md" "$stage\使用说明.md" -Force
+} elseif (Test-Path "$root\docs\xiaomi-keepalive.md") {
+    Copy-Item "$root\docs\xiaomi-keepalive.md" "$stage\使用说明.md" -Force
+}
+
+$latestApk = if ($BundleApk) { Get-ChildItem $root -Filter "SynoConnect-*.apk" | Sort-Object LastWriteTime -Descending | Select-Object -First 1 } else { $null }
+if ($latestApk) {
+    New-Item -ItemType Directory -Force -Path "$stage\app\apk" | Out-Null
+    Copy-Item $latestApk.FullName "$stage\app\apk\$($latestApk.Name)" -Force
+    $ver = $latestApk.BaseName -replace '^SynoConnect-', ''
+    $verCode = $null
+    $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk" } else { "" }
+    $aapt2 = Get-ChildItem "$sdkRoot\build-tools\*\aapt2.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+    if ($aapt2) {
+        $badging = & $aapt2.FullName dump badging $latestApk.FullName 2>$null | Select-Object -First 1
+        if ($badging -match "versionCode='(\d+)'") { $verCode = [int]$Matches[1] }
+        if ($badging -match "versionName='([^']+)'") { $ver = $Matches[1] }
+    }
+    if (-not $verCode) {
+        $gradlePath = Join-Path $root "android\app\build.gradle.kts"
+        if (Test-Path $gradlePath) {
+            $gradleText = Get-Content $gradlePath -Raw
+            if ($gradleText -match 'versionCode\s*=\s*(\d+)') { $verCode = [int]$Matches[1] }
+        }
+    }
+    if (-not $verCode) { throw "Cannot determine versionCode for $($latestApk.Name)" }
+    $updateJson = '{"versionCode":' + $verCode + ',"versionName":"' + $ver + '","apkFile":"' + $latestApk.Name + '"}'
+    [System.IO.File]::WriteAllText("$stage\app\apk\update.json", $updateJson, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "  Bundled APK update.json: $updateJson"
+}
+
+Write-Host "4/5 Building InstallerAction.dll (x64)..."
+$vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+$cpp = "$root\src\Installer\InstallerAction.cpp"
+$dllOut = "$stage\InstallerAction.dll"
+cmd /c "`"$vcvars`" && cl /nologo /utf-8 /LD /MT /O2 /EHsc /DUNICODE /D_UNICODE `"$cpp`" /Fo:`"$stage\InstallerAction.obj`" /Fe:`"$dllOut`""
+if ($LASTEXITCODE -ne 0) { throw "cl InstallerAction.cpp failed" }
+
+Write-Host "5/5 Building single-language MSIs (zh-CN & en-US)..."
+$productCode = "{" + ([guid]::NewGuid().ToString().ToUpper()) + "}"
+$msiZh = "$root\SynoConnect-0.6.97-zh-CN.msi"
+$msiEn = "$root\SynoConnect-0.6.97-en-US.msi"
+
+wix build "$root\src\Installer\BtProximity.wxs" `
+    -arch x64 `
+    -culture zh-CN `
+    -loc "$root\src\Installer\zh-CN.wxl" `
+    -pdbtype none `
+    -ext WixToolset.UI.wixext `
+    -d "StageDir=$stage" `
+    -d "InstallerDir=$root\src\Installer" `
+    -d "ProductCode=$productCode" `
+    -d "LangId=2052" `
+    -d "Codepage=936" `
+    -d "AppLang=zh-CN" `
+    -o $msiZh
+if ($LASTEXITCODE -ne 0) { throw "wix build zh-CN failed" }
+
+wix build "$root\src\Installer\BtProximity.wxs" `
+    -arch x64 `
+    -culture en-US `
+    -loc "$root\src\Installer\en-US.wxl" `
+    -pdbtype none `
+    -ext WixToolset.UI.wixext `
+    -d "StageDir=$stage" `
+    -d "InstallerDir=$root\src\Installer" `
+    -d "ProductCode=$productCode" `
+    -d "LangId=1033" `
+    -d "Codepage=1252" `
+    -d "AppLang=en-US" `
+    -o $msiEn
+if ($LASTEXITCODE -ne 0) { throw "wix build en-US failed" }
+
+Remove-Item "$root\SynoConnect-*.wixpdb" -Force -ErrorAction SilentlyContinue
+Remove-Item "$root\SynoConnect-Setup-0.6.97.exe" -Force -ErrorAction SilentlyContinue
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue }
+
+$fiZh = Get-Item $msiZh
+$fiEn = Get-Item $msiEn
+Write-Host ("MSI_ZH_READY=" + $fiZh.FullName + " SIZE=" + $fiZh.Length)
+Write-Host ("MSI_EN_READY=" + $fiEn.FullName + " SIZE=" + $fiEn.Length)

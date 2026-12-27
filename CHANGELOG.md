@@ -1,0 +1,59 @@
+# Changelog
+
+All notable changes to **SynoConnect (BtProximity)** are documented in this file.
+
+---
+
+## [v0.6.97] / Android v3.34 (2026-12-27)
+
+### Highlights
+- **合规与开源准备**：彻底移除未完成的手表直装模块（`wear-vela`、`WatchInstaller`、`watch/*`）及相关逆向协议文档与内部审计日志，消除潜在第三方开源协议与商标冲突。
+- **更新器 SHA256 哈希校验**：桌面端（`GitHubUpdateService`）与 Android 端（`InterconnectClient.downloadGitHubApk`）下载 Release 安装包后自动校验 GitHub API 返回的 `sha256` 摘要，校验失败立即删除并中止安装。
+- **完善 README 隐私与免责声明**：新增本地点对点隐私说明、权限说明、安全免责声明及与第三方厂商非关联声明。
+
+---
+
+## [v0.6.96] / Android v3.33 (2026-12-27)
+
+### Highlights
+- **GitHub 应用内自动检查与拉取更新**：
+  - **PC 桌面端**（总览页「检查更新」按钮）：自动请求 GitHub Releases API 对比版本号，展示更新日志并一键下载新版 `SynoConnect-Setup-*.exe` 启动安装；
+  - **Android 端**（「检查更新（P2P / GitHub）」）：优先尝试 P2P 直传检查，离线或未连接电脑时自动回退到 GitHub Release 拉取最新 `SynoConnect-*.apk` 并调起系统安装器。
+- **开源合规与仓库整理**：新增 MIT [LICENSE](LICENSE)，移除托盘菜单中第三方商标字样，清理 Git 历史中的本地编译缓存。
+
+---
+
+## [v0.6.95] / Android v3.32 (2026-12-27)
+
+### Highlights
+- **真·单语切换安装引导器 (`SynoConnect-Setup-0.6.95.exe`)**：启动时选择「简体中文」或「English」，借助双语言 WiX MSI 与 `.mst` 转换使整个安装向导全程纯单语显示，并自动将默认语言同步至桌面端。
+- **安装包体积精简约 35%**：合并 `BtProximity.App`、`BtProximity.Service`、`LockHelper` 与 `btp` 共用同一套 `.NET 8` 运行时，剔除 `.pdb` 符号与非中/英文语言包，包体从 ~92.6 MB 降至 **~60.2 MB**（保留 WinAppSDK 离线自包含能力）。
+- **桌面端实时中英文切换**：新增 `AppLoc` 本地化引擎，可在「规则与参数」页面即时切换 `简体中文 / English`，覆盖主界面、托盘快捷面板与托盘菜单/提示。
+
+### Bug Fixes & Reliability
+- **远程锁屏 / 解锁指令修复**：安装时自动配置 Windows 防火墙入站规则（TCP `47822–47825`、UDP `47822, 47824`）放行后台服务 `BtProximity.Service.exe`；演练模式（`DryRun`）改为仅限制自动离座锁屏，不再拦截手机手动发送的远程锁屏指令。
+- **托盘与任务栏交互修复**：
+  - 拆分三托盘图标单击职责：状态+电量（主界面）/ 剪贴板（剪贴板历史）/ 控制中心（快捷面板）；
+  - 补齐 `NIF_SHOWTIP` 修复 `NOTIFYICON_VERSION_4` 悬停提示空白问题；
+  - 修复剪贴板抽屉复制带时间戳日志前缀而非原文的问题；
+  - 修复手机断开连接后状态点仍常亮绿灯的问题；
+  - 启用任务栏悬浮小组件时自动隐藏重复的托盘状态图标；
+  - 将 `TaskbarWidgetService` 窗口过程改为静态委托 + `GWLP_USERDATA` 路由，避免生命周期重建风险；
+  - 修复 JPEG 降级投屏模式下「存图」无响应问题，以及管理员模式下解锁脚本选择器静默失败问题。
+- **Protocol / BLE / CLI / Installer 加固**：
+  - 修复 `LocalSendReceiverServer.Dispose()` 与并发连接释放信号量的竞态，增加请求头超时保护；
+  - 修复 `RemoteControlHost` UDP 初始化异常时的句柄泄漏；
+  - 修复 `BleChallengeClient` 未释放 `GattDeviceService` 与 `ScanAsync` 启动异常路径；
+  - `btp probe` 新增 v2 硬件公钥验证支持；
+  - 安装前校验阶段（`Before="InstallValidate"`）自动关闭运行中应用，卸载时完整清理防火墙规则、注册表及 Credential Provider 注册项。
+- **Android 端 (`v3.32` / `versionCode: 50`)**：
+  - 为 `RootMirrorClient` 引入会话递增 token，防止旧会话退出误杀新投屏；
+  - 切换/配对电脑时重置 `lastSeenPcClipSeq` 与 `lastPcInboxSeq`，解决多电脑切换后剪贴板与收件箱同步被跳过的问题；
+  - 为 `syncClipboardOnce` 增加串行同步锁，修复并发读写竞态；
+  - 完善 `stopBle()` 状态清理、`onStartCommand` 早退 `stopSelf()`、`ClipboardRelayActivity` 离线拉取写回，以及多电脑解绑时保留后台服务。
+
+---
+
+## Earlier Milestones
+- **v0.6.89 – v0.6.94 / Android v3.31**：新增多电脑绑定管理与近场无感切换、解绑通知帧（`BTP1-UNBD`）、应用新手引导、通知镜像应用图标同步与点击直达投屏、独立文件传输进度弹窗、LocalSend 接收兼容与 Native 托盘三图标。
+- **Core / Protocol / CP v2**：实现 BLE + P2P 混合链路、HMAC-SHA256 (v1) 与硬件 ECDSA (v2) 挑战应答、`BtProximityCP.dll` 锁屏界面自动解锁及双向 AES-256-GCM 剪贴板同步。

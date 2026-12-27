@@ -1,0 +1,112 @@
+package com.btproximity
+
+import android.content.Intent
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+/** 覆盖本轮审计修复中可在 JVM 上验证的纯逻辑。 */
+class AuditFixesTest {
+
+    @Test
+    fun pairingKeyAliasIsStablePerPcAndDistinctAcrossPcs() {
+        val a = ByteArray(16) { it.toByte() }
+        val b = ByteArray(16) { (it + 1).toByte() }
+        assertEquals("btp_pairing_key_000102030405060708090a0b0c0d0e0f", KeyVault.pairingKeyAlias(a))
+        assertEquals(KeyVault.pairingKeyAlias(a), KeyVault.pairingKeyAlias(a.copyOf()))
+        assertNotEquals(KeyVault.pairingKeyAlias(a), KeyVault.pairingKeyAlias(b))
+        val neg = ByteArray(16) { 0xFF.toByte() }
+        assertEquals("btp_pairing_key_" + "ff".repeat(16), KeyVault.pairingKeyAlias(neg))
+    }
+
+    @Test
+    fun updatePayloadRequiresMatchingShaAndSize() {
+        val apk = ByteArray(4096) { (it * 31).toByte() }
+        val sha = MessageDigest.getInstance("SHA-256").digest(apk).joinToString("") { "%02x".format(it) }
+        assertTrue(InterconnectClient.verifyUpdatePayload(apk, sha, apk.size.toLong()))
+        assertTrue(InterconnectClient.verifyUpdatePayload(apk, sha.uppercase(), 0L))
+        // 旧实现：sha256 为空时直接跳过校验
+        assertFalse(InterconnectClient.verifyUpdatePayload(apk, "", apk.size.toLong()))
+        assertFalse(InterconnectClient.verifyUpdatePayload(apk, "zz" + sha.substring(2), 0L))
+        assertFalse(InterconnectClient.verifyUpdatePayload(apk, sha.substring(1), 0L))
+        assertFalse(InterconnectClient.verifyUpdatePayload(apk, sha, apk.size + 1L))
+        val tampered = apk.copyOf().also { it[100] = (it[100] + 1).toByte() }
+        assertFalse(InterconnectClient.verifyUpdatePayload(tampered, sha, apk.size.toLong()))
+    }
+
+    @Test
+    fun pairingSecretTextIsDetected() {
+        assertTrue(BtpProtocol.isPairingSecretText("btp1:AAAA"))
+        assertTrue(BtpProtocol.isPairingSecretText("配对码 BTP1:abc"))
+        assertFalse(BtpProtocol.isPairingSecretText("hello"))
+        assertFalse(BtpProtocol.isPairingSecretText(null))
+    }
+
+    @Test
+    fun dropOldestPolicyReleasesKeysOfDroppedTasks() {
+        val inFlight = Collections.synchronizedSet(HashSet<String>())
+        val gate = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        val exec = ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(2),
+            { r -> Thread(r).apply { isDaemon = true } },
+            DropOldestReleasingPolicy { dropped -> (dropped as? KeyedTask)?.let { inFlight.remove(it.key) } },
+        )
+        fun submit(key: String, block: () -> Unit = {}) {
+            inFlight.add(key)
+            exec.execute(KeyedTask(key) {
+                try { block() } finally { inFlight.remove(key) }
+            })
+        }
+        submit("running") { started.countDown(); gate.await() }
+        started.await()
+        submit("q1")
+        submit("q2")
+        submit("q3") // 队列满：丢弃最旧的 q1，其 inFlight 键必须被释放
+        assertFalse("被丢弃任务的去重键必须释放", inFlight.contains("q1"))
+        assertTrue(inFlight.contains("q2"))
+        assertTrue(inFlight.contains("q3"))
+        gate.countDown()
+        exec.shutdown()
+        assertTrue(exec.awaitTermination(5, TimeUnit.SECONDS))
+        assertTrue(inFlight.isEmpty())
+
+        // 线程池关闭后提交：不抛异常，且键被释放
+        inFlight.add("late")
+        exec.execute(KeyedTask("late") { inFlight.remove("late") })
+        assertFalse(inFlight.contains("late"))
+    }
+
+    @Test
+    fun clipboardPollBacksOffWhenScreenOff() {
+        assertEquals(1_500L, ProximityService.clipboardPollIntervalMs(true))
+        assertTrue(ProximityService.clipboardPollIntervalMs(false) >= 5_000L)
+    }
+
+    @Test
+    fun advertiseRetryBackoffIsMonotonicAndBounded() {
+        var prev = 0L
+        for (i in 0..10) {
+            val d = ProximityService.advertiseRetryDelayMs(i)
+            assertTrue(d >= prev)
+            assertTrue(d in 1_000L..60_000L)
+            prev = d
+        }
+    }
+
+    @Test
+    fun bootReceiverHandlesBootAndPackageReplaced() {
+        assertTrue(BootReceiver.isHandledAction(Intent.ACTION_BOOT_COMPLETED))
+        assertTrue(BootReceiver.isHandledAction(Intent.ACTION_MY_PACKAGE_REPLACED))
+        assertFalse(BootReceiver.isHandledAction(Intent.ACTION_PACKAGE_REPLACED))
+        assertFalse(BootReceiver.isHandledAction(null))
+    }
+}

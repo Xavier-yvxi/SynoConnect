@@ -1,0 +1,252 @@
+package com.btproximity
+
+import android.content.Context
+import java.io.EOFException
+import java.io.InputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+data class ClipboardSyncResult(
+    val ok: Boolean,
+    val hasRemoteText: Boolean = false,
+    val remoteText: String? = null,
+    val pcSeq: Long = 0L,
+    val message: String? = null,
+)
+
+object ClipboardSyncClient {
+    const val DEFAULT_PORT = 47823
+    const val DEFAULT_TIMEOUT_MS = 3500
+    const val MAC_LEN = 32
+    const val IV_LEN = 12
+    const val TAG_LEN = 16
+    const val SERVER_HELLO_LEN = BtpProtocol.CHALLENGE_LEN + MAC_LEN // 57
+    const val MAX_TEXT_BYTES = 256 * 1024
+
+    const val OP_PUSH_AND_PULL: Byte = 1
+    const val OP_PULL_ONLY: Byte = 2
+
+    const val STATUS_OK: Byte = 0
+    const val STATUS_NO_CHANGE: Byte = 1
+
+    private val SERVER_LABEL = "BTP1-CLIP-SRV".toByteArray(Charsets.US_ASCII)
+    private val ENC_LABEL = "BTP1-CLIP-ENC".toByteArray(Charsets.US_ASCII)
+    private val REQ_MAC_LABEL = "BTP1-CLIP-MAC".toByteArray(Charsets.US_ASCII)
+    private val RSP_MAC_LABEL = "BTP1-CLIP-RSP".toByteArray(Charsets.US_ASCII)
+    private val rng = SecureRandom()
+
+    fun buildServerChallengeMacInput(pcId: ByteArray, challenge: ByteArray): ByteArray =
+        ByteArray(SERVER_LABEL.size + pcId.size + challenge.size).apply {
+            System.arraycopy(SERVER_LABEL, 0, this, 0, SERVER_LABEL.size)
+            System.arraycopy(pcId, 0, this, SERVER_LABEL.size, pcId.size)
+            System.arraycopy(challenge, 0, this, SERVER_LABEL.size + pcId.size, challenge.size)
+        }
+
+    fun buildSessionKeyInput(pcId: ByteArray, challenge: ByteArray): ByteArray =
+        ByteArray(ENC_LABEL.size + pcId.size + challenge.size).apply {
+            System.arraycopy(ENC_LABEL, 0, this, 0, ENC_LABEL.size)
+            System.arraycopy(pcId, 0, this, ENC_LABEL.size, pcId.size)
+            System.arraycopy(challenge, 0, this, ENC_LABEL.size + pcId.size, challenge.size)
+        }
+
+    fun buildRequestMacInput(
+        pcId: ByteArray,
+        challenge: ByteArray,
+        op: Byte,
+        lastSeenPcSeq: Long,
+        iv: ByteArray,
+        cipherAndTag: ByteArray,
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(
+            REQ_MAC_LABEL.size + pcId.size + challenge.size + 1 + 8 + iv.size + 4 + cipherAndTag.size
+        ).order(ByteOrder.BIG_ENDIAN)
+        buf.put(REQ_MAC_LABEL)
+        buf.put(pcId)
+        buf.put(challenge)
+        buf.put(op)
+        buf.putLong(lastSeenPcSeq)
+        buf.put(iv)
+        buf.putInt(cipherAndTag.size)
+        buf.put(cipherAndTag)
+        return buf.array()
+    }
+
+    fun buildResponseMacInput(
+        pcId: ByteArray,
+        challenge: ByteArray,
+        status: Byte,
+        pcSeq: Long,
+        iv: ByteArray,
+        cipherAndTag: ByteArray,
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(
+            RSP_MAC_LABEL.size + pcId.size + challenge.size + 1 + 8 + iv.size + 4 + cipherAndTag.size
+        ).order(ByteOrder.BIG_ENDIAN)
+        buf.put(RSP_MAC_LABEL)
+        buf.put(pcId)
+        buf.put(challenge)
+        buf.put(status)
+        buf.putLong(pcSeq)
+        buf.put(iv)
+        buf.putInt(cipherAndTag.size)
+        buf.put(cipherAndTag)
+        return buf.array()
+    }
+
+    fun sync(
+        context: Context,
+        host: String,
+        op: Byte,
+        textToPush: String?,
+        lastSeenPcSeq: Long,
+        port: Int = DEFAULT_PORT,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+    ): ClipboardSyncResult {
+        val initialHost = host.trim().ifEmpty { KeyVault.discoverPcIpThrottled(context).orEmpty() }
+        val first = syncOnce(context, initialHost, op, textToPush, lastSeenPcSeq, port, timeoutMs)
+        if (first.ok && initialHost.isNotBlank()) {
+            KeyVault.recordAuthenticatedPcIp(context, initialHost)
+        }
+        if (!first.ok && first.message != null &&
+            (first.message.contains("超时") || first.message.contains("失败") || first.message.contains("未发现"))
+        ) {
+            val discovered = KeyVault.discoverPcIpThrottled(context)
+            if (!discovered.isNullOrBlank() && discovered != initialHost) {
+                val second = syncOnce(context, discovered, op, textToPush, lastSeenPcSeq, port, timeoutMs)
+                if (second.ok) {
+                    KeyVault.recordAuthenticatedPcIp(context, discovered)
+                }
+                return second
+            }
+        }
+        return first
+    }
+
+    private fun syncOnce(
+        context: Context,
+        host: String,
+        op: Byte,
+        textToPush: String?,
+        lastSeenPcSeq: Long,
+        port: Int = DEFAULT_PORT,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+    ): ClipboardSyncResult {
+        val trimmedHost = host.trim()
+        if (trimmedHost.isEmpty()) return ClipboardSyncResult(ok = false, message = "未发现电脑 IP")
+        if (port !in 1..65535) return ClipboardSyncResult(ok = false, message = "无效端口: $port")
+        if (!KeyVault.isPaired(context)) return ClipboardSyncResult(ok = false, message = "尚未配对")
+
+        var sessionKey: ByteArray? = null
+        return try {
+            Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.soTimeout = timeoutMs
+                socket.connect(InetSocketAddress(trimmedHost, port), timeoutMs)
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+
+                // 1. 读 ServerHello
+                val hello = readExact(input, SERVER_HELLO_LEN)
+                val challenge = hello.copyOfRange(0, BtpProtocol.CHALLENGE_LEN)
+                val serverMac = hello.copyOfRange(BtpProtocol.CHALLENGE_LEN, SERVER_HELLO_LEN)
+                if (!KeyVault.verifyClipboardServerChallenge(context, challenge, serverMac)) {
+                    return ClipboardSyncResult(ok = false, message = "电脑端剪贴板服务身份验证失败")
+                }
+
+                // 2. 派生会话 AES-256 密钥
+                sessionKey = KeyVault.deriveClipboardSessionKey(context, challenge)
+                    ?: return ClipboardSyncResult(ok = false, message = "无法派生剪贴板会话密钥")
+
+                // 3. 加密待推送文本（若有）
+                val iv = ByteArray(IV_LEN)
+                var cipherAndTag = ByteArray(0)
+                if (op == OP_PUSH_AND_PULL && !textToPush.isNullOrEmpty()) {
+                    val plain = textToPush.toByteArray(Charsets.UTF_8)
+                    if (plain.size > MAX_TEXT_BYTES) {
+                        return ClipboardSyncResult(ok = false, message = "剪贴板文本过大（超过 256KB）")
+                    }
+                    rng.nextBytes(iv)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, iv))
+                    cipherAndTag = cipher.doFinal(plain)
+                }
+
+                val reqMac = KeyVault.signClipboardRequest(context, challenge, op, lastSeenPcSeq, iv, cipherAndTag)
+                    ?: return ClipboardSyncResult(ok = false, message = "签名剪贴板请求失败")
+
+                val reqBuf = ByteBuffer.allocate(1 + 8 + IV_LEN + 4 + cipherAndTag.size + MAC_LEN)
+                    .order(ByteOrder.BIG_ENDIAN)
+                reqBuf.put(op)
+                reqBuf.putLong(lastSeenPcSeq)
+                reqBuf.put(iv)
+                reqBuf.putInt(cipherAndTag.size)
+                reqBuf.put(cipherAndTag)
+                reqBuf.put(reqMac)
+                output.write(reqBuf.array())
+                output.flush()
+
+                // 4. 读响应头 status(1) | pcSeq(8) | iv(12) | cipherLen(4)
+                val rspHdr = readExact(input, 1 + 8 + IV_LEN + 4)
+                val rspBuf = ByteBuffer.wrap(rspHdr).order(ByteOrder.BIG_ENDIAN)
+                val status = rspBuf.get()
+                val pcSeq = rspBuf.getLong()
+                val rspIv = ByteArray(IV_LEN).also { rspBuf.get(it) }
+                val rspCipherLen = rspBuf.getInt()
+                if (rspCipherLen < 0 || rspCipherLen > MAX_TEXT_BYTES + TAG_LEN) {
+                    return ClipboardSyncResult(ok = false, message = "电脑端返回非法密文长度")
+                }
+
+                val rspCipher = if (rspCipherLen > 0) readExact(input, rspCipherLen) else ByteArray(0)
+                val rspMac = readExact(input, MAC_LEN)
+                if (!KeyVault.verifyClipboardResponse(context, challenge, status, pcSeq, rspIv, rspCipher, rspMac)) {
+                    return ClipboardSyncResult(ok = false, message = "电脑端剪贴板响应签名校验失败")
+                }
+
+                if (status == STATUS_OK && rspCipher.size >= TAG_LEN) {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, rspIv))
+                    val plain = cipher.doFinal(rspCipher)
+                    val remoteText = String(plain, Charsets.UTF_8)
+                    ClipboardSyncResult(
+                        ok = true,
+                        hasRemoteText = true,
+                        remoteText = remoteText,
+                        pcSeq = pcSeq,
+                        message = "已从电脑同步最新剪贴板",
+                    )
+                } else {
+                    ClipboardSyncResult(
+                        ok = true,
+                        hasRemoteText = false,
+                        pcSeq = pcSeq,
+                        message = if (op == OP_PUSH_AND_PULL && !textToPush.isNullOrEmpty()) "已推送到电脑剪贴板" else "电脑剪贴板无更新",
+                    )
+                }
+            }
+        } catch (_: SocketTimeoutException) {
+            ClipboardSyncResult(ok = false, message = "连接电脑剪贴板服务超时（请确认桌面端 SynoConnect 已打开）")
+        } catch (e: Exception) {
+            ClipboardSyncResult(ok = false, message = "剪贴板同步失败: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            sessionKey?.fill(0)
+        }
+    }
+
+    private fun readExact(input: InputStream, len: Int): ByteArray {
+        val buf = ByteArray(len)
+        var off = 0
+        while (off < len) {
+            val n = input.read(buf, off, len - off)
+            if (n < 0) throw EOFException("对端关闭连接")
+            off += n
+        }
+        return buf
+    }
+}

@@ -1,0 +1,2050 @@
+package com.btproximity
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.*
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.ParcelUuid
+import android.provider.MediaStore
+import android.util.Log
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.btproximity.KeyVault.autoClipboardSync
+import com.btproximity.KeyVault.autoSyncScreenshots
+import com.btproximity.KeyVault.bgClipboardAutoRelay
+import com.btproximity.KeyVault.callDuckingEnabled
+import com.btproximity.KeyVault.lastPcInboxSeq
+import com.btproximity.KeyVault.lastPcIp
+import com.btproximity.KeyVault.lastSeenPcClipboardSeq
+import com.btproximity.KeyVault.lowBatteryGuardEnabled
+import com.btproximity.KeyVault.lowBatteryThreshold
+import com.btproximity.KeyVault.notificationMirrorEnabled
+import com.btproximity.KeyVault.p2pEnabled
+import com.btproximity.KeyVault.requireUnlocked
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/**
+ * 前台服务:作为 BLE 外设广播固定 Service UUID,收到 PC 的挑战后用 Keystore 中的密钥应答。
+ * 调用前需已授予 BLUETOOTH_ADVERTISE / BLUETOOTH_CONNECT (API 31+) 或 BLUETOOTH / BLUETOOTH_ADMIN (API 26-30)。
+ * 绝不在日志中输出任何密钥字节或配对串。
+ */
+@SuppressLint("MissingPermission")
+class ProximityService : Service() {
+    @Volatile
+    private var gatt: BluetoothGattServer? = null
+
+    @Volatile
+    private var p2pServer: P2pChallengeServer? = null
+
+    @Volatile
+    private var advertising = false
+
+    @Volatile
+    private var destroyed = false
+
+    @Volatile
+    private var foregroundStarted = false
+
+    private var receiverRegistered = false
+    private var batteryReceiverRegistered = false
+    private var clipboardListenerRegistered = false
+    @Volatile
+    private var clipboardThread: Thread? = null
+    @Volatile
+    private var lastAppliedRemoteClip: String? = null
+    @Volatile
+    private var lastPushedLocalClip: String? = null
+    @Volatile
+    private var lastRelayLaunchMs: Long = 0L
+    @Volatile
+    private var lastStalenessPollMs: Long = 0L
+    private val batteryExecutor = Executors.newSingleThreadExecutor()
+    private val subscribed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val authenticatedBleDevices: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val deviceMtu = ConcurrentHashMap<String, Int>()
+    private val preparedWrites = ConcurrentHashMap<String, ByteArrayOutputStream>()
+    private val preparedWriteUuids = ConcurrentHashMap<String, java.util.UUID>()
+    private val notifyLock = Any()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingStartRunnable: Runnable? = null
+    private var advRetryRunnable: Runnable? = null
+    private var advRetryAttempt = 0
+    private val inboxNotificationSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    private val lastUnbindNotifyByPc = ConcurrentHashMap<String, Long>()
+    private val mirrorStateListener: () -> Unit = { notifyStateChanged() }
+    private var ringPlayer: MediaPlayer? = null
+    private var savedAlarmVolume: Int = -1
+    @Volatile
+    private var lastDeviceStatusPushMs: Long = 0L
+    @Volatile
+    private var torchBlinkThread: Thread? = null
+    private var phoneStateReceiverRegistered = false
+    private var screenshotObserver: android.database.ContentObserver? = null
+    private val screenshotSyncLock = Any()
+    @Volatile
+    private var lastSyncedScreenshotId: Long = -1L
+
+    private fun cancelPendingStart() {
+        pendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStartRunnable = null
+    }
+
+    private val btStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (destroyed || intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                    Log.i(TAG, "检测到蓝牙关闭，停止 GATT 与广播")
+                    cancelPendingStart()
+                    stopBle()
+                    lastError = "蓝牙已关闭"
+                    updateNotification("蓝牙已关闭，等待重新开启")
+                    notifyStateChanged()
+                }
+                BluetoothAdapter.STATE_ON -> {
+                    Log.i(TAG, "检测到蓝牙开启，500ms 后恢复 GATT 与广播")
+                    cancelPendingStart()
+                    val r = Runnable {
+                        pendingStartRunnable = null
+                        if (!destroyed && isRunning && hasRequiredBtPermissions(this@ProximityService) &&
+                            KeyVault.isPaired(this@ProximityService) && gatt == null
+                        ) {
+                            lastError = null
+                            startGatt()
+                        }
+                        notifyStateChanged()
+                    }
+                    pendingStartRunnable = r
+                    mainHandler.postDelayed(r, 500L)
+                }
+            }
+        }
+    }
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (destroyed || intent?.action != Intent.ACTION_BATTERY_CHANGED) return
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            if (level < 0 || scale <= 0) return
+            val pct = ((level * 100f) / scale).toInt().coerceIn(0, 100)
+            evaluateBatteryGuard(pct, forceSync = false)
+        }
+    }
+
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (destroyed || !autoClipboardSync) return@OnPrimaryClipChangedListener
+        val text = readLocalClipboardSafely()
+        if (text != null) {
+            if (!ClipboardSyncFilter.shouldPushLocalClipboard(text, lastAppliedRemoteClip, lastPushedLocalClip)) {
+                return@OnPrimaryClipChangedListener
+            }
+            batteryExecutor.execute {
+                syncClipboardOnce(ClipboardSyncClient.OP_PUSH_AND_PULL, text)
+            }
+            return@OnPrimaryClipChangedListener
+        }
+        // Android 10+ 后台读取剪贴板被系统拦截时，若用户开启了“后台自动瞬读”，拉起透明 1x1 窗口瞬时获取焦点读取
+        if (bgClipboardAutoRelay && KeyVault.isPaired(this)) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastRelayLaunchMs >= 1200L) {
+                lastRelayLaunchMs = now
+                try {
+                    startActivity(
+                        Intent(this, ClipboardRelayActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                            putExtra(ClipboardRelayActivity.EXTRA_SHOW_TOAST, false)
+                        }
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        destroyed = false
+        foregroundStarted = false
+        isRunning = true
+        activeInstance = this
+        registerBtStateReceiver()
+        registerBatteryReceiver()
+        registerClipboardObserver()
+        registerPhoneStateObserver()
+        registerScreenshotObserver()
+        RootMirrorClient.addStateListener(mirrorStateListener)
+        startClipboardSyncLoop()
+        if (notificationMirrorEnabled) {
+            SynoNotificationService.requestRebindIfEnabled(applicationContext)
+        }
+        if (KeyVault.isPaired(this)) {
+            Thread({
+                KeyVault.discoverPcIp(applicationContext)
+            }, "btp-udp-disc-init").apply {
+                isDaemon = true
+                start()
+            }
+        }
+        notifyStateChanged()
+    }
+
+    private fun registerClipboardObserver() {
+        if (clipboardListenerRegistered) return
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            cm.addPrimaryClipChangedListener(clipboardListener)
+            clipboardListenerRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterClipboardObserver() {
+        if (!clipboardListenerRegistered) return
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.removePrimaryClipChangedListener(clipboardListener)
+        } catch (_: Exception) {
+        } finally {
+            clipboardListenerRegistered = false
+        }
+    }
+
+    private fun readLocalClipboardSafely(): String? {
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+            val clip = cm.primaryClip ?: return null
+            if (clip.itemCount <= 0) return null
+            clip.getItemAt(0).coerceToText(this)?.toString()?.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun startClipboardSyncLoop() {
+        if (clipboardThread != null) return
+        val t = Thread({
+            while (!destroyed && isRunning) {
+                try {
+                    val host = KeyVault.resolvePcIp(this) ?: KeyVault.discoverPcIpThrottled(this)
+                    if (KeyVault.isPaired(this) && host != null) {
+                        if (autoClipboardSync) {
+                            val localClip = readLocalClipboardSafely()
+                            if (ClipboardSyncFilter.shouldPushLocalClipboard(localClip, lastAppliedRemoteClip, lastPushedLocalClip)) {
+                                syncClipboardOnce(ClipboardSyncClient.OP_PUSH_AND_PULL, localClip)
+                            } else {
+                                syncClipboardOnce(ClipboardSyncClient.OP_PULL_ONLY, null)
+                            }
+                        }
+                        pollInterconnectInbox(host)
+                        maybePushDeviceStatus(host)
+                    }
+                    if (KeyVault.isPaired(this)) {
+                        maybePollPcLockStaleness()
+                    }
+                } catch (_: Exception) {
+                }
+                try {
+                    Thread.sleep(clipboardPollIntervalMs(isScreenInteractive()))
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }, "btp-clip-sync").apply { isDaemon = true }
+        clipboardThread = t
+        t.start()
+    }
+
+    private fun isScreenInteractive(): Boolean = try {
+        (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive != false
+    } catch (_: Exception) {
+        true
+    }
+
+    private fun stopClipboardSyncLoop() {
+        val t = clipboardThread
+        clipboardThread = null
+        t?.interrupt()
+    }
+
+    private val clipboardSyncLock = Any()
+
+    private fun syncClipboardOnce(op: Byte, pushText: String?) = synchronized(clipboardSyncLock) {
+        val host = KeyVault.resolvePcIp(this) ?: KeyVault.discoverPcIpThrottled(this) ?: ""
+        if (!KeyVault.isPaired(this)) return@synchronized
+        val res = ClipboardSyncClient.sync(
+            context = applicationContext,
+            host = host,
+            op = op,
+            textToPush = pushText,
+            lastSeenPcSeq = applicationContext.lastSeenPcClipboardSeq,
+        )
+        if (res.ok && res.hasRemoteText && res.remoteText != null) {
+            applicationContext.lastSeenPcClipboardSeq = res.pcSeq
+            lastAppliedRemoteClip = res.remoteText
+            lastPushedLocalClip = res.remoteText
+            lastClipboardPreview = res.remoteText
+            lastClipboardStatus = "已自动同步（电脑 → 手机）"
+            mainHandler.post {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@post
+                    cm.setPrimaryClip(ClipData.newPlainText("SynoConnect", res.remoteText))
+                } catch (_: Exception) {
+                }
+            }
+            notifyStateChanged()
+        } else if (res.ok && op == ClipboardSyncClient.OP_PUSH_AND_PULL && !pushText.isNullOrEmpty()) {
+            lastPushedLocalClip = pushText
+            lastClipboardPreview = pushText
+            lastClipboardStatus = "已自动同步（手机 → 电脑）"
+            notifyStateChanged()
+        }
+    }
+
+    private fun pollInterconnectInbox(host: String) {
+        val after = applicationContext.lastPcInboxSeq
+        val items = InterconnectClient.pollPcInbox(applicationContext, host, after)
+        if (items.isEmpty()) return
+        for (item in items) {
+            if (item.seq > applicationContext.lastPcInboxSeq) {
+                applicationContext.lastPcInboxSeq = item.seq
+            }
+            when (item.kind) {
+                "url" -> {
+                    val u = item.url ?: continue
+                    if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+                        // Android 10+ 禁止后台服务直接 startActivity（被系统静默拦截且不抛异常），
+                        // 因此始终发一条可点击通知；App 在前台时再尝试直接打开。
+                        showInboxNotification("电脑推送了链接", u, Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+                        if (isAppInForeground) {
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+                "ring" -> {
+                    startFindPhoneRing()
+                }
+                "file" -> {
+                    val fid = item.fileId ?: continue
+                    val tmpDir = java.io.File(cacheDir, "inbox_dl").apply { mkdirs() }
+                    val labelName = item.fileName ?: "文件"
+                    var lastProgTick = 0L
+                    val showProg = item.fileSize > 2 * 1024 * 1024L
+                    if (showProg) updateDownloadProgressNotification(labelName, 0L, item.fileSize)
+                    val downloaded = try {
+                        InterconnectClient.downloadPcFileToFile(applicationContext, host, fid, tmpDir) { recv, total ->
+                            if (showProg) {
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                if (now - lastProgTick >= 800L) {
+                                    lastProgTick = now
+                                    updateDownloadProgressNotification(labelName, recv, total)
+                                }
+                            }
+                        }
+                    } finally {
+                        if (showProg) cancelDownloadProgressNotification()
+                    } ?: continue
+                    val savedName = try {
+                        saveDownloadedFile(downloaded.first, downloaded.second)
+                    } finally {
+                        downloaded.second.delete()
+                    }
+                    if (savedName != null) {
+                        val tapIntent = Intent(this, MainActivity::class.java).apply {
+                            action = ACTION_OPEN_DOWNLOADS_DIR
+                            putExtra(EXTRA_SAVED_FILE_NAME, savedName)
+                        }
+                        showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
+                    }
+                }
+                "mirror_start" -> {
+                    RootMirrorClient.startAsync(applicationContext, host) { status ->
+                        Log.i(TAG, "RootMirror: $status")
+                        notifyStateChanged()
+                    }
+                }
+                "mirror_stop" -> {
+                    RootMirrorClient.stop()
+                }
+                "open_notif" -> {
+                    RootMirrorClient.startAsync(applicationContext, host) { status ->
+                        Log.i(TAG, "RootMirror(notif): $status")
+                        notifyStateChanged()
+                    }
+                    SynoNotificationService.openNotificationByKey(applicationContext, item.url, item.fileName)
+                }
+            }
+        }
+    }
+
+    private fun updateDownloadProgressNotification(fileName: String, received: Long, total: Long) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            val progCh = "btp_inbox_prog"
+            nm.createNotificationChannel(
+                NotificationChannel(progCh, "文件接收进度", NotificationManager.IMPORTANCE_LOW)
+            )
+            val pct = if (total > 0L) ((received * 100L) / total).toInt().coerceIn(0, 100) else 0
+            val n = Notification.Builder(this, progCh)
+                .setContentTitle("正在接收电脑文件：$fileName")
+                .setContentText(if (total > 0L) "$pct% (${received / 1024 / 1024} / ${total / 1024 / 1024} MB)" else "已接收 ${received / 1024} KB")
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setProgress(100, pct, total <= 0L)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .build()
+            nm.notify(INBOX_NOTIFICATION_BASE - 1, n)
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelDownloadProgressNotification() {
+        try { getSystemService(NotificationManager::class.java)?.cancel(INBOX_NOTIFICATION_BASE - 1) } catch (_: Exception) {}
+    }
+
+    private fun saveDownloadedFile(rawName: String, sourceFile: java.io.File): String? {
+        val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "syno_file.bin" }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SynoConnect")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        sourceFile.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
+                    } ?: run {
+                        contentResolver.delete(uri, null, null)
+                        return null
+                    }
+                    contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                    var actualName = safeName
+                    contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { actualName = it }
+                    }
+                    actualName
+                } catch (e: Exception) {
+                    try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                    throw e
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SynoConnect")
+                dir.mkdirs()
+                var dst = java.io.File(dir, safeName)
+                if (dst.exists()) {
+                    val dot = safeName.lastIndexOf('.')
+                    val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+                    val ext = if (dot > 0) safeName.substring(dot) else ""
+                    for (i in 1..999) {
+                        val cand = java.io.File(dir, "${stem}_$i$ext")
+                        if (!cand.exists()) { dst = cand; break }
+                    }
+                }
+                sourceFile.inputStream().use { input ->
+                    dst.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+                }
+                dst.name
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "保存电脑文件失败: ${e.message}")
+            null
+        }
+    }
+
+    private fun startFindPhoneRing() {
+        mainHandler.post {
+            stopFindPhoneRingInternal(notify = false)
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null) {
+                    savedAlarmVolume = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                    am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
+                }
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                val player = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    setDataSource(applicationContext, uri)
+                    isLooping = true
+                    prepare()
+                    start()
+                }
+                ringPlayer = player
+                isRinging = true
+                startTorchStrobe()
+                showRingingNotification()
+                notifyStateChanged()
+            } catch (e: Exception) {
+                Log.w(TAG, "查找手机响铃失败: ${e.message}")
+                stopFindPhoneRingInternal(notify = true)
+            }
+        }
+    }
+
+    private fun stopFindPhoneRing() {
+        mainHandler.post {
+            stopFindPhoneRingInternal(notify = true)
+        }
+    }
+
+    private fun stopFindPhoneRingInternal(notify: Boolean) {
+        stopTorchStrobe()
+        try {
+            ringPlayer?.let { p ->
+                try { if (p.isPlaying) p.stop() } catch (_: Exception) {}
+                try { p.release() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
+        } finally {
+            ringPlayer = null
+        }
+
+        if (savedAlarmVolume >= 0) {
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.setStreamVolume(AudioManager.STREAM_ALARM, savedAlarmVolume, 0)
+            } catch (_: Exception) {}
+            savedAlarmVolume = -1
+        }
+
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.cancel(RING_NOTIFICATION_ID)
+        } catch (_: Exception) {}
+
+        isRinging = false
+        if (notify) notifyStateChanged()
+    }
+
+    private fun startTorchStrobe() {
+        stopTorchStrobe()
+        val t = Thread({
+            val cm = getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager ?: return@Thread
+            val camId = try {
+                cm.cameraIdList.firstOrNull { id ->
+                    cm.getCameraCharacteristics(id)
+                        .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                }
+            } catch (_: Exception) { null } ?: return@Thread
+            var on = false
+            try {
+                while (!Thread.currentThread().isInterrupted && isRinging && !destroyed) {
+                    on = !on
+                    try { cm.setTorchMode(camId, on) } catch (_: Exception) { break }
+                    Thread.sleep(320)
+                }
+            } catch (_: InterruptedException) {
+            } finally {
+                try { cm.setTorchMode(camId, false) } catch (_: Exception) {}
+            }
+        }, "btp-torch-strobe").apply { isDaemon = true }
+        torchBlinkThread = t
+        t.start()
+    }
+
+    private fun stopTorchStrobe() {
+        val t = torchBlinkThread
+        torchBlinkThread = null
+        t?.interrupt()
+    }
+
+    private fun maybePushDeviceStatus(host: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastDeviceStatusPushMs < 30_000L) return
+        lastDeviceStatusPushMs = now
+        try {
+            val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+            val statusIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val plugged = statusIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            val charging = plugged != 0
+            val ssid = readCurrentWifiSsid()
+            if (pct >= 0) {
+                InterconnectClient.sendDeviceStatus(
+                    context = applicationContext,
+                    host = host,
+                    batteryPct = pct,
+                    isCharging = charging,
+                    wifiSsid = ssid,
+                    deviceName = Build.MODEL,
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readCurrentWifiSsid(): String? = try {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+        val raw = wm?.connectionInfo?.ssid?.trim()?.trim('"')
+        if (raw.isNullOrBlank() || raw.equals("<unknown ssid>", ignoreCase = true)) null else raw
+    } catch (_: Exception) {
+        null
+    }
+
+    private val phoneStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (destroyed || !applicationContext.callDuckingEnabled) return
+            if (intent?.action != android.telephony.TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+            val stateExtra = intent.getStringExtra(android.telephony.TelephonyManager.EXTRA_STATE) ?: return
+            val mapped = when (stateExtra) {
+                android.telephony.TelephonyManager.EXTRA_STATE_RINGING -> "ringing"
+                android.telephony.TelephonyManager.EXTRA_STATE_OFFHOOK -> "offhook"
+                else -> "idle"
+            }
+            val host = KeyVault.resolvePcIp(applicationContext) ?: return
+            if (!KeyVault.isPaired(applicationContext)) return
+            Thread({
+                InterconnectClient.sendCallState(applicationContext, host, mapped)
+            }, "btp-call-duck").apply { isDaemon = true }.start()
+        }
+    }
+
+    private fun registerPhoneStateObserver() {
+        if (phoneStateReceiverRegistered) return
+        try {
+            val filter = IntentFilter(android.telephony.TelephonyManager.ACTION_PHONE_STATE_CHANGED)
+            ContextCompat.registerReceiver(this, phoneStateReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            phoneStateReceiverRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterPhoneStateObserver() {
+        if (!phoneStateReceiverRegistered) return
+        try { unregisterReceiver(phoneStateReceiver) } catch (_: Exception) {}
+        phoneStateReceiverRegistered = false
+    }
+
+    private fun registerScreenshotObserver() {
+        if (screenshotObserver != null) return
+        val obs = object : android.database.ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                if (destroyed || !applicationContext.autoSyncScreenshots) return
+                batteryExecutor.execute {
+                    syncLatestScreenshotIfNew()
+                }
+            }
+        }
+        try {
+            contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, obs)
+            screenshotObserver = obs
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterScreenshotObserver() {
+        val obs = screenshotObserver ?: return
+        screenshotObserver = null
+        try { contentResolver.unregisterContentObserver(obs) } catch (_: Exception) {}
+    }
+
+    private fun syncLatestScreenshotIfNew() {
+        synchronized(screenshotSyncLock) {
+            if (destroyed || !applicationContext.autoSyncScreenshots) return
+            val host = KeyVault.resolvePcIp(applicationContext) ?: return
+            if (!KeyVault.isPaired(applicationContext)) return
+        val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.MediaColumns.IS_PENDING,
+            )
+        } else {
+            arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.DATE_ADDED,
+            )
+        }
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.MediaColumns.IS_PENDING} = 0"
+        } else {
+            null
+        }
+        try {
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                null,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC",
+            )?.use { c ->
+                if (!c.moveToFirst()) return
+                val id = c.getLong(0)
+                val name = c.getString(1) ?: "screenshot.png"
+                val relPath = c.getString(2) ?: ""
+                val addedSec = c.getLong(3)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.getInt(4) != 0) return
+                if (id == lastSyncedScreenshotId) return
+                val ageSec = (System.currentTimeMillis() / 1000L) - addedSec
+                if (ageSec > 20) return
+                if (!relPath.contains("Screenshot", ignoreCase = true) &&
+                    !name.contains("Screenshot", ignoreCase = true) &&
+                    !name.contains("截屏")
+                ) return
+
+                val imgUri = android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                val rawBytes = contentResolver.openInputStream(imgUri)?.use { it.readBytes() } ?: return
+                if (rawBytes.isEmpty() || rawBytes.size > 12 * 1024 * 1024) return
+                lastSyncedScreenshotId = id
+                InterconnectClient.sendClipboardImage(applicationContext, host, name, rawBytes)
+            }
+        } catch (_: Exception) {
+        }
+        }
+    }
+
+    private fun showRingingNotification() {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(RING_CHANNEL, "查找手机响铃", NotificationManager.IMPORTANCE_HIGH).apply {
+                    setSound(null, null)
+                }
+            )
+            val stopIntent = Intent(this, ProximityService::class.java).setAction(ACTION_STOP_RING)
+            val stopPi = PendingIntent.getService(
+                this,
+                3,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val action = Notification.Action.Builder(
+                android.R.drawable.ic_media_pause,
+                "停止响铃",
+                stopPi
+            ).build()
+            val n = Notification.Builder(this, RING_CHANNEL)
+                .setContentTitle("正在查找手机（最大音量外放）")
+                .setContentText("点击「停止响铃」或此通知即可关闭铃声并恢复原音量")
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setOngoing(true)
+                .setContentIntent(stopPi)
+                .addAction(action)
+                .build()
+            nm.notify(RING_NOTIFICATION_ID, n)
+        } catch (_: Exception) {}
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            Log.i(TAG, "收到停止指令")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_SYNC_P2P) {
+            if (!foregroundStarted || destroyed) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            if (KeyVault.isPaired(this)) {
+                syncP2p()
+                notifyStateChanged()
+            }
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_SYNC_BATTERY_GUARD) {
+            if (!foregroundStarted || destroyed) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            val pct = currentBatteryPercent ?: readCurrentBatteryPercent()
+            if (pct != null) {
+                evaluateBatteryGuard(pct, forceSync = true)
+            }
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_STOP_RING) {
+            stopFindPhoneRing()
+            if (!isRunning) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_SYNC_CLIPBOARD) {
+            if (!foregroundStarted || destroyed) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            val text = intent.getStringExtra(EXTRA_CLIPBOARD_TEXT)
+            batteryExecutor.execute {
+                val shouldPush = ClipboardSyncFilter.shouldPushLocalClipboard(text, lastAppliedRemoteClip, lastPushedLocalClip)
+                val op = if (shouldPush) ClipboardSyncClient.OP_PUSH_AND_PULL else ClipboardSyncClient.OP_PULL_ONLY
+                syncClipboardOnce(op, if (shouldPush) text else null)
+            }
+            return START_STICKY
+        }
+        if (!startForegroundCompat()) {
+            isRunning = false
+            notifyStateChanged()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        foregroundStarted = true
+        isRunning = true
+        if (!hasRequiredBtPermissions(this)) {
+            Log.w(TAG, "缺少蓝牙权限，不启动广播")
+            lastError = "缺少蓝牙权限"
+            updateNotification("缺少蓝牙权限，请在应用内授权")
+            isRunning = false
+            notifyStateChanged()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!KeyVault.isPaired(this)) {
+            Log.w(TAG, "未配对,不启动广播")
+            lastError = "未配对"
+            isRunning = false
+            notifyStateChanged()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        lastError = null
+        if (gatt == null) startGatt()
+        syncP2p()
+        notifyStateChanged()
+        return START_STICKY
+    }
+
+    private fun registerBtStateReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(btStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(btStateReceiver, filter)
+            }
+            receiverRegistered = true
+        } catch (e: Exception) {
+            Log.e(TAG, "注册蓝牙状态监听失败: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun unregisterBtStateReceiver() {
+        if (!receiverRegistered) return
+        try {
+            unregisterReceiver(btStateReceiver)
+        } catch (_: IllegalArgumentException) {
+        } finally {
+            receiverRegistered = false
+        }
+    }
+
+    private fun registerBatteryReceiver() {
+        if (batteryReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        try {
+            val sticky = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(batteryReceiver, filter)
+            }
+            batteryReceiverRegistered = true
+            sticky?.let {
+                val level = it.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = it.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                if (level >= 0 && scale > 0) {
+                    evaluateBatteryGuard(((level * 100f) / scale).toInt().coerceIn(0, 100), forceSync = false)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "注册电量监听失败: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun unregisterBatteryReceiver() {
+        if (!batteryReceiverRegistered) return
+        try {
+            unregisterReceiver(batteryReceiver)
+        } catch (_: IllegalArgumentException) {
+        } finally {
+            batteryReceiverRegistered = false
+        }
+    }
+
+    private fun readCurrentBatteryPercent(): Int? {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager ?: return null
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        return if (pct in 0..100) pct else null
+    }
+
+    private fun showPcUnboundNotification(pcName: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            nm.createNotificationChannel(
+                NotificationChannel(INBOX_CHANNEL, "电脑推送（链接 / 文件）", NotificationManager.IMPORTANCE_HIGH)
+            )
+            val tapIntent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                901,
+                tapIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = Notification.Builder(this, INBOX_CHANNEL)
+                .setContentTitle("设备已解绑提醒")
+                .setContentText("电脑「$pcName」已解除与本机的绑定，靠近解锁已暂停。点击重新扫码配对。")
+                .setStyle(Notification.BigTextStyle().bigText("电脑「$pcName」已解除与本机的绑定，靠近解锁与互联已暂停。如需继续使用请点击打开应用重新扫码配对。"))
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            nm.notify(INBOX_NOTIFICATION_BASE - 2, n)
+        } catch (_: Exception) {}
+    }
+
+    private fun showInboxNotification(title: String, text: String, tapIntent: Intent?) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(INBOX_CHANNEL, "电脑推送（链接 / 文件）", NotificationManager.IMPORTANCE_HIGH)
+            )
+            val b = Notification.Builder(this, INBOX_CHANNEL)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(Notification.BigTextStyle().bigText(text))
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setAutoCancel(true)
+            if (tapIntent != null) {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    inboxNotificationSeq.get(),
+                    tapIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                b.setContentIntent(pi)
+            }
+            // 每条推送独立 ID，避免连续推送互相覆盖，也不再占用「低电量提醒」通知
+            nm.notify(INBOX_NOTIFICATION_BASE + (inboxNotificationSeq.getAndIncrement() and 0xFF), b.build())
+        } catch (e: Exception) {
+            Log.w(TAG, "发送推送通知失败: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun showBatteryAlertNotification(title: String, text: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(BATTERY_CHANNEL, "低电量保护提醒", NotificationManager.IMPORTANCE_HIGH)
+            )
+            val n = Notification.Builder(this, BATTERY_CHANNEL)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(BATTERY_NOTIFICATION_ID, n)
+        } catch (e: Exception) {
+            Log.w(TAG, "发送低电量通知失败: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun sendBatteryCommandToPc(cmd: RemoteCommand) {
+        val host = KeyVault.resolvePcIp(this) ?: return
+        if (!KeyVault.isPaired(this)) return
+        val appCtx = applicationContext
+        batteryExecutor.execute {
+            try {
+                val snap = PcControlClient.execute(appCtx, host, cmd)
+                if (!snap.ok) {
+                    Log.w(TAG, "同步低电量保护状态失败(${cmd.wireName}): ${snap.message}")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "同步低电量保护状态异常(${cmd.wireName}): ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun evaluateBatteryGuard(pct: Int, forceSync: Boolean) {
+        currentBatteryPercent = pct
+        val enabled = lowBatteryGuardEnabled
+        val threshold = lowBatteryThreshold
+        if (!enabled) {
+            if (lowBatteryLockPaused) {
+                lowBatteryLockPaused = false
+                sendBatteryCommandToPc(RemoteCommand.LOW_BATTERY_RESUME)
+            }
+            notifyStateChanged()
+            return
+        }
+
+        if (pct <= threshold) {
+            if (!lowBatteryLockPaused) {
+                lowBatteryLockPaused = true
+                showBatteryAlertNotification(
+                    "低电量提醒（当前 $pct%）",
+                    "手机电量低于阈值 $threshold%，已自动暂停电脑断联后锁屏"
+                )
+                sendBatteryCommandToPc(RemoteCommand.LOW_BATTERY_PAUSE)
+            } else if (forceSync) {
+                sendBatteryCommandToPc(RemoteCommand.LOW_BATTERY_PAUSE)
+            }
+        } else {
+            if (lowBatteryLockPaused) {
+                lowBatteryLockPaused = false
+                showBatteryAlertNotification(
+                    "电量已恢复（当前 $pct%）",
+                    "已超过阈值 $threshold%，已自动恢复电脑断联后锁屏"
+                )
+                sendBatteryCommandToPc(RemoteCommand.LOW_BATTERY_RESUME)
+            } else if (forceSync) {
+                sendBatteryCommandToPc(RemoteCommand.LOW_BATTERY_RESUME)
+            }
+        }
+        notifyStateChanged()
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openMainIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openMainPi = PendingIntent.getActivity(
+            this,
+            201,
+            openMainIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val syncIntent = Intent(this, ClipboardRelayActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            putExtra(ClipboardRelayActivity.EXTRA_SHOW_TOAST, true)
+        }
+        val syncPi = PendingIntent.getActivity(
+            this,
+            202,
+            syncIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val syncAction = Notification.Action.Builder(
+            android.R.drawable.ic_menu_share,
+            "同步剪贴板",
+            syncPi
+        ).build()
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle("SynoConnect 运行中")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentIntent(openMainPi)
+            .setOngoing(true)
+            .addAction(syncAction)
+            .build()
+    }
+
+    private fun startForegroundCompat(): Boolean {
+        return try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "BtProximity", NotificationManager.IMPORTANCE_LOW)
+            )
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification("正在初始化蓝牙广播…"),
+                fgsType
+            )
+            true
+        } catch (e: SecurityException) {
+            Log.e(TAG, "启动前台服务缺少权限: ${e.message}")
+            lastError = "缺少蓝牙权限，无法启动前台服务"
+            false
+        } catch (e: Exception) {
+            Log.e(TAG, "启动前台服务失败: ${e.javaClass.simpleName}: ${e.message}")
+            lastError = "前台服务启动失败: ${e.javaClass.simpleName}"
+            false
+        }
+    }
+
+    private fun updateNotification(text: String) {
+        if (destroyed || !isRunning || !foregroundStarted) return
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildNotification(text))
+        } catch (e: Exception) {
+            Log.w(TAG, "更新通知失败: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun bluetoothAdapter(): BluetoothAdapter? =
+        (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+
+    private fun isBluetoothEnabled(adapter: BluetoothAdapter): Boolean? = try {
+        adapter.isEnabled
+    } catch (e: SecurityException) {
+        Log.e(TAG, "检查蓝牙开关缺少权限: ${e.message}")
+        lastError = "缺少蓝牙权限"
+        updateNotification("缺少蓝牙权限，请在应用内授权")
+        notifyStateChanged()
+        null
+    } catch (e: Exception) {
+        Log.e(TAG, "检查蓝牙开关异常: ${e.javaClass.simpleName}: ${e.message}")
+        lastError = "蓝牙状态异常: ${e.javaClass.simpleName}"
+        notifyStateChanged()
+        null
+    }
+
+    private fun startGatt() {
+        if (destroyed) return
+        val mgr = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = mgr?.adapter
+        if (adapter == null) {
+            lastError = "设备无蓝牙适配器"
+            updateNotification("设备不支持蓝牙")
+            notifyStateChanged()
+            return
+        }
+        val enabled = isBluetoothEnabled(adapter) ?: return
+        if (!enabled) {
+            Log.w(TAG, "蓝牙未开启，等待开启后自动恢复")
+            lastError = "蓝牙未开启"
+            updateNotification("蓝牙未开启，等待开启后自动广播")
+            notifyStateChanged()
+            return
+        }
+        val server = try {
+            mgr.openGattServer(this, callback)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "openGattServer 缺少权限: ${e.message}")
+            lastError = "缺少蓝牙权限"
+            updateNotification("缺少蓝牙权限，请在应用内授权")
+            notifyStateChanged()
+            return
+        } catch (e: Exception) {
+            Log.e(TAG, "openGattServer 异常: ${e.javaClass.simpleName}: ${e.message}")
+            lastError = "GATT 启动异常: ${e.javaClass.simpleName}"
+            updateNotification("GATT 服务启动失败")
+            notifyStateChanged()
+            return
+        }
+        if (server == null) {
+            Log.e(TAG, "openGattServer 失败(返回 null)")
+            lastError = "openGattServer 失败"
+            updateNotification("GATT 服务创建失败")
+            notifyStateChanged()
+            return
+        }
+        gatt = server
+
+        val svc = BluetoothGattService(BtpProtocol.SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        svc.addCharacteristic(
+            BluetoothGattCharacteristic(
+                BtpProtocol.CHALLENGE_UUID,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                BluetoothGattCharacteristic.PERMISSION_WRITE
+            )
+        )
+        val resp = BluetoothGattCharacteristic(
+            BtpProtocol.RESPONSE_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+        resp.addDescriptor(
+            BluetoothGattDescriptor(
+                BtpProtocol.CCCD_UUID,
+                BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+            )
+        )
+        svc.addCharacteristic(resp)
+        svc.addCharacteristic(
+            BluetoothGattCharacteristic(
+                BtpProtocol.IP_SYNC_UUID,
+                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE,
+                BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
+            )
+        )
+        try {
+            server.addService(svc)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "addService 缺少权限: ${e.message}")
+            lastError = "缺少蓝牙权限"
+            stopBle()
+            notifyStateChanged()
+        } catch (e: Exception) {
+            Log.e(TAG, "addService 异常: ${e.javaClass.simpleName}: ${e.message}")
+            lastError = "添加 GATT 服务失败"
+            stopBle()
+            notifyStateChanged()
+        }
+    }
+
+    private fun startAdvertising() {
+        if (destroyed || !isRunning || gatt == null) return
+        val adapter = bluetoothAdapter()
+        if (adapter == null) {
+            setAdvertising(false)
+            lastError = "设备无蓝牙适配器"
+            updateNotification("设备不支持蓝牙")
+            notifyStateChanged()
+            return
+        }
+        val enabled = isBluetoothEnabled(adapter) ?: run {
+            setAdvertising(false)
+            return
+        }
+        if (!enabled) {
+            setAdvertising(false)
+            lastError = "蓝牙未开启"
+            updateNotification("蓝牙未开启，等待开启后自动广播")
+            notifyStateChanged()
+            return
+        }
+        val adv = try {
+            adapter.bluetoothLeAdvertiser
+        } catch (e: SecurityException) {
+            setAdvertising(false)
+            lastError = "缺少蓝牙广播权限"
+            updateNotification("缺少蓝牙广播权限")
+            Log.e(TAG, "获取 bluetoothLeAdvertiser 缺少权限: ${e.message}")
+            notifyStateChanged()
+            return
+        } catch (e: Exception) {
+            setAdvertising(false)
+            lastError = "BLE 广播器不可用: ${e.javaClass.simpleName}"
+            updateNotification("BLE 广播不可用")
+            Log.e(TAG, "获取 bluetoothLeAdvertiser 异常: ${e.javaClass.simpleName}: ${e.message}")
+            notifyStateChanged()
+            return
+        }
+        if (adv == null) {
+            setAdvertising(false)
+            lastError = "当前设备不支持 BLE 广播"
+            updateNotification("设备不支持 BLE 广播")
+            Log.e(TAG, "bluetoothLeAdvertiser 为 null")
+            notifyStateChanged()
+            return
+        }
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setConnectable(true)
+            .setTimeout(0)
+            .build()
+        val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(BtpProtocol.SERVICE_UUID))
+            .build()
+        try {
+            adv.startAdvertising(settings, data, advCallback)
+        } catch (e: SecurityException) {
+            setAdvertising(false)
+            lastError = "缺少蓝牙广播权限"
+            updateNotification("缺少蓝牙广播权限")
+            Log.e(TAG, "startAdvertising 缺少权限: ${e.message}")
+            notifyStateChanged()
+        } catch (e: Exception) {
+            setAdvertising(false)
+            lastError = "启动广播异常: ${e.javaClass.simpleName}"
+            updateNotification("BLE 广播启动失败")
+            Log.e(TAG, "startAdvertising 异常: ${e.javaClass.simpleName}: ${e.message}")
+            notifyStateChanged()
+        }
+    }
+
+    private fun stopAdvertisingSafe() {
+        try {
+            val adapter = bluetoothAdapter() ?: return
+            if (adapter.isEnabled) {
+                adapter.bluetoothLeAdvertiser?.stopAdvertising(advCallback)
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "stopAdvertising 缺少权限: ${e.message}")
+        } catch (e: Exception) {
+            Log.w(TAG, "stopAdvertising 异常: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun stopBle() {
+        advRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        advRetryRunnable = null
+        advRetryAttempt = 0
+        // 即使 advertising 尚为 false（仍在启动途中），也主动调用 stopAdvertising 防止僵尸广播
+        stopAdvertisingSafe()
+        setAdvertising(false)
+        subscribed.clear()
+        authenticatedBleDevices.clear()
+        deviceMtu.clear()
+        preparedWrites.clear()
+        preparedWriteUuids.clear()
+        val oldGatt = gatt
+        gatt = null
+        try {
+            oldGatt?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "关闭 GATT 异常: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun setAdvertising(value: Boolean) {
+        advertising = value
+        isAdvertising = value
+    }
+
+    private fun safeSendResponse(
+        device: BluetoothDevice,
+        requestId: Int,
+        status: Int,
+        offset: Int,
+        value: ByteArray?,
+    ) {
+        try {
+            gatt?.sendResponse(device, requestId, status, offset, value)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "sendResponse 缺少权限: ${e.message}")
+        } catch (e: Exception) {
+            Log.w(TAG, "sendResponse 异常: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private val advCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(s: AdvertiseSettings) {
+            if (destroyed || !isRunning || gatt == null) {
+                stopAdvertisingSafe()
+                setAdvertising(false)
+                return
+            }
+            advRetryAttempt = 0
+            setAdvertising(true)
+            lastError = null
+            Log.i(TAG, "广播已开始")
+            updateNotification("正在广播，电脑可通过蓝牙确认手机在附近")
+            notifyStateChanged()
+        }
+
+        override fun onStartFailure(code: Int) {
+            if (code == AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED) {
+                // 同一回调已在广播中（例如蓝牙栈重复回调），视为成功
+                if (!destroyed && isRunning && gatt != null) setAdvertising(true)
+                return
+            }
+            setAdvertising(false)
+            if (destroyed || !isRunning) return
+            lastError = "广播失败 (code=$code)"
+            Log.e(TAG, "广播失败 code=$code")
+            updateNotification("广播失败 (code=$code)，稍后自动重试")
+            notifyStateChanged()
+            scheduleAdvertiseRetry(code)
+        }
+    }
+
+    /**
+     * TOO_MANY_ADVERTISERS / INTERNAL_ERROR 等广播失败通常是暂时的（其它 App 占用广播槽、蓝牙栈繁忙），
+     * 原实现失败一次就永久停止广播，直到用户重开蓝牙或重启服务。这里按退避间隔自动重试。
+     */
+    private fun scheduleAdvertiseRetry(code: Int) {
+        if (code == AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED || code == AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE) return
+        advRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        val delay = advertiseRetryDelayMs(advRetryAttempt)
+        advRetryAttempt++
+        val r = Runnable {
+            advRetryRunnable = null
+            if (!destroyed && isRunning && gatt != null && !advertising) {
+                Log.i(TAG, "重试 BLE 广播（第 $advRetryAttempt 次）")
+                stopAdvertisingSafe()
+                startAdvertising()
+            }
+        }
+        advRetryRunnable = r
+        mainHandler.postDelayed(r, delay)
+    }
+
+    private val callback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+            if (destroyed || !isRunning || gatt == null) return
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                startAdvertising()
+            } else {
+                lastError = "GATT 服务注册失败 (status=$status)"
+                Log.e(TAG, "onServiceAdded 失败 status=$status")
+                updateNotification("GATT 服务注册失败 (status=$status)")
+                notifyStateChanged()
+            }
+        }
+
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (newState != BluetoothProfile.STATE_CONNECTED) {
+                subscribed.remove(device.address)
+                authenticatedBleDevices.remove(device.address)
+                deviceMtu.remove(device.address)
+                preparedWrites.remove(device.address)
+                preparedWriteUuids.remove(device.address)
+            }
+        }
+
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            deviceMtu[device.address] = mtu
+            Log.d(TAG, "BLE MTU 已协商: $mtu")
+        }
+
+        override fun onCharacteristicReadRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            offset: Int,
+            characteristic: BluetoothGattCharacteristic,
+        ) {
+            when (characteristic.uuid) {
+                BtpProtocol.RESPONSE_UUID -> {
+                    if (offset == 0) {
+                        safeSendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, ByteArray(0))
+                    } else {
+                        safeSendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                    }
+                }
+                BtpProtocol.IP_SYNC_UUID -> {
+                    if (offset != 0) {
+                        safeSendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                        return
+                    }
+                    val wlanIp = KeyVault.findLocalWlanIpv4()
+                    val payload = if (wlanIp != null) {
+                        KeyVault.buildPhoneIpSync(this@ProximityService, wlanIp) ?: ByteArray(0)
+                    } else {
+                        ByteArray(0)
+                    }
+                    safeSendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, payload)
+                }
+                else -> {
+                    safeSendResponse(device, requestId, BluetoothGatt.GATT_READ_NOT_PERMITTED, offset, null)
+                }
+            }
+        }
+
+        override fun onDescriptorReadRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            offset: Int,
+            descriptor: BluetoothGattDescriptor,
+        ) {
+            if (descriptor.uuid == BtpProtocol.CCCD_UUID &&
+                descriptor.characteristic?.uuid == BtpProtocol.RESPONSE_UUID
+            ) {
+                if (offset != 0) {
+                    safeSendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                    return
+                }
+                val value = if (device.address in subscribed) {
+                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                } else {
+                    BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                }
+                safeSendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, value)
+            } else {
+                safeSendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
+            }
+        }
+
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            d: BluetoothGattDescriptor,
+            prepared: Boolean,
+            needsResponse: Boolean,
+            offset: Int,
+            value: ByteArray?,
+        ) {
+            val data = value ?: ByteArray(0)
+            val status = if (d.uuid != BtpProtocol.CCCD_UUID || d.characteristic?.uuid != BtpProtocol.RESPONSE_UUID) {
+                BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
+            } else if (prepared || offset != 0) {
+                BluetoothGatt.GATT_INVALID_OFFSET
+            } else if (data.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
+                subscribed.add(device.address)
+                BluetoothGatt.GATT_SUCCESS
+            } else if (data.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)) {
+                subscribed.remove(device.address)
+                BluetoothGatt.GATT_SUCCESS
+            } else {
+                BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
+            }
+            if (needsResponse) {
+                safeSendResponse(
+                    device,
+                    requestId,
+                    status,
+                    offset,
+                    if (status == BluetoothGatt.GATT_SUCCESS) data else null
+                )
+            }
+        }
+
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            c: BluetoothGattCharacteristic,
+            prepared: Boolean,
+            needsResponse: Boolean,
+            offset: Int,
+            value: ByteArray?,
+        ) {
+            val data = value ?: ByteArray(0)
+            if (c.uuid != BtpProtocol.CHALLENGE_UUID && c.uuid != BtpProtocol.IP_SYNC_UUID) {
+                if (needsResponse) {
+                    safeSendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
+                }
+                return
+            }
+            if (prepared) {
+                val status = appendPreparedWrite(device.address, c.uuid, offset, data)
+                if (needsResponse) {
+                    safeSendResponse(
+                        device,
+                        requestId,
+                        status,
+                        offset,
+                        if (status == BluetoothGatt.GATT_SUCCESS) data else null
+                    )
+                }
+                return
+            }
+            if (offset != 0) {
+                if (needsResponse) {
+                    safeSendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                }
+                return
+            }
+            val ok = if (c.uuid == BtpProtocol.IP_SYNC_UUID) {
+                handleIpSyncWrite(device.address, data)
+            } else {
+                handleChallenge(device, data)
+            }
+            if (needsResponse) {
+                safeSendResponse(
+                    device,
+                    requestId,
+                    if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE,
+                    offset,
+                    if (ok) data else null
+                )
+            }
+        }
+
+        override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+            val buf = preparedWrites.remove(device.address)
+            val charUuid = preparedWriteUuids.remove(device.address)
+            val status = if (!execute) {
+                BluetoothGatt.GATT_SUCCESS
+            } else if (buf == null) {
+                BluetoothGatt.GATT_FAILURE
+            } else {
+                val ok = if (charUuid == BtpProtocol.IP_SYNC_UUID) {
+                    handleIpSyncWrite(device.address, buf.toByteArray())
+                } else {
+                    handleChallenge(device, buf.toByteArray())
+                }
+                if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE
+            }
+            safeSendResponse(device, requestId, status, 0, null)
+        }
+    }
+
+    private fun formatPcNotificationText(bleConnected: Boolean): String {
+        val state = lastKnownPcLockState
+        return when (state) {
+            BtpProtocol.PC_STATE_UNLOCKED -> if (bleConnected) "电脑已解锁 · BLE 已连接" else "电脑已解锁"
+            BtpProtocol.PC_STATE_LOCKED -> if (bleConnected) "电脑已锁屏 · BLE 已连接" else "电脑已锁屏"
+            else -> if (bleConnected) "已连接电脑 · 等待同步电脑状态" else "正在广播，电脑可通过蓝牙确认手机在附近"
+        }
+    }
+
+    internal fun refreshPcNotification() {
+        val bleRecent = lastPcSyncMs > 0L && (System.currentTimeMillis() - lastPcSyncMs) <= 25_000L
+        updateNotification(formatPcNotificationText(bleConnected = bleRecent))
+    }
+
+    private fun maybePollPcLockStaleness() {
+        val now = System.currentTimeMillis()
+        if (now - lastPcSyncMs <= 25_000L || now - lastStalenessPollMs < 25_000L) return
+        lastStalenessPollMs = now
+
+        val pollHost = KeyVault.resolvePcIp(this) ?: KeyVault.discoverPcIpThrottled(applicationContext)
+        if (pollHost.isNullOrBlank()) {
+            updateNotification("未检测到电脑（可能已远离或已锁屏）")
+            return
+        }
+        val snap = try {
+            PcControlClient.execute(applicationContext, pollHost, RemoteCommand.STATUS)
+        } catch (_: Exception) {
+            null
+        }
+        if (snap != null && snap.ok) {
+            updatePcLockState(snap.locked)
+        } else {
+            updateNotification("未检测到电脑（可能已远离或已锁屏）")
+        }
+    }
+
+    private fun handleIpSyncWrite(deviceAddress: String, data: ByteArray): Boolean {
+        val unbind = BtpProtocol.parseUnbindNotice(data)
+        if (unbind != null) {
+            val (revokedPcId, remoteName) = unbind
+            val matchedName = KeyVault.handleRemoteUnbindNotice(applicationContext, revokedPcId, remoteName)
+            if (matchedName != null) {
+                val key = android.util.Base64.encodeToString(revokedPcId, android.util.Base64.NO_WRAP)
+                val now = System.currentTimeMillis()
+                val prev = lastUnbindNotifyByPc[key] ?: 0L
+                if (now - prev >= 10 * 60_000L) {
+                    lastUnbindNotifyByPc[key] = now
+                    showPcUnboundNotification(matchedName)
+                }
+                Log.w(TAG, "收到电脑「$matchedName」解绑通知，已标记并提醒用户重新配对")
+                notifyStateChanged()
+            }
+            return true
+        }
+        if (data.size == BtpProtocol.PC_STATE_LEN &&
+            data.copyOfRange(0, BtpProtocol.PC_STATE_LABEL.size).contentEquals(BtpProtocol.PC_STATE_LABEL)
+        ) {
+            val state = KeyVault.verifyPcStateSync(this, data) ?: return false
+            authenticatedBleDevices.add(deviceAddress)
+            lastKnownPcLockState = state
+            lastPcSyncMs = System.currentTimeMillis()
+            Log.i(TAG, "已通过 BLE GATT 同步电脑锁屏状态: ${formatPcLockStateLabel(state)}")
+            updateNotification(formatPcNotificationText(bleConnected = true))
+            notifyStateChanged()
+            return true
+        }
+        val pcIp = KeyVault.verifyPcIpSync(this, data) ?: return false
+        authenticatedBleDevices.add(deviceAddress)
+        lastPcSyncMs = System.currentTimeMillis()
+        KeyVault.recordAuthenticatedPcIp(applicationContext, pcIp)
+        Log.i(TAG, "已通过 BLE GATT 双向认证同步电脑 IP: $pcIp")
+        updateNotification(formatPcNotificationText(bleConnected = true))
+        notifyStateChanged()
+        return true
+    }
+
+    private fun appendPreparedWrite(address: String, uuid: java.util.UUID, offset: Int, data: ByteArray): Int {
+        if (offset < 0 || offset + data.size > MAX_PREPARED_WRITE_BYTES) {
+            preparedWrites.remove(address)
+            preparedWriteUuids.remove(address)
+            return BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
+        }
+        val buf = if (offset == 0) {
+            preparedWriteUuids[address] = uuid
+            ByteArrayOutputStream(data.size).also { preparedWrites[address] = it }
+        } else {
+            preparedWrites[address] ?: return BluetoothGatt.GATT_INVALID_OFFSET
+        }
+        synchronized(buf) {
+            if (offset != buf.size()) {
+                preparedWrites.remove(address)
+                preparedWriteUuids.remove(address)
+                return BluetoothGatt.GATT_INVALID_OFFSET
+            }
+            buf.write(data)
+        }
+        return BluetoothGatt.GATT_SUCCESS
+    }
+
+    private fun recordChallenge(result: String) {
+        lastChallengeAt = System.currentTimeMillis()
+        lastChallengeResult = result
+        notifyStateChanged()
+    }
+
+    private sealed class SignedResponse {
+        class Ok(val bytes: ByteArray, val isV2: Boolean) : SignedResponse()
+        class Declined(val reason: String) : SignedResponse()
+    }
+
+    /** 根据挑战版本号自动分发 v1 (HMAC-SHA256) 或 v2 (ECDSA P-256) 应答。 */
+    private fun signChallengeByVersion(challenge: ByteArray, unlocked: Boolean): SignedResponse {
+        if (challenge.size != BtpProtocol.CHALLENGE_LEN) {
+            return SignedResponse.Declined("失败(挑战格式无效)")
+        }
+        return when (challenge[0]) {
+            BtpProtocol.VERSION -> {
+                when (val r = KeyVault.respondV1(this, challenge, unlocked)) {
+                    is KeyVault.V1RespondResult.Success -> SignedResponse.Ok(r.response, isV2 = false)
+                    KeyVault.V1RespondResult.NotPaired -> SignedResponse.Declined("失败(未配对)")
+                    KeyVault.V1RespondResult.InvalidChallenge -> SignedResponse.Declined("失败(挑战格式无效)")
+                    is KeyVault.V1RespondResult.Error -> SignedResponse.Declined("失败(密钥异常: ${r.reason})")
+                }
+            }
+            EcdsaKeyVault.VERSION -> {
+                val pcId = KeyVault.pcId(this) ?: return SignedResponse.Declined("失败(未配对)")
+                if (!EcdsaKeyVault.hasKey()) {
+                    return SignedResponse.Declined("失败(未生成v2密钥)")
+                }
+                val resp = EcdsaKeyVault.signChallenge(pcId, challenge, unlocked)
+                    ?: return SignedResponse.Declined("失败(v2签名失败)")
+                SignedResponse.Ok(resp, isV2 = true)
+            }
+            else -> SignedResponse.Declined("失败(挑战格式无效)")
+        }
+    }
+
+    /** 返回 true 表示已发出应答。手机锁定且设置了"仅解锁时响应"则不应答。 */
+    private fun handleChallenge(device: BluetoothDevice, challenge: ByteArray): Boolean {
+        return try {
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val unlocked = km != null && !km.isDeviceLocked
+            if (requireUnlocked && !unlocked) {
+                recordChallenge("已拒绝(手机锁定)")
+                return false
+            }
+            val signed = when (val r = signChallengeByVersion(challenge, unlocked)) {
+                is SignedResponse.Ok -> r
+                is SignedResponse.Declined -> {
+                    recordChallenge(r.reason)
+                    return false
+                }
+            }
+            val resp = signed.bytes
+            if (device.address !in subscribed) {
+                recordChallenge("失败(未订阅通知)")
+                return false
+            }
+            val server = gatt
+            val ch = server?.getService(BtpProtocol.SERVICE_UUID)?.getCharacteristic(BtpProtocol.RESPONSE_UUID)
+            if (server == null || ch == null) {
+                recordChallenge("失败(找不到响应特征)")
+                return false
+            }
+            val mtu = deviceMtu[device.address]
+            if (mtu != null && mtu < resp.size + 3) {
+                Log.w(TAG, "当前 MTU=$mtu 小于应答所需 ${resp.size + 3} 字节，通知可能被截断")
+            }
+            val sent = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    server.notifyCharacteristicChanged(device, ch, false, resp) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    synchronized(notifyLock) {
+                        @Suppress("DEPRECATION")
+                        ch.value = resp
+                        @Suppress("DEPRECATION")
+                        server.notifyCharacteristicChanged(device, ch, false)
+                    }
+                }
+            } catch (e: SecurityException) {
+                Log.e(TAG, "notifyCharacteristicChanged 缺少权限: ${e.message}")
+                false
+            } catch (e: Exception) {
+                Log.e(TAG, "notifyCharacteristicChanged 异常: ${e.javaClass.simpleName}: ${e.message}")
+                false
+            }
+            if (sent) {
+                val state = if (unlocked) "已解锁" else "锁定"
+                val tag = if (signed.isV2) "v2 " else ""
+                recordChallenge("已应答 ${tag}($state)")
+                // 仅在当前 BLE 对端已通过 HMAC 双向认证（确认为已配对电脑）时，才将通知栏更新为「已连接电脑」
+                if (device.address in authenticatedBleDevices) {
+                    lastPcSyncMs = System.currentTimeMillis()
+                    updateNotification(formatPcNotificationText(bleConnected = true))
+                }
+            } else {
+                recordChallenge("失败(通知发送失败)")
+            }
+            sent
+        } catch (e: Exception) {
+            Log.e(TAG, "handleChallenge 异常: ${e.javaClass.simpleName}: ${e.message}")
+            recordChallenge("失败(${e.javaClass.simpleName})")
+            false
+        }
+    }
+
+    private fun syncP2p() {
+        if (p2pEnabled) {
+            if (p2pServer == null) startP2p()
+        } else {
+            stopP2p()
+        }
+    }
+
+    private fun startP2p() {
+        if (destroyed) return
+        if (lastPeerIp == null) {
+            lastPeerIp = lastPcIp
+        }
+        val server = P2pChallengeServer(
+            port = P2pChallengeServer.DEFAULT_PORT,
+            responder = ::handleTcpChallenge,
+            onStatus = { listening, err ->
+                isP2pListening = listening
+                if (!listening && err != null) {
+                    Log.w(TAG, "P2P TCP 监听未启动: $err")
+                } else if (listening) {
+                    Log.i(TAG, "P2P TCP/UDP 挑战与发现服务已监听端口 ${P2pChallengeServer.DEFAULT_PORT}")
+                }
+                notifyStateChanged()
+            },
+            discoveryResponder = ::handleDiscovery,
+            onPeerAuthenticated = { ip ->
+                KeyVault.recordAuthenticatedPcIp(applicationContext, ip)
+                notifyStateChanged()
+            },
+        )
+        if (server.start()) {
+            p2pServer = server
+        } else {
+            server.stop()
+        }
+    }
+
+    private fun handleDiscovery(
+        reqPcId: ByteArray,
+        nonce: ByteArray,
+        tsBytes: ByteArray,
+        pcMac: ByteArray,
+    ): ByteArray? {
+        return try {
+            KeyVault.respondDiscovery(this, reqPcId, nonce, tsBytes, pcMac, P2pChallengeServer.DEFAULT_PORT)
+        } catch (e: Exception) {
+            Log.e(TAG, "handleDiscovery 异常: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
+
+    private fun stopP2p() {
+        val old = p2pServer
+        p2pServer = null
+        old?.stop()
+        isP2pListening = false
+    }
+
+    private fun handleTcpChallenge(challenge: ByteArray): ByteArray? {
+        return try {
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val unlocked = km != null && !km.isDeviceLocked
+            if (requireUnlocked && !unlocked) {
+                recordChallenge("P2P 已拒绝(手机锁定)")
+                return null
+            }
+            when (val r = signChallengeByVersion(challenge, unlocked)) {
+                is SignedResponse.Ok -> {
+                    val state = if (unlocked) "已解锁" else "锁定"
+                    val tag = if (r.isV2) "v2 " else ""
+                    recordChallenge("P2P 已应答 ${tag}($state)")
+                    r.bytes
+                }
+                is SignedResponse.Declined -> {
+                    recordChallenge("P2P ${r.reason}")
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "handleTcpChallenge 异常: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
+
+    override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
+        destroyed = true
+        foregroundStarted = false
+        isRunning = false
+        cancelPendingStart()
+        unregisterBtStateReceiver()
+        unregisterBatteryReceiver()
+        unregisterClipboardObserver()
+        unregisterPhoneStateObserver()
+        unregisterScreenshotObserver()
+        RootMirrorClient.removeStateListener(mirrorStateListener)
+        stopClipboardSyncLoop()
+        stopFindPhoneRingInternal(notify = false)
+        batteryExecutor.shutdownNow()
+        stopBle()
+        stopP2p()
+        notifyStateChanged()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val TAG = "BtProximity"
+        const val CHANNEL = "btp"
+        private const val BATTERY_CHANNEL = "btp_battery"
+        private const val RING_CHANNEL = "btp_ring"
+        private const val NOTIFICATION_ID = 1
+        private const val BATTERY_NOTIFICATION_ID = 2
+        private const val RING_NOTIFICATION_ID = 3
+        private const val INBOX_CHANNEL = "btp_inbox"
+        private const val INBOX_NOTIFICATION_BASE = 1000
+        private const val MAX_PREPARED_WRITE_BYTES = 128
+        const val ACTION_STOP = "com.btproximity.STOP"
+        const val ACTION_STOP_RING = "com.btproximity.STOP_RING"
+        const val ACTION_SYNC_P2P = "com.btproximity.SYNC_P2P"
+        const val ACTION_SYNC_BATTERY_GUARD = "com.btproximity.SYNC_BATTERY_GUARD"
+        const val ACTION_SYNC_CLIPBOARD = "com.btproximity.SYNC_CLIPBOARD"
+        const val EXTRA_CLIPBOARD_TEXT = "clip_text"
+        const val ACTION_OPEN_DOWNLOADS_DIR = "com.btproximity.OPEN_DOWNLOADS_DIR"
+        const val EXTRA_SAVED_FILE_NAME = "saved_file_name"
+
+        /** 剪贴板 / 收件箱轮询间隔：亮屏 1.5s；熄屏 8s，避免 7x24 小时每 1.5s 两次 TCP+Keystore 握手耗电。 */
+        internal fun clipboardPollIntervalMs(screenInteractive: Boolean): Long =
+            if (screenInteractive) 1_500L else 8_000L
+
+        /** BLE 广播失败后的退避重试间隔：2s、5s、15s、30s，之后每 60s。 */
+        internal fun advertiseRetryDelayMs(attempt: Int): Long = when {
+            attempt <= 0 -> 2_000L
+            attempt == 1 -> 5_000L
+            attempt == 2 -> 15_000L
+            attempt == 3 -> 30_000L
+            else -> 60_000L
+        }
+
+        /** MainActivity 可见时为 true（由 Activity onResume/onPause 维护），用于决定能否直接拉起界面。 */
+        @Volatile
+        var isAppInForeground: Boolean = false
+
+        fun hasRequiredBtPermissions(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH) == PackageManager.PERMISSION_GRANTED &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADMIN) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var isAdvertising: Boolean = false
+            private set
+
+        @Volatile
+        var isP2pListening: Boolean = false
+            private set
+
+        @Volatile
+        var isRinging: Boolean = false
+            private set
+
+        @Volatile
+        var lastPeerIp: String? = null
+            private set
+
+        internal fun updateLastPeerIp(ip: String?) {
+            lastPeerIp = ip?.trim()?.takeIf { it.isNotEmpty() }
+            notifyStateChanged()
+        }
+
+        @Volatile
+        var lastError: String? = null
+            private set
+
+        @Volatile
+        var currentBatteryPercent: Int? = null
+            private set
+
+        @Volatile
+        var lowBatteryLockPaused: Boolean = false
+            private set
+
+        @Volatile
+        var lastClipboardStatus: String? = null
+            private set
+
+        @Volatile
+        var lastClipboardPreview: String? = null
+            private set
+
+        @Volatile
+        var lastChallengeAt: Long = 0L
+            private set
+
+        @Volatile
+        var lastChallengeResult: String? = null
+            private set
+
+        @Volatile
+        var lastKnownPcLockState: Byte = BtpProtocol.PC_STATE_UNKNOWN
+            private set
+
+        @Volatile
+        var lastPcSyncMs: Long = 0L
+            private set
+
+        @Volatile
+        private var activeInstance: ProximityService? = null
+
+        fun formatPcLockStateLabel(state: Byte): String = when (state) {
+            BtpProtocol.PC_STATE_UNLOCKED -> "电脑已解锁"
+            BtpProtocol.PC_STATE_LOCKED -> "电脑已锁屏"
+            else -> "电脑状态未知"
+        }
+
+        internal fun updatePcLockState(locked: Boolean?) {
+            val next = when (locked) {
+                true -> BtpProtocol.PC_STATE_LOCKED
+                false -> BtpProtocol.PC_STATE_UNLOCKED
+                null -> BtpProtocol.PC_STATE_UNKNOWN
+            }
+            lastKnownPcLockState = next
+            lastPcSyncMs = System.currentTimeMillis()
+            activeInstance?.refreshPcNotification()
+            notifyStateChanged()
+        }
+
+        @Volatile
+        var onStateChanged: (() -> Unit)? = null
+
+        internal fun recordError(message: String) {
+            lastError = message
+            notifyStateChanged()
+        }
+
+        private fun notifyStateChanged() {
+            onStateChanged?.invoke()
+        }
+    }
+}

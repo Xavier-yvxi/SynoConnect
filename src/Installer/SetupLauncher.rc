@@ -1,0 +1,34 @@
+#include <winver.h>
+
+1 ICON "AppIcon.ico"
+101 RCDATA "SynoConnect.msi"
+102 RCDATA "en-US.mst"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,6,97,0
+ PRODUCTVERSION 0,6,97,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "SynoConnect"
+            VALUE "FileDescription", "SynoConnect Setup"
+            VALUE "FileVersion", "0.6.97.0"
+            VALUE "InternalName", "SynoConnect-Setup"
+            VALUE "LegalCopyright", "MIT License - SynoConnect"
+            VALUE "OriginalFilename", "SynoConnect-Setup-0.6.97.exe"
+            VALUE "ProductName", "SynoConnect"
+            VALUE "ProductVersion", "0.6.97.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

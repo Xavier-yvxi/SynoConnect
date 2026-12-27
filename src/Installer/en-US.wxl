@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WixLocalization Culture="en-us" Codepage="1252" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+  <String Id="DowngradeError" Value="A newer version of [ProductName] is already installed." />
+  <String Id="LaunchAppCheckbox" Value="Launch SynoConnect" />
+  <String Id="ShortcutDesc" Value="SynoConnect Manager" />
+  <String Id="ServiceDesc" Value="SynoConnect Bluetooth proximity auto-lock, unlock and LAN sync service" />
+</WixLocalization>

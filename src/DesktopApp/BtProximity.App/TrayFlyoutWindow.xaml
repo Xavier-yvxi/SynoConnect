@@ -1,0 +1,180 @@
+<Window
+    x:Class="BtProximity.App.TrayFlyoutWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:BtProximity.App"
+    Title="SynoConnect 快捷控制">
+
+    <Grid>
+        <Grid.Background>
+            <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
+                <GradientStop Color="#252C38" Offset="0.0" />
+                <GradientStop Color="#1B2029" Offset="0.55" />
+                <GradientStop Color="#151921" Offset="1.0" />
+            </LinearGradientBrush>
+        </Grid.Background>
+
+        <Border CornerRadius="8" BorderThickness="1" IsHitTestVisible="False">
+            <Border.BorderBrush>
+                <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
+                    <GradientStop Color="#40FFFFFF" Offset="0.0" />
+                    <GradientStop Color="#18FFFFFF" Offset="0.4" />
+                    <GradientStop Color="#0CFFFFFF" Offset="1.0" />
+                </LinearGradientBrush>
+            </Border.BorderBrush>
+        </Border>
+
+        <!-- 主快捷控制面板视图 -->
+        <StackPanel x:Name="MainPanel" Padding="18" Spacing="14">
+            <!-- 顶部设备与手机实时状态栏 -->
+            <Grid ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Border Width="40" Height="40" CornerRadius="20" Background="#284CC2FF" BorderBrush="#554CC2FF" BorderThickness="1">
+                    <FontIcon Glyph="&#xE702;" FontSize="19" Foreground="#56C8FF" />
+                </Border>
+
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                    <TextBlock x:Name="TxtDeviceTitle" Text="SynoConnect" FontSize="14.5" FontWeight="SemiBold" Foreground="White" />
+                    <TextBlock x:Name="TxtPhoneStatus" Text="等待手机状态同步…" FontSize="11.5" Foreground="#A9B5C7"
+                               TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+
+                <Button Grid.Column="2" Width="34" Height="34" Padding="0" CornerRadius="17"
+                        Background="#1AFFFFFF" BorderThickness="0" ToolTipService.ToolTip="打开主界面"
+                        local:AppLoc.EnTooltip="Open Main Window"
+                        Click="BtnOpenMain_Click">
+                    <FontIcon Glyph="&#xE713;" FontSize="15" Foreground="#D8E0EB" />
+                </Button>
+            </Grid>
+
+            <!-- 两个大胶囊主按钮：手机投屏 / 互传文件 -->
+            <Grid ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <Button Grid.Column="0" Height="48" HorizontalAlignment="Stretch" CornerRadius="14"
+                        Background="#26FFFFFF" BorderBrush="#26FFFFFF" BorderThickness="1"
+                        Click="BtnMirror_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE7F4;" FontSize="17" Foreground="White" />
+                        <TextBlock Text="手机投屏" local:AppLoc.En="Phone Mirror" FontSize="13.5" FontWeight="SemiBold" Foreground="White" />
+                    </StackPanel>
+                </Button>
+
+                <Button Grid.Column="1" Height="48" HorizontalAlignment="Stretch" CornerRadius="14"
+                        Background="#2B7FFF" BorderThickness="0"
+                        Click="BtnSendFile_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE898;" FontSize="17" Foreground="White" />
+                        <TextBlock Text="互传文件" local:AppLoc.En="Send File" FontSize="13.5" FontWeight="SemiBold" Foreground="White" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+
+            <!-- 手机状态信息条 -->
+            <Border Background="#16FFFFFF" CornerRadius="12" Padding="12,9">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Ellipse x:Name="LinkDot" Width="8" Height="8" Fill="#6B7280" VerticalAlignment="Center" />
+                    <TextBlock x:Name="TxtLinkDetail" Grid.Column="1" Text="蓝牙与局域网就绪" FontSize="12"
+                               Foreground="#CFD8E5" TextTrimming="CharacterEllipsis" />
+                </Grid>
+            </Border>
+
+            <!-- 3x2 圆形快捷工具网格 -->
+            <Grid RowSpacing="14" ColumnSpacing="8">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Row="0" Grid.Column="0" Spacing="6" HorizontalAlignment="Center">
+                    <Button Width="48" Height="48" Padding="0" CornerRadius="24" Background="#1FFFFFFF" BorderThickness="0" Click="BtnClipboardView_Click">
+                        <FontIcon Glyph="&#xE8C8;" FontSize="19" Foreground="White" />
+                    </Button>
+                    <TextBlock Text="剪贴板" local:AppLoc.En="Clipboard" FontSize="11.5" Foreground="#CFD8E5" HorizontalAlignment="Center" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="0" Grid.Column="1" Spacing="6" HorizontalAlignment="Center">
+                    <Button Width="48" Height="48" Padding="0" CornerRadius="24" Background="#1FFFFFFF" BorderThickness="0" Click="BtnToggleDropZone_Click">
+                        <FontIcon Glyph="&#xE896;" FontSize="19" Foreground="White" />
+                    </Button>
+                    <TextBlock Text="悬浮投送" local:AppLoc.En="Drop Zone" FontSize="11.5" Foreground="#CFD8E5" HorizontalAlignment="Center" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="0" Grid.Column="2" Spacing="6" HorizontalAlignment="Center">
+                    <Button Width="48" Height="48" Padding="0" CornerRadius="24" Background="#1FFFFFFF" BorderThickness="0" Click="BtnRingPhone_Click">
+                        <FontIcon Glyph="&#xEA8F;" FontSize="19" Foreground="White" />
+                    </Button>
+                    <TextBlock Text="查找手机" local:AppLoc.En="Ring Phone" FontSize="11.5" Foreground="#CFD8E5" HorizontalAlignment="Center" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="0" Spacing="6" HorizontalAlignment="Center">
+                    <Button Width="48" Height="48" Padding="0" CornerRadius="24" Background="#1FFFFFFF" BorderThickness="0" Click="BtnSyncClipboard_Click">
+                        <FontIcon Glyph="&#xE895;" FontSize="19" Foreground="White" />
+                    </Button>
+                    <TextBlock Text="同步剪贴板" local:AppLoc.En="Sync Clip" FontSize="11.5" Foreground="#CFD8E5" HorizontalAlignment="Center" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="1" Spacing="6" HorizontalAlignment="Center">
+                    <Button Width="48" Height="48" Padding="0" CornerRadius="24" Background="#1FFFFFFF" BorderThickness="0" Click="BtnLockPc_Click">
+                        <FontIcon Glyph="&#xE72E;" FontSize="19" Foreground="White" />
+                    </Button>
+                    <TextBlock Text="立即锁屏" local:AppLoc.En="Lock PC" FontSize="11.5" Foreground="#CFD8E5" HorizontalAlignment="Center" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="2" Spacing="6" HorizontalAlignment="Center">
+                    <Button Width="48" Height="48" Padding="0" CornerRadius="24" Background="#1FFFFFFF" BorderThickness="0" Click="BtnOpenReceivedDir_Click">
+                        <FontIcon Glyph="&#xE8B7;" FontSize="19" Foreground="White" />
+                    </Button>
+                    <TextBlock Text="接收文件夹" local:AppLoc.En="Downloads" FontSize="11.5" Foreground="#CFD8E5" HorizontalAlignment="Center" />
+                </StackPanel>
+            </Grid>
+        </StackPanel>
+
+        <!-- 内联剪贴板历史抽屉视图 -->
+        <Grid x:Name="ClipboardPanel" Padding="18" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <Grid Grid.Row="0" ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Button Width="32" Height="32" Padding="0" CornerRadius="16" Background="#1AFFFFFF" BorderThickness="0" Click="BtnBackToMain_Click">
+                    <FontIcon Glyph="&#xE72B;" FontSize="14" Foreground="White" />
+                </Button>
+                <TextBlock Grid.Column="1" Text="剪贴板历史" local:AppLoc.En="Clipboard History" FontSize="15" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center" />
+                <Button Grid.Column="2" Content="同步" local:AppLoc.En="Sync" Padding="10,4" CornerRadius="10" Background="#244CC2FF" Foreground="#7FD4FF" BorderThickness="0" Click="BtnSyncClipboard_Click" />
+            </Grid>
+
+            <Border x:Name="ClipHintBanner" Grid.Row="1" Margin="0,10,0,8" Background="#224CC2FF" CornerRadius="10" Padding="10,6">
+                <TextBlock x:Name="TxtClipHint" Text="点击任意记录即可立即复制到剪贴板" FontSize="11.5" Foreground="#9DD8FF" HorizontalAlignment="Center" />
+            </Border>
+
+            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="ClipboardItemsHost" Spacing="8" />
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</Window>
