@@ -57,7 +57,19 @@ if (Test-Path $vcvarsTmp) {
     cmd /c "`"$vcvarsTmp`" && cmake -S `"$cpDir`" -B `"$cpBuild`" -A x64 && cmake --build `"$cpBuild`" --config Release"
     if ($LASTEXITCODE -ne 0) { throw "CP DLL build failed" }
     $cpDll = "$cpBuild\Release\BtProximityCP.dll"
+    $cpHash = (Get-FileHash $cpDll -Algorithm SHA256).Hash
+    $cpStamp = Join-Path (Split-Path $cpDll) "BtProximityCP.sha256"
+    Set-Content -Path $cpStamp -Value $cpHash -Encoding ASCII
 } elseif ($AllowPrebuiltCp -and (Test-Path $cpDll)) {
+    $cpStamp = Join-Path (Split-Path $cpDll) "BtProximityCP.sha256"
+    if (-not (Test-Path $cpStamp)) {
+        throw "Prebuilt BtProximityCP.dll missing SHA-256 stamp ($cpStamp)."
+    }
+    $expectedHash = (Get-Content $cpStamp -Raw).Trim()
+    $actualHash = (Get-FileHash $cpDll -Algorithm SHA256).Hash
+    if ($actualHash -ne $expectedHash) {
+        throw "Prebuilt BtProximityCP.dll SHA-256 mismatch."
+    }
     $dllTime = (Get-Item $cpDll).LastWriteTimeUtc
     $newestSrc = Get-ChildItem "$root\src\CredentialProvider" -Recurse -File -Include *.cpp,*.h,*.hpp,CMakeLists.txt,*.def |
         Where-Object { $_.FullName -notmatch '\\build(_release)?\\' } |
@@ -65,7 +77,7 @@ if (Test-Path $vcvarsTmp) {
     if ($newestSrc -and $newestSrc.LastWriteTimeUtc -gt $dllTime) {
         throw "Prebuilt BtProximityCP.dll is older than $($newestSrc.Name)."
     }
-    Write-Host "  Using verified prebuilt BtProximityCP.dll ($cpDll)"
+    Write-Host "  Using verified prebuilt BtProximityCP.dll ($cpDll, SHA256=$actualHash)"
 } else {
     throw "Cannot build BtProximityCP.dll: vcvars64.bat not found (pass -AllowPrebuiltCp to use an existing DLL)."
 }

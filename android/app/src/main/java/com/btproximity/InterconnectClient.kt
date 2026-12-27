@@ -609,7 +609,7 @@ object InterconnectClient {
                 if (!error.isNullOrBlank()) put("error", error)
             }
             .toString()
-        return execute(context, host, OP_ACK_PC_FILE_SAVED, meta, null, timeoutMs = 6000).ok
+        return execute(context, host, OP_ACK_PC_FILE_SAVED, meta, null, timeoutMs = 2500).ok
     }
 
     data class AppUpdateCheckResult(
@@ -642,7 +642,7 @@ object InterconnectClient {
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = JSONObject(body)
             val releaseNotes = root.optString("body", "")
-            val parsedCode = Regex("""versionCode[:\s`]*(\d+)""", RegexOption.IGNORE_CASE)
+            val parsedCode = Regex("""versionCode\s*[:=`\s]*(\d+)""", RegexOption.IGNORE_CASE)
                 .find(releaseNotes)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             val assets = root.optJSONArray("assets")
             var apkUrl: String? = null
@@ -721,7 +721,7 @@ object InterconnectClient {
                 }
                 if (tagConn.responseCode in 200..299) {
                     val tagHtml = tagConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    parsedCode = Regex("""versionCode[:\s`<>/a-zA-Z"]*?(\d+)""", RegexOption.IGNORE_CASE)
+                    parsedCode = Regex("""versionCode\s*[:=`<>/a-zA-Z"\s]*?(\d+)""", RegexOption.IGNORE_CASE)
                         .find(tagHtml)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
                 }
             } catch (_: Exception) {

@@ -109,11 +109,12 @@ public sealed partial class MainWindow : Window
     }
 
     readonly Dictionary<string, HashSet<string>> _ackedPcFileIps = new(StringComparer.Ordinal);
+    readonly HashSet<string> _recentCompletedFileAcks = new(StringComparer.Ordinal);
 
     void PrunePendingPcFilesLocked(DateTimeOffset now)
     {
         var expired = _pendingPcFiles
-            .Where(kv => (now - kv.Value.AddedAt).TotalMinutes > 15)
+            .Where(kv => (now - kv.Value.AddedAt).TotalMinutes > 60)
             .Select(kv => kv.Key)
             .ToList();
         foreach (var k in expired)
@@ -572,25 +573,34 @@ public sealed partial class MainWindow : Window
 
                 PendingPcFileEntry? entry = null;
                 string remoteIp = req.RemoteIp ?? "";
+                string ackDedupKey = $"{ack.FileId}|{remoteIp}";
                 string peerLabel = string.IsNullOrWhiteSpace(remoteIp) ? "手机" : remoteIp;
+                bool duplicateAck = false;
+                bool unknownFile = false;
                 lock (_interconnectGate)
                 {
-                    _pendingPcFiles.TryGetValue(ack.FileId, out entry);
-                    if (ack.Ok && entry is not null)
+                    if (_recentCompletedFileAcks.Contains(ackDedupKey))
                     {
-                        bool shouldRemove = !string.IsNullOrWhiteSpace(entry.TargetIp);
-                        if (!shouldRemove)
+                        duplicateAck = true;
+                    }
+                    else if (!_pendingPcFiles.TryGetValue(ack.FileId, out entry))
+                    {
+                        unknownFile = true;
+                    }
+                    else if (ack.Ok)
+                    {
+                        _recentCompletedFileAcks.Add(ackDedupKey);
+                        if (_recentCompletedFileAcks.Count > 200) _recentCompletedFileAcks.Clear();
+                        if (!_ackedPcFileIps.TryGetValue(ack.FileId, out var ackedSet))
                         {
-                            if (!_ackedPcFileIps.TryGetValue(ack.FileId, out var ackedSet))
-                            {
-                                ackedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                                _ackedPcFileIps[ack.FileId] = ackedSet;
-                            }
-                            if (!string.IsNullOrWhiteSpace(remoteIp)) ackedSet.Add(remoteIp);
-                            shouldRemove = _onlinePhones.Count <= 1 ||
-                                           _onlinePhones.Keys.All(ip => ackedSet.Contains(ip));
+                            ackedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            _ackedPcFileIps[ack.FileId] = ackedSet;
                         }
-                        if (shouldRemove && _pendingPcFiles.Remove(ack.FileId, out var removed))
+                        if (!string.IsNullOrWhiteSpace(remoteIp)) ackedSet.Add(remoteIp);
+
+                        // 定向单台设备的文件在收到确认后即可移除；开放给所有手机的文件保留至过期窗口结束
+                        if (!string.IsNullOrWhiteSpace(entry.TargetIp) &&
+                            _pendingPcFiles.Remove(ack.FileId, out var removed))
                         {
                             _ackedPcFileIps.Remove(ack.FileId);
                             CleanupTempZipLocked(removed.TempCleanupPath);
@@ -603,6 +613,9 @@ public sealed partial class MainWindow : Window
                         peerLabel = $"{onlineInfo.DeviceName} ({remoteIp})";
                     }
                 }
+                if (duplicateAck) return new InterconnectResponse(InterconnectStatus.Ok, null, null);
+                if (unknownFile) return new InterconnectResponse(InterconnectStatus.NoData, null, null);
+
                 var label = ack.SavedName ?? entry?.FileName ?? ack.FileId;
                 if (ack.Ok)
                 {
@@ -717,8 +730,10 @@ public sealed partial class MainWindow : Window
                         var now = DateTimeOffset.UtcNow;
                         if (_pendingPcFiles.ContainsKey(d.FileId))
                         {
-                            // 保留 5 分钟宽限窗口再清理，防止末块发出后手机写盘/回执重试时找不到文件
-                            _pendingPcFiles[d.FileId] = file with { AddedAt = now.AddMinutes(-10) };
+                            // 末块发出后仍保留至少 15 分钟宽限窗口（总保留 60 分钟），覆盖网络/权限恢复及多手机领取
+                            var minKeepAddedAt = now.AddMinutes(-45);
+                            if (file.AddedAt < minKeepAddedAt)
+                                _pendingPcFiles[d.FileId] = file with { AddedAt = minKeepAddedAt };
                         }
                     }
 

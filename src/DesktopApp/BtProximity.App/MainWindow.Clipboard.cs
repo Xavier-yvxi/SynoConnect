@@ -8,10 +8,20 @@ namespace BtProximity.App;
 
 public sealed partial class MainWindow : Window
 {
-    string? _latestInFlightClipText;
-    Task<bool>? _latestInFlightClipTask;
+    sealed class PhoneClipWorkItem
+    {
+        public required long OpId { get; init; }
+        public required string Text { get; init; }
+        public required TaskCompletionSource<bool> Tcs { get; init; }
+        public int State; // 0=pending, 1=running, 2=cancelled
+    }
+
+    readonly Queue<PhoneClipWorkItem> _phoneClipQueue = new();
+    bool _phoneClipDraining;
+    string? _latestQueuedOrAppliedText;
+    PhoneClipWorkItem? _latestInFlightClipItem;
     long _nextPhoneClipOpId;
-    long _latestPhoneClipOpId;
+    long _latestAcceptedClipOpId;
     bool _clipboardSeqWriteWarned;
 
     static string ClipboardSeqFilePath => Path.Combine(
@@ -31,12 +41,24 @@ public sealed partial class MainWindow : Window
             }
         }
         catch { }
+        try
+        {
+            using var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\SynoConnect");
+            if (reg?.GetValue("ClipboardSeq") is string s &&
+                long.TryParse(s, out var regSaved) &&
+                regSaved > _pcClipboardSeq)
+            {
+                _pcClipboardSeq = regSaved;
+            }
+        }
+        catch { }
     }
 
     long NextPcClipboardSeqLocked()
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         _pcClipboardSeq = now > _pcClipboardSeq ? now : _pcClipboardSeq + 1;
+        bool anySaved = false;
         try
         {
             var dir = Path.GetDirectoryName(ClipboardSeqFilePath);
@@ -44,14 +66,20 @@ public sealed partial class MainWindow : Window
             var tmp = ClipboardSeqFilePath + ".tmp";
             File.WriteAllText(tmp, _pcClipboardSeq.ToString());
             File.Move(tmp, ClipboardSeqFilePath, overwrite: true);
+            anySaved = true;
         }
-        catch (Exception ex)
+        catch { }
+        try
         {
-            if (!_clipboardSeqWriteWarned)
-            {
-                _clipboardSeqWriteWarned = true;
-                AppendClipboardHistory($"[警告] 剪贴板序号持久化失败: {ex.Message}");
-            }
+            using var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\SynoConnect");
+            reg?.SetValue("ClipboardSeq", _pcClipboardSeq.ToString(), Microsoft.Win32.RegistryValueKind.String);
+            anySaved = true;
+        }
+        catch { }
+        if (!anySaved && !_clipboardSeqWriteWarned)
+        {
+            _clipboardSeqWriteWarned = true;
+            AppendClipboardHistory("[警告] 剪贴板序号持久化失败（磁盘与注册表均不可写）");
         }
         return _pcClipboardSeq;
     }
@@ -125,118 +153,99 @@ public sealed partial class MainWindow : Window
     {
         if (op == ClipboardSyncOp.PushAndPull && !string.IsNullOrEmpty(incomingText) && !IsSecretClipboardText(incomingText))
         {
-            bool shouldApply = false;
-            Task<bool>? existingInFlight = null;
-            TaskCompletionSource<bool>? newTcs = null;
-            long opId = 0;
-            long prevLatestOpId = 0;
+            PhoneClipWorkItem? existingInFlight = null;
+            PhoneClipWorkItem? newItem = null;
+            bool needScheduleDrain = false;
+            bool enqueueRejected = false;
             lock (_clipboardGate)
             {
-                if (string.Equals(incomingText, _latestInFlightClipText, StringComparison.Ordinal) &&
-                    _latestInFlightClipTask is { IsCompleted: false } activeTask)
+                var active = _latestInFlightClipItem;
+                if (active is not null &&
+                    string.Equals(incomingText, active.Text, StringComparison.Ordinal) &&
+                    !active.Tcs.Task.IsCompleted &&
+                    Volatile.Read(ref active.State) != 2)
                 {
-                    existingInFlight = activeTask;
+                    existingInFlight = active;
                 }
-                else if (!string.Equals(incomingText, _pcClipboardText, StringComparison.Ordinal) &&
-                         !string.Equals(incomingText, _lastQueuedFromPhoneText, StringComparison.Ordinal))
+                else
                 {
-                    _lastQueuedFromPhoneText = incomingText;
-                    _pendingPhoneClipApplies++;
-                    shouldApply = true;
-                    newTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    _latestInFlightClipText = incomingText;
-                    _latestInFlightClipTask = newTcs.Task;
-                    opId = Interlocked.Increment(ref _nextPhoneClipOpId);
-                    prevLatestOpId = Volatile.Read(ref _latestPhoneClipOpId);
-                }
-            }
-
-            if (existingInFlight is not null)
-            {
-                bool ok = existingInFlight.Wait(5000) && existingInFlight.Result;
-                if (!ok) return (ClipboardSyncStatus.Error, 0, null);
-                lock (_clipboardGate)
-                {
-                    return (ClipboardSyncStatus.NoChange, _pcClipboardSeq, null);
-                }
-            }
-
-            if (shouldApply && newTcs is not null)
-            {
-                var tcs = newTcs;
-                int state = 0; // 0=pending, 1=running, 2=timed out
-                int pendingReleased = 0;
-                void ReleasePendingOnce()
-                {
-                    if (Interlocked.Exchange(ref pendingReleased, 1) != 0) return;
-                    lock (_clipboardGate)
+                    var effectiveLatest = _latestQueuedOrAppliedText ?? _pcClipboardText;
+                    if (!string.Equals(incomingText, effectiveLatest, StringComparison.Ordinal))
                     {
-                        if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
-                        if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
-                            _lastQueuedFromPhoneText = null;
-                        if (ReferenceEquals(_latestInFlightClipTask, tcs.Task))
+                        var opId = Interlocked.Increment(ref _nextPhoneClipOpId);
+                        newItem = new PhoneClipWorkItem
                         {
-                            _latestInFlightClipTask = null;
-                            _latestInFlightClipText = null;
+                            OpId = opId,
+                            Text = incomingText,
+                            Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously),
+                        };
+                        _phoneClipQueue.Enqueue(newItem);
+                        _pendingPhoneClipApplies++;
+                        _latestQueuedOrAppliedText = incomingText;
+                        _latestInFlightClipItem = newItem;
+                        _latestAcceptedClipOpId = opId;
+                        if (!_phoneClipDraining)
+                        {
+                            _phoneClipDraining = true;
+                            needScheduleDrain = true;
                         }
                     }
                 }
+            }
 
-                // 先发布 opId 再入队；若入队失败则立即回滚为之前的 opId，避免作废已排队的旧请求
-                Volatile.Write(ref _latestPhoneClipOpId, opId);
-                bool enqueued = DispatcherQueue.TryEnqueue(() =>
+            if (needScheduleDrain && !DispatcherQueue.TryEnqueue(DrainPhoneClipQueueOnUi))
+            {
+                lock (_clipboardGate)
                 {
-                    if (Interlocked.CompareExchange(ref state, 1, 0) != 0)
+                    _phoneClipDraining = false;
+                    // 从队列移除刚才入队失败的项，恢复 _latestQueuedOrAppliedText / _latestAcceptedClipOpId
+                    var remaining = _phoneClipQueue.Where(x => !ReferenceEquals(x, newItem)).ToList();
+                    _phoneClipQueue.Clear();
+                    foreach (var r in remaining) _phoneClipQueue.Enqueue(r);
+                    if (newItem is not null && _pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
+                    if (ReferenceEquals(_latestInFlightClipItem, newItem))
                     {
-                        ReleasePendingOnce();
-                        tcs.TrySetResult(false);
-                        return;
+                        _latestInFlightClipItem = remaining.LastOrDefault();
+                        _latestQueuedOrAppliedText = _latestInFlightClipItem?.Text ?? _pcClipboardText;
+                        _latestAcceptedClipOpId = _latestInFlightClipItem?.OpId ?? _latestAcceptedClipOpId;
                     }
-                    Interlocked.Exchange(ref pendingReleased, 1);
-                    try
-                    {
-                        tcs.TrySetResult(ApplyPhoneTextToWindowsClipboard(incomingText, opId));
-                    }
-                    catch
-                    {
-                        tcs.TrySetResult(false);
-                    }
-                    finally
+                    enqueueRejected = true;
+                }
+                newItem?.Tcs.TrySetResult(false);
+            }
+
+            if (enqueueRejected) return (ClipboardSyncStatus.Error, 0, null);
+
+            var targetItem = existingInFlight ?? newItem;
+            if (targetItem is not null)
+            {
+                bool completed = targetItem.Tcs.Task.Wait(800);
+                if (!completed)
+                {
+                    if (Interlocked.CompareExchange(ref targetItem.State, 2, 0) == 0)
                     {
                         lock (_clipboardGate)
                         {
-                            if (ReferenceEquals(_latestInFlightClipTask, tcs.Task))
+                            if (ReferenceEquals(_latestInFlightClipItem, targetItem))
                             {
-                                _latestInFlightClipTask = null;
-                                _latestInFlightClipText = null;
+                                _latestInFlightClipItem = null;
+                                _latestQueuedOrAppliedText = _pcClipboardText;
                             }
                         }
+                        targetItem.Tcs.TrySetResult(false);
+                        return (ClipboardSyncStatus.Error, 0, null);
                     }
-                });
-                if (!enqueued)
-                {
-                    Interlocked.CompareExchange(ref _latestPhoneClipOpId, prevLatestOpId, opId);
-                    ReleasePendingOnce();
-                    tcs.TrySetResult(false);
-                    return (ClipboardSyncStatus.Error, 0, null);
-                }
-
-                bool completed = tcs.Task.Wait(900);
-                if (!completed)
-                {
-                    // 若任务尚未开始，置为 timed out 并立即释放一次挂起计数；若已在执行则等待其真实结果（上限 5s）
-                    if (Interlocked.CompareExchange(ref state, 2, 0) == 1)
+                    // 已开始执行：再短等 400 ms，若仍在执行则返回 Pending（结果待确认），避免误报失败
+                    completed = targetItem.Tcs.Task.Wait(400);
+                    if (!completed)
                     {
-                        completed = tcs.Task.Wait(5000);
-                    }
-                    else
-                    {
-                        Interlocked.CompareExchange(ref _latestPhoneClipOpId, prevLatestOpId, opId);
-                        ReleasePendingOnce();
-                        tcs.TrySetResult(false);
+                        lock (_clipboardGate)
+                        {
+                            return (ClipboardSyncStatus.Pending, _pcClipboardSeq, null);
+                        }
                     }
                 }
-                if (!completed || !tcs.Task.Result)
+                if (!targetItem.Tcs.Task.Result)
                 {
                     return (ClipboardSyncStatus.Error, 0, null);
                 }
@@ -262,19 +271,61 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    void DrainPhoneClipQueueOnUi()
+    {
+        while (true)
+        {
+            PhoneClipWorkItem? item = null;
+            lock (_clipboardGate)
+            {
+                if (_phoneClipQueue.Count == 0)
+                {
+                    _phoneClipDraining = false;
+                    return;
+                }
+                item = _phoneClipQueue.Dequeue();
+            }
+
+            if (Interlocked.CompareExchange(ref item.State, 1, 0) != 0)
+            {
+                lock (_clipboardGate)
+                {
+                    if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
+                }
+                item.Tcs.TrySetResult(false);
+                continue;
+            }
+
+            bool ok = false;
+            try
+            {
+                ok = ApplyPhoneTextToWindowsClipboard(item.Text, item.OpId);
+            }
+            catch
+            {
+                ok = false;
+            }
+            finally
+            {
+                lock (_clipboardGate)
+                {
+                    if (ReferenceEquals(_latestInFlightClipItem, item))
+                    {
+                        _latestInFlightClipItem = _phoneClipQueue.Count > 0 ? _phoneClipQueue.Last() : null;
+                        if (_latestInFlightClipItem is null)
+                            _latestQueuedOrAppliedText = _pcClipboardText;
+                    }
+                }
+                item.Tcs.TrySetResult(ok);
+            }
+        }
+    }
+
     bool ApplyPhoneTextToWindowsClipboard(string text, long opId)
     {
         try
         {
-            if (_closed || Volatile.Read(ref _latestPhoneClipOpId) != opId)
-            {
-                lock (_clipboardGate)
-                {
-                    if (string.Equals(_lastQueuedFromPhoneText, text, StringComparison.Ordinal))
-                        _lastQueuedFromPhoneText = null;
-                }
-                return false;
-            }
+            if (_closed) return false;
             var ownerHwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
             if (!TrySetWin32ClipboardText(text, ownerHwnd, out var err))
             {

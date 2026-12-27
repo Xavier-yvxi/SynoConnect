@@ -20,11 +20,12 @@ data class ClipboardSyncResult(
     val remoteText: String? = null,
     val pcSeq: Long = 0L,
     val message: String? = null,
+    val pending: Boolean = false,
 )
 
 object ClipboardSyncClient {
     const val DEFAULT_PORT = 47823
-    const val DEFAULT_TIMEOUT_MS = 3500
+    const val DEFAULT_TIMEOUT_MS = 5000
     const val MAC_LEN = 32
     const val IV_LEN = 12
     const val TAG_LEN = 16
@@ -38,6 +39,7 @@ object ClipboardSyncClient {
     const val STATUS_NO_CHANGE: Byte = 1
     const val STATUS_REJECTED: Byte = 2
     const val STATUS_ERROR: Byte = 3
+    const val STATUS_PENDING: Byte = 4
 
     private val SERVER_LABEL = "BTP1-CLIP-SRV".toByteArray(Charsets.US_ASCII)
     private val ENC_LABEL = "BTP1-CLIP-ENC".toByteArray(Charsets.US_ASCII)
@@ -230,6 +232,14 @@ object ClipboardSyncClient {
                         hasRemoteText = false,
                         pcSeq = pcSeq,
                         message = if (op == OP_PUSH_AND_PULL && !textToPush.isNullOrEmpty()) "已推送到电脑剪贴板" else "电脑剪贴板无更新",
+                    )
+                } else if (status == STATUS_PENDING) {
+                    ClipboardSyncResult(
+                        ok = true,
+                        hasRemoteText = false,
+                        pcSeq = pcSeq,
+                        message = "电脑端正在写入剪贴板，结果待确认",
+                        pending = true,
                     )
                 } else {
                     ClipboardSyncResult(
