@@ -161,12 +161,20 @@ public sealed partial class MainWindow : Window
             lock (_clipboardGate)
             {
                 var active = _latestInFlightClipItem;
+                var exec = _executingPhoneClipItem;
                 if (active is not null &&
                     string.Equals(incomingText, active.Text, StringComparison.Ordinal) &&
                     !active.Tcs.Task.IsCompleted &&
                     Volatile.Read(ref active.State) != 2)
                 {
                     existingInFlight = active;
+                }
+                else if (exec is not null &&
+                         string.Equals(incomingText, exec.Text, StringComparison.Ordinal) &&
+                         !exec.Tcs.Task.IsCompleted &&
+                         Volatile.Read(ref exec.State) == 1)
+                {
+                    existingInFlight = exec;
                 }
                 else
                 {
@@ -274,6 +282,7 @@ public sealed partial class MainWindow : Window
         while (true)
         {
             PhoneClipWorkItem? item = null;
+            bool alreadyCancelled = false;
             lock (_clipboardGate)
             {
                 if (_phoneClipQueue.Count == 0)
@@ -282,16 +291,19 @@ public sealed partial class MainWindow : Window
                     return;
                 }
                 item = _phoneClipQueue.Dequeue();
-                _executingPhoneClipItem = item;
+                if (Interlocked.CompareExchange(ref item.State, 1, 0) != 0)
+                {
+                    if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
+                    alreadyCancelled = true;
+                }
+                else
+                {
+                    _executingPhoneClipItem = item;
+                }
             }
 
-            if (Interlocked.CompareExchange(ref item.State, 1, 0) != 0)
+            if (alreadyCancelled)
             {
-                lock (_clipboardGate)
-                {
-                    if (ReferenceEquals(_executingPhoneClipItem, item)) _executingPhoneClipItem = null;
-                    if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
-                }
                 item.Tcs.TrySetResult(false);
                 continue;
             }

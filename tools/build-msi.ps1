@@ -48,7 +48,7 @@ Get-ChildItem "$stage\app" -Directory | Where-Object {
 } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
 function Get-CpSourceFingerprint([string]$cpRoot) {
-    $files = Get-ChildItem $cpRoot -Recurse -File -Include *.cpp,*.h,*.hpp,CMakeLists.txt,*.def |
+    $files = Get-ChildItem $cpRoot -Recurse -File -Include *.cpp,*.h,*.hpp,CMakeLists.txt,*.def,*.rc,*.ico,*.bmp,*.manifest |
         Where-Object { $_.FullName -notmatch '\\build(_release)?\\' } |
         Sort-Object FullName
     $sb = New-Object System.Text.StringBuilder

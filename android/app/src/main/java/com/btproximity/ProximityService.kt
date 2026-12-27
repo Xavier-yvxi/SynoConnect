@@ -453,8 +453,8 @@ class ProximityService : Service() {
         }
     }
 
-    private fun persistPendingAcks() {
-        try {
+    private fun persistPendingAcks(): Boolean {
+        return try {
             val arr = org.json.JSONArray()
             for (a in pendingFileAcks.values) {
                 arr.put(
@@ -467,11 +467,15 @@ class ProximityService : Service() {
                         .put("attempts", a.attempts)
                 )
             }
-            getSharedPreferences("btp_inbox_acks", MODE_PRIVATE)
+            val ok = getSharedPreferences("btp_inbox_acks", MODE_PRIVATE)
                 .edit()
                 .putString("acks", arr.toString())
                 .commit()
-        } catch (_: Exception) {
+            if (!ok) Log.w(TAG, "persistPendingAcks commit() returned false")
+            ok
+        } catch (e: Exception) {
+            Log.w(TAG, "persistPendingAcks failed: ${e.message}")
+            false
         }
     }
 
@@ -642,6 +646,8 @@ class ProximityService : Service() {
                 inboxFailedSeq = -1L
                 inboxFailedCount = 0
             }
+            // 处理期间若已换绑电脑，禁止用旧批次推进新电脑的收件游标
+            if (curPc.isNotEmpty() && currentPcIdB64() != curPc) break
             if (item.seq > applicationContext.lastPcInboxSeq) {
                 applicationContext.lastPcInboxSeq = item.seq
             }
