@@ -169,7 +169,9 @@ public sealed partial class MainWindow : Window
                 }
                 else
                 {
-                    var effectiveLatest = _latestQueuedOrAppliedText ?? _pcClipboardText;
+                    var effectiveLatest = _phoneClipQueue.Count > 0
+                        ? (_latestQueuedOrAppliedText ?? _pcClipboardText)
+                        : _pcClipboardText;
                     if (!string.Equals(incomingText, effectiveLatest, StringComparison.Ordinal))
                     {
                         var opId = Interlocked.Increment(ref _nextPhoneClipOpId);
@@ -195,23 +197,18 @@ public sealed partial class MainWindow : Window
 
             if (needScheduleDrain && !DispatcherQueue.TryEnqueue(DrainPhoneClipQueueOnUi))
             {
+                List<PhoneClipWorkItem> orphaned;
                 lock (_clipboardGate)
                 {
                     _phoneClipDraining = false;
-                    // 从队列移除刚才入队失败的项，恢复 _latestQueuedOrAppliedText / _latestAcceptedClipOpId
-                    var remaining = _phoneClipQueue.Where(x => !ReferenceEquals(x, newItem)).ToList();
+                    orphaned = _phoneClipQueue.ToList();
                     _phoneClipQueue.Clear();
-                    foreach (var r in remaining) _phoneClipQueue.Enqueue(r);
-                    if (newItem is not null && _pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
-                    if (ReferenceEquals(_latestInFlightClipItem, newItem))
-                    {
-                        _latestInFlightClipItem = remaining.LastOrDefault();
-                        _latestQueuedOrAppliedText = _latestInFlightClipItem?.Text ?? _pcClipboardText;
-                        _latestAcceptedClipOpId = _latestInFlightClipItem?.OpId ?? _latestAcceptedClipOpId;
-                    }
+                    _pendingPhoneClipApplies = Math.Max(0, _pendingPhoneClipApplies - orphaned.Count);
+                    _latestInFlightClipItem = null;
+                    _latestQueuedOrAppliedText = _pcClipboardText;
                     enqueueRejected = true;
                 }
-                newItem?.Tcs.TrySetResult(false);
+                foreach (var o in orphaned) o.Tcs.TrySetResult(false);
             }
 
             if (enqueueRejected) return (ClipboardSyncStatus.Error, 0, null);
@@ -407,6 +404,7 @@ public sealed partial class MainWindow : Window
                     else
                     {
                         _pcClipboardText = text;
+                        if (_phoneClipQueue.Count == 0) _latestQueuedOrAppliedText = text;
                         NextPcClipboardSeqLocked();
                         isNewLocalCopy = true;
                     }

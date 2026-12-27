@@ -58,17 +58,26 @@ if (Test-Path $vcvarsTmp) {
     if ($LASTEXITCODE -ne 0) { throw "CP DLL build failed" }
     $cpDll = "$cpBuild\Release\BtProximityCP.dll"
     $cpHash = (Get-FileHash $cpDll -Algorithm SHA256).Hash
-    $cpStamp = Join-Path (Split-Path $cpDll) "BtProximityCP.sha256"
-    Set-Content -Path $cpStamp -Value $cpHash -Encoding ASCII
+    $cpRev = (git -C $root rev-parse HEAD 2>$null)
+    $cpPersistDir = "$root\src\CredentialProvider\build_release\Release"
+    New-Item -ItemType Directory -Force -Path $cpPersistDir | Out-Null
+    Copy-Item $cpDll "$cpPersistDir\BtProximityCP.dll" -Force
+    Set-Content -Path "$cpPersistDir\BtProximityCP.sha256" -Value "$cpHash $cpRev" -Encoding ASCII
 } elseif ($AllowPrebuiltCp -and (Test-Path $cpDll)) {
     $cpStamp = Join-Path (Split-Path $cpDll) "BtProximityCP.sha256"
     if (-not (Test-Path $cpStamp)) {
         throw "Prebuilt BtProximityCP.dll missing SHA-256 stamp ($cpStamp)."
     }
-    $expectedHash = (Get-Content $cpStamp -Raw).Trim()
+    $stampParts = ((Get-Content $cpStamp -Raw).Trim()) -split '\s+'
+    $expectedHash = $stampParts[0]
+    $expectedRev = if ($stampParts.Length -ge 2) { $stampParts[1] } else { "" }
     $actualHash = (Get-FileHash $cpDll -Algorithm SHA256).Hash
     if ($actualHash -ne $expectedHash) {
         throw "Prebuilt BtProximityCP.dll SHA-256 mismatch."
+    }
+    $curRev = (git -C $root rev-parse HEAD 2>$null)
+    if ($expectedRev -and $curRev -and ($expectedRev -ne $curRev)) {
+        throw "Prebuilt BtProximityCP.dll commit mismatch ($expectedRev != $curRev)."
     }
     $dllTime = (Get-Item $cpDll).LastWriteTimeUtc
     $newestSrc = Get-ChildItem "$root\src\CredentialProvider" -Recurse -File -Include *.cpp,*.h,*.hpp,CMakeLists.txt,*.def |

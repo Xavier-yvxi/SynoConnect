@@ -330,6 +330,9 @@ class ProximityService : Service() {
                 lastClipboardStatus = "写入手机剪贴板失败，稍后重试"
             }
             notifyStateChanged()
+        } else if (res.ok && res.pending) {
+            lastClipboardStatus = res.message ?: "电脑端正在写入剪贴板，结果待确认"
+            notifyStateChanged()
         } else if (res.ok && op == ClipboardSyncClient.OP_PUSH_AND_PULL && !pushText.isNullOrEmpty()) {
             lastPushedLocalClip = pushText
             if (lastAppliedRemoteClip != pushText) {
@@ -479,7 +482,10 @@ class ProximityService : Service() {
             persistPendingAcks()
             return
         }
-        val sent = InterconnectClient.ackPcFileSaved(
+        // 先落盘持久化回执，防止首次发送前服务被杀导致回执永久丢失
+        pendingFileAcks[ack.fileId] = ack
+        persistPendingAcks()
+        val done = InterconnectClient.ackPcFileSaved(
             applicationContext,
             host,
             ack.fileId,
@@ -487,7 +493,7 @@ class ProximityService : Service() {
             ack.savedName,
             ack.error,
         )
-        if (sent) {
+        if (done) {
             pendingFileAcks.remove(ack.fileId)
         } else {
             ack.attempts++
@@ -503,6 +509,7 @@ class ProximityService : Service() {
     }
 
     private fun handleInboxFileItem(host: String, item: PcInboxItem, isDeferredRetry: Boolean = false): Boolean {
+        val boundPcId = currentPcIdB64()
         val fid = item.fileId ?: run {
             Log.w(TAG, "Skipping malformed inbox file item seq=${item.seq} without fileId")
             return true
@@ -528,9 +535,7 @@ class ProximityService : Service() {
         return when (dlRes.status) {
             InterconnectClient.PcFileDownloadStatus.GONE -> {
                 Log.w(TAG, "Inbox file expired/gone on PC (seq=${item.seq}, fileId=$fid), advancing seq")
-                if (isDeferredRetry) {
-                    showInboxNotification("文件已过期，需重新发送", labelName, Intent(this, MainActivity::class.java))
-                }
+                showInboxNotification("文件已过期，需重新发送", labelName, Intent(this, MainActivity::class.java))
                 true
             }
             InterconnectClient.PcFileDownloadStatus.TRANSIENT_ERROR -> false
@@ -546,7 +551,7 @@ class ProximityService : Service() {
                         file.delete()
                     }
                     if (savedName != null) {
-                        sendOrQueueFileAck(host, PendingFileAck(currentPcIdB64(), fid, true, savedName, null))
+                        sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, true, savedName, null))
                         val tapIntent = Intent(this, MainActivity::class.java).apply {
                             action = ACTION_OPEN_DOWNLOADS_DIR
                             putExtra(EXTRA_SAVED_FILE_NAME, savedName)
@@ -554,7 +559,7 @@ class ProximityService : Service() {
                         showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
                         true
                     } else {
-                        sendOrQueueFileAck(host, PendingFileAck(currentPcIdB64(), fid, false, fname, "手机端写入下载目录失败"))
+                        sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, false, fname, "手机端写入下载目录失败"))
                         false
                     }
                 }

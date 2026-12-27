@@ -609,7 +609,9 @@ object InterconnectClient {
                 if (!error.isNullOrBlank()) put("error", error)
             }
             .toString()
-        return execute(context, host, OP_ACK_PC_FILE_SAVED, meta, null, timeoutMs = 2500).ok
+        val res = execute(context, host, OP_ACK_PC_FILE_SAVED, meta, null, timeoutMs = 2500)
+        // OK 或 NO_DATA（电脑端已不存在该文件记录）均视为终态，不再无限重试
+        return res.ok || res.status == STATUS_NO_DATA
     }
 
     data class AppUpdateCheckResult(
@@ -642,7 +644,7 @@ object InterconnectClient {
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = JSONObject(body)
             val releaseNotes = root.optString("body", "")
-            val parsedCode = Regex("""versionCode\s*[:=`\s]*(\d+)""", RegexOption.IGNORE_CASE)
+            val parsedCode = Regex("""versionCode[\s*`:=]*(\d+)""", RegexOption.IGNORE_CASE)
                 .find(releaseNotes)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             val assets = root.optJSONArray("assets")
             var apkUrl: String? = null

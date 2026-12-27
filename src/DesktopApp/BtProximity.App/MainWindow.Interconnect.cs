@@ -930,7 +930,7 @@ public sealed partial class MainWindow : Window
         {
             var seq = ++_pcInboxSeq;
             _pcInbox.Add(new PcInboxItem(seq, kind, url, fileId, fileName, fileSize, targetIp));
-            if (_pcInbox.Count > 20) _pcInbox.RemoveAt(0);
+            if (_pcInbox.Count > 100) _pcInbox.RemoveAt(0);
         }
     }
 
