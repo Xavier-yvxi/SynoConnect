@@ -57,6 +57,11 @@ function Get-CpSourceFingerprint([string]$cpRoot) {
         $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
         [void]$sb.AppendLine("$rel=$h")
     }
+    $rcIcon = Join-Path (Split-Path (Split-Path $cpRoot)) "src\DesktopApp\BtProximity.App\Assets\AppIcon.ico"
+    if (Test-Path $rcIcon) {
+        $iconHash = (Get-FileHash $rcIcon -Algorithm SHA256).Hash
+        [void]$sb.AppendLine("AppIcon.ico=$iconHash")
+    }
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {

@@ -169,7 +169,8 @@ public sealed partial class MainWindow : Window
                 {
                     existingInFlight = active;
                 }
-                else if (exec is not null &&
+                else if (_phoneClipQueue.Count == 0 &&
+                         exec is not null &&
                          string.Equals(incomingText, exec.Text, StringComparison.Ordinal) &&
                          !exec.Tcs.Task.IsCompleted &&
                          Volatile.Read(ref exec.State) == 1)
@@ -228,16 +229,21 @@ public sealed partial class MainWindow : Window
                 bool completed = targetItem.Tcs.Task.Wait(800);
                 if (!completed)
                 {
-                    if (Interlocked.CompareExchange(ref targetItem.State, 2, 0) == 0)
+                    bool cancelledBeforeStart = false;
+                    lock (_clipboardGate)
                     {
-                        lock (_clipboardGate)
+                        if (Interlocked.CompareExchange(ref targetItem.State, 2, 0) == 0)
                         {
+                            cancelledBeforeStart = true;
                             if (ReferenceEquals(_latestInFlightClipItem, targetItem))
                             {
                                 _latestInFlightClipItem = null;
-                                _latestQueuedOrAppliedText = _pcClipboardText;
+                                _latestQueuedOrAppliedText = _executingPhoneClipItem?.Text ?? _pcClipboardText;
                             }
                         }
+                    }
+                    if (cancelledBeforeStart)
+                    {
                         targetItem.Tcs.TrySetResult(false);
                         return (ClipboardSyncStatus.Error, 0, null);
                     }

@@ -479,16 +479,16 @@ class ProximityService : Service() {
         }
     }
 
-    private fun sendOrQueueFileAck(host: String, ack: PendingFileAck) {
+    private fun sendOrQueueFileAck(host: String, ack: PendingFileAck): Boolean {
         val curPc = currentPcIdB64()
         if (ack.pcIdB64.isNotEmpty() && curPc.isNotEmpty() && ack.pcIdB64 != curPc) {
             pendingFileAcks.remove(ack.fileId)
             persistPendingAcks()
-            return
+            return true
         }
         // 先落盘持久化回执，防止首次发送前服务被杀导致回执永久丢失
         pendingFileAcks[ack.fileId] = ack
-        persistPendingAcks()
+        val persistedBeforeSend = persistPendingAcks()
         val done = InterconnectClient.ackPcFileSaved(
             applicationContext,
             host,
@@ -499,17 +499,19 @@ class ProximityService : Service() {
         )
         if (done) {
             pendingFileAcks.remove(ack.fileId)
-        } else {
-            ack.attempts++
-            if (ack.attempts >= 20) {
-                pendingFileAcks.remove(ack.fileId)
-            } else {
-                val backoffMs = (30_000L shl (ack.attempts - 1).coerceAtMost(4)).coerceAtMost(600_000L)
-                ack.nextRetryMs = android.os.SystemClock.elapsedRealtime() + backoffMs
-                pendingFileAcks[ack.fileId] = ack
-            }
+            persistPendingAcks()
+            return true
         }
-        persistPendingAcks()
+        ack.attempts++
+        if (ack.attempts >= 20) {
+            pendingFileAcks.remove(ack.fileId)
+        } else {
+            val backoffMs = (30_000L shl (ack.attempts - 1).coerceAtMost(4)).coerceAtMost(600_000L)
+            ack.nextRetryMs = android.os.SystemClock.elapsedRealtime() + backoffMs
+            pendingFileAcks[ack.fileId] = ack
+        }
+        val persistedAfterFail = persistPendingAcks()
+        return persistedBeforeSend || persistedAfterFail
     }
 
     private fun handleInboxFileItem(
@@ -559,13 +561,13 @@ class ProximityService : Service() {
                         file.delete()
                     }
                     if (savedName != null) {
-                        sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, true, savedName, null))
+                        val ackSafe = sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, true, savedName, null))
                         val tapIntent = Intent(this, MainActivity::class.java).apply {
                             action = ACTION_OPEN_DOWNLOADS_DIR
                             putExtra(EXTRA_SAVED_FILE_NAME, savedName)
                         }
                         showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
-                        true
+                        ackSafe
                     } else {
                         sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, false, fname, "手机端写入下载目录失败"))
                         false
