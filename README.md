@@ -3,7 +3,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android-0078D4)
 ![Release](https://img.shields.io/badge/Release-v0.6.99%20%2F%20Android%20v3.36-16A34A)
 ![Tests](https://img.shields.io/badge/.NET%20Tests-208%2F208%20Passing-22C55E)
-![License](https://img.shields.io/badge/License-MIT-blue)
+![License](https://img.shields.io/badge/License-MITNC--1.1-blue)
 
 跨平台近场感知与设备互联套件：支持 **Windows 10/11 PC ↔ Android 手机** 的靠近自动解锁、离座自动锁屏、手机投屏反控、文件互传、双向剪贴板、通知镜像与远程控制。
 
@@ -83,7 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-msi.ps1
 
 ## 免责声明与商标说明
 
-- **按现状提供（MIT License）**：本项目按 [MIT 许可证](LICENSE) 开源提供，不附带任何明示或暗示担保；第三方开源组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。启用 Windows Credential Provider 自动解锁或 Android Root 投屏涉及系统登录与高权限操作，仅限在本人拥有合法权限的自有设备上使用，请先在虚拟机或备用设备充分测试并自行承担相关配置与安全风险。
+- **按现状提供（MITNC-1.1 / MIT + No Capture License）**：本项目按 [MITNC-1.1 许可证](LICENSE)（MIT + No Capture / No Claude 源码可用协议）提供，不附带任何明示或暗示担保；第三方开源组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。启用 Windows Credential Provider 自动解锁或 Android Root 投屏涉及系统登录与高权限操作，仅限在本人拥有合法权限的自有设备上使用，请先在虚拟机或备用设备充分测试并自行承担相关配置与安全风险。
 - **非关联声明**：本项目为独立开源工具，**与小米（Xiaomi / HyperOS / MIUI）、Microsoft 或任何第三方硬件/软件厂商无任何隶属、授权或合作关系**。文档中提及的第三方系统或品牌名称仅用于客观说明兼容性。
 
 ## 相关文档

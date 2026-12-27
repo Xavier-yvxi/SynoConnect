@@ -945,7 +945,7 @@
                                             <TextBlock x:Name="TxtAboutVersion" Text="v0.6.99" FontSize="12" FontWeight="SemiBold" Foreground="#4CC2FF" />
                                         </Border>
                                         <Border Background="#2022C55E" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
-                                            <TextBlock Text="MIT License" FontSize="12" FontWeight="SemiBold" Foreground="#22C55E" />
+                                            <TextBlock Text="MITNC-1.1" FontSize="12" FontWeight="SemiBold" Foreground="#22C55E" />
                                         </Border>
                                     </StackPanel>
                                     <TextBlock Text="Windows 10/11 ↔ Android 跨平台近场感知与设备互联套件：靠近自动解锁、离开自动锁屏、投屏反控、文件互传、双向剪贴板与通知镜像。"

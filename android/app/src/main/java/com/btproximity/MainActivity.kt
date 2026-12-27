@@ -4249,7 +4249,7 @@ private fun SettingsScreen(
                     title = { Text("关于 SynoConnect", fontWeight = FontWeight.Bold) },
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("版本：$verText · MIT License", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text("版本：$verText · MITNC-1.1", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                             Text(
                                 "Windows ↔ Android 跨平台近场感知与设备互联套件：支持靠近自动解锁/锁屏、双向剪贴板、通知镜像、文件互传与投屏反控。",
                                 fontSize = 13.sp
