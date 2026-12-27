@@ -505,11 +505,13 @@ class ProximityService : Service() {
         ack.attempts++
         if (ack.attempts >= 20) {
             pendingFileAcks.remove(ack.fileId)
-        } else {
-            val backoffMs = (30_000L shl (ack.attempts - 1).coerceAtMost(4)).coerceAtMost(600_000L)
-            ack.nextRetryMs = android.os.SystemClock.elapsedRealtime() + backoffMs
-            pendingFileAcks[ack.fileId] = ack
+            persistPendingAcks()
+            Log.w(TAG, "Dropping file ack after 20 failed attempts: fileId=${ack.fileId}")
+            return false
         }
+        val backoffMs = (30_000L shl (ack.attempts - 1).coerceAtMost(4)).coerceAtMost(600_000L)
+        ack.nextRetryMs = android.os.SystemClock.elapsedRealtime() + backoffMs
+        pendingFileAcks[ack.fileId] = ack
         val persistedAfterFail = persistPendingAcks()
         return persistedBeforeSend || persistedAfterFail
     }
@@ -561,13 +563,14 @@ class ProximityService : Service() {
                         file.delete()
                     }
                     if (savedName != null) {
-                        val ackSafe = sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, true, savedName, null))
+                        // 文件已成功落盘：回执独立异步重试，不再因回执失败而重复下载并保存同一文件副本
+                        sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, true, savedName, null))
                         val tapIntent = Intent(this, MainActivity::class.java).apply {
                             action = ACTION_OPEN_DOWNLOADS_DIR
                             putExtra(EXTRA_SAVED_FILE_NAME, savedName)
                         }
                         showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
-                        ackSafe
+                        true
                     } else {
                         sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, false, fname, "手机端写入下载目录失败"))
                         false

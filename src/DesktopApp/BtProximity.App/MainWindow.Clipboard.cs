@@ -235,11 +235,11 @@ public sealed partial class MainWindow : Window
                         if (Interlocked.CompareExchange(ref targetItem.State, 2, 0) == 0)
                         {
                             cancelledBeforeStart = true;
-                            if (ReferenceEquals(_latestInFlightClipItem, targetItem))
-                            {
-                                _latestInFlightClipItem = null;
-                                _latestQueuedOrAppliedText = _executingPhoneClipItem?.Text ?? _pcClipboardText;
-                            }
+                            var lastActiveQueued = _phoneClipQueue.LastOrDefault(x => Volatile.Read(ref x.State) != 2);
+                            _latestInFlightClipItem = lastActiveQueued;
+                            _latestQueuedOrAppliedText = lastActiveQueued?.Text
+                                ?? _executingPhoneClipItem?.Text
+                                ?? _pcClipboardText;
                         }
                     }
                     if (cancelledBeforeStart)
