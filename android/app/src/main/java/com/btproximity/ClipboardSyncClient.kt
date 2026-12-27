@@ -248,6 +248,74 @@ object ClipboardSyncClient {
         }
     }
 
+    /**
+     * 在主线程将远端剪贴板文本写入系统剪贴板并等待真实结果；
+     * 若等待超时前回调尚未开始，则取消该次写入，避免迟到回调覆盖更新的剪贴板内容。
+     */
+    fun applyRemoteTextOnMainThread(
+        context: Context,
+        remoteText: String,
+        timeoutMs: Long = 800L,
+        beforeWrite: (() -> Unit)? = null,
+    ): Boolean {
+        val appCtx = context.applicationContext
+        val looper = android.os.Looper.getMainLooper()
+        if (android.os.Looper.myLooper() == looper) {
+            return try {
+                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    ?: return false
+                beforeWrite?.invoke()
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("SynoConnect", remoteText))
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val state = java.util.concurrent.atomic.AtomicInteger(0) // 0=pending, 1=running, 2=timed out
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var writeOk = false
+        val mainHandler = android.os.Handler(looper)
+        val runnable = Runnable {
+            if (!state.compareAndSet(0, 1)) {
+                latch.countDown()
+                return@Runnable
+            }
+            try {
+                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                if (cm != null) {
+                    beforeWrite?.invoke()
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("SynoConnect", remoteText))
+                    writeOk = true
+                }
+            } catch (_: Exception) {
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!mainHandler.post(runnable)) {
+            return false
+        }
+        var finished = try {
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!finished) {
+            if (state.compareAndSet(0, 2)) {
+                mainHandler.removeCallbacks(runnable)
+                return false
+            }
+            // 已开始在主线程执行，短暂等待其完成以拿到准确结果
+            finished = try {
+                latch.await(200L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                false
+            }
+        }
+        return finished && writeOk
+    }
+
     private fun readExact(input: InputStream, len: Int): ByteArray {
         val buf = ByteArray(len)
         var off = 0

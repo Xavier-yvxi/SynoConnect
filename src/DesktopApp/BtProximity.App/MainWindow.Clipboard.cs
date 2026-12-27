@@ -90,17 +90,28 @@ public sealed partial class MainWindow : Window
 
             if (shouldApply)
             {
-                using var done = new ManualResetEventSlim(false);
-                bool writeOk = false;
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int state = 0; // 0=pending, 1=running, 2=timed out
                 bool enqueued = DispatcherQueue.TryEnqueue(() =>
                 {
+                    if (Interlocked.CompareExchange(ref state, 1, 0) != 0)
+                    {
+                        lock (_clipboardGate)
+                        {
+                            if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
+                            if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
+                                _lastQueuedFromPhoneText = null;
+                        }
+                        tcs.TrySetResult(false);
+                        return;
+                    }
                     try
                     {
-                        writeOk = ApplyPhoneTextToWindowsClipboard(incomingText);
+                        tcs.TrySetResult(ApplyPhoneTextToWindowsClipboard(incomingText));
                     }
-                    finally
+                    catch
                     {
-                        done.Set();
+                        tcs.TrySetResult(false);
                     }
                 });
                 if (!enqueued)
@@ -114,7 +125,25 @@ public sealed partial class MainWindow : Window
                     return (ClipboardSyncStatus.Error, 0, null);
                 }
 
-                if (!done.Wait(900) || !writeOk)
+                bool completed = tcs.Task.Wait(900);
+                if (!completed)
+                {
+                    // 若任务尚未开始，置为 timed out 使其出队时直接放弃写入；若已在执行则再短暂等待其收尾
+                    if (Interlocked.CompareExchange(ref state, 2, 0) == 1)
+                    {
+                        completed = tcs.Task.Wait(200);
+                    }
+                    else
+                    {
+                        lock (_clipboardGate)
+                        {
+                            if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
+                            if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
+                                _lastQueuedFromPhoneText = null;
+                        }
+                    }
+                }
+                if (!completed || !tcs.Task.Result)
                 {
                     return (ClipboardSyncStatus.Error, 0, null);
                 }

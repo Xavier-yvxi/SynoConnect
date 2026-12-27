@@ -576,7 +576,6 @@ private object KeystoreWorker {
         op: Byte,
         pushText: String?,
         silent: Boolean = false,
-        onApplyRemoteText: (String) -> Unit,
     ) {
         val appCtx = context.applicationContext
         if (snapshot.clipboardBusy) return
@@ -602,17 +601,21 @@ private object KeystoreWorker {
                 textToPush = pushText,
                 lastSeenPcSeq = appCtx.lastSeenPcClipboardSeq,
             )
+            var appliedRemote = false
             if (res.ok && res.hasRemoteText && res.remoteText != null) {
-                appCtx.lastSeenPcClipboardSeq = res.pcSeq
-                Handler(Looper.getMainLooper()).post { onApplyRemoteText(res.remoteText) }
+                appliedRemote = ClipboardSyncClient.applyRemoteTextOnMainThread(appCtx, res.remoteText)
+                if (appliedRemote) {
+                    appCtx.lastSeenPcClipboardSeq = res.pcSeq
+                }
             }
-            val msg = res.message ?: if (res.ok) "同步完成" else "同步失败"
+            val writeFailed = res.ok && res.hasRemoteText && res.remoteText != null && !appliedRemote
+            val msg = if (writeFailed) "写入手机剪贴板失败，请重试" else (res.message ?: if (res.ok) "同步完成" else "同步失败")
             val preview = when {
-                res.hasRemoteText && res.remoteText != null -> res.remoteText
+                appliedRemote && res.remoteText != null -> res.remoteText
                 !pushText.isNullOrEmpty() && res.ok -> pushText
                 else -> snapshot.clipboardPreview
             }
-            val evt = if (!silent || (res.ok && res.hasRemoteText)) KeystoreEvent.ToastMessage(msg) else null
+            val evt = if (!silent || appliedRemote || writeFailed) KeystoreEvent.ToastMessage(msg) else null
             updateSnapshot(evt) {
                 it.copy(
                     clipboardBusy = false,
@@ -1402,10 +1405,7 @@ class MainActivity : ComponentActivity() {
         } else {
             ClipboardSyncClient.OP_PULL_ONLY
         }
-        KeystoreWorker.syncClipboard(this, op, text, silent) { remoteText ->
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@syncClipboard
-            cm.setPrimaryClip(ClipData.newPlainText("SynoConnect", remoteText))
-        }
+        KeystoreWorker.syncClipboard(this, op, text, silent)
     }
 
     override fun onPause() {

@@ -316,26 +316,15 @@ class ProximityService : Service() {
         if (res.ok && res.hasRemoteText && res.remoteText != null) {
             val prevRemote = lastAppliedRemoteClip
             val prevPushed = lastPushedLocalClip
-            lastAppliedRemoteClip = res.remoteText
-            lastPushedLocalClip = res.remoteText
-            var writeOk = false
-            val latch = java.util.concurrent.CountDownLatch(1)
-            mainHandler.post {
-                try {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("SynoConnect", res.remoteText))
-                        writeOk = true
-                    }
-                } catch (_: Exception) {
-                } finally {
-                    latch.countDown()
-                }
-            }
-            try {
-                latch.await(800L, java.util.concurrent.TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-            }
+            val writeOk = ClipboardSyncClient.applyRemoteTextOnMainThread(
+                context = applicationContext,
+                remoteText = res.remoteText,
+                timeoutMs = 800L,
+                beforeWrite = {
+                    lastAppliedRemoteClip = res.remoteText
+                    lastPushedLocalClip = res.remoteText
+                },
+            )
             if (writeOk) {
                 applicationContext.lastSeenPcClipboardSeq = res.pcSeq
                 lastClipboardPreview = res.remoteText

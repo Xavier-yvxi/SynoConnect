@@ -78,13 +78,8 @@ class ClipboardRelayActivity : Activity() {
                 Thread {
                     val res = ClipboardSyncClient.sync(appCtx, host, op, text, appCtx.lastSeenPcClipboardSeq)
                     if (res.ok && res.hasRemoteText && res.remoteText != null) {
-                        appCtx.lastSeenPcClipboardSeq = res.pcSeq
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            try {
-                                val mgr = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@post
-                                mgr.setPrimaryClip(android.content.ClipData.newPlainText("SynoConnect", res.remoteText))
-                            } catch (_: Exception) {
-                            }
+                        if (ClipboardSyncClient.applyRemoteTextOnMainThread(appCtx, res.remoteText)) {
+                            appCtx.lastSeenPcClipboardSeq = res.pcSeq
                         }
                     }
                 }.start()
