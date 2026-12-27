@@ -48,14 +48,24 @@ Get-ChildItem "$stage\app" -Directory | Where-Object {
 
 Write-Host "3/5 Staging CP, APK, docs & scripts..."
 $cpDll = "$root\src\CredentialProvider\build_release\Release\BtProximityCP.dll"
-$cmakeCmd = Get-Command cmake -ErrorAction SilentlyContinue
 $vcvarsTmp = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-if ($cmakeCmd -and (Test-Path $vcvarsTmp)) {
+if (Test-Path $vcvarsTmp) {
     Write-Host "  Building BtProximityCP.dll via CMake..."
     $cpDir = "$root\src\CredentialProvider"
-    cmd /c "`"$vcvarsTmp`" && cmake -S `"$cpDir`" -B `"$cpDir\build_release`" -A x64 && cmake --build `"$cpDir\build_release`" --config Release"
+    $cpBuild = "$stage\cp_build"
+    cmd /c "`"$vcvarsTmp`" && cmake -S `"$cpDir`" -B `"$cpBuild`" -A x64 && cmake --build `"$cpBuild`" --config Release"
     if ($LASTEXITCODE -ne 0) { throw "CP DLL build failed" }
-} elseif (-not (Test-Path $cpDll)) {
+    $cpDll = "$cpBuild\Release\BtProximityCP.dll"
+} elseif (Test-Path $cpDll) {
+    $dllTime = (Get-Item $cpDll).LastWriteTimeUtc
+    $newestSrc = Get-ChildItem "$root\src\CredentialProvider" -Recurse -File -Include *.cpp,*.h,*.hpp,CMakeLists.txt,*.def |
+        Where-Object { $_.FullName -notmatch '\\build(_release)?\\' } |
+        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if ($newestSrc -and $newestSrc.LastWriteTimeUtc -gt $dllTime) {
+        throw "Prebuilt BtProximityCP.dll is older than $($newestSrc.Name) and cmake/vcvars64.bat is unavailable."
+    }
+    Write-Host "  Using up-to-date prebuilt BtProximityCP.dll ($cpDll)"
+} else {
     throw "BtProximityCP.dll not found and cmake/BuildTools unavailable: $cpDll"
 }
 Copy-Item $cpDll "$stage\cp\BtProximityCP.dll" -Force

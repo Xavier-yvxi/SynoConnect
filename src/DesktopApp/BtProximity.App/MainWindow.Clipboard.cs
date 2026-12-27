@@ -8,18 +8,46 @@ namespace BtProximity.App;
 
 public sealed partial class MainWindow : Window
 {
-    string? _inFlightPhoneClipText;
-    Task<bool>? _inFlightPhoneClipTask;
+    readonly Dictionary<string, Task<bool>> _inFlightPhoneClipTasks = new(StringComparer.Ordinal);
+    long _nextPhoneClipOpId;
+    long _latestPhoneClipOpId;
+
+    static string ClipboardSeqFilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SynoConnect",
+        "clipboard_seq.txt");
+
+    void InitPersistedClipboardSeqLocked()
+    {
+        try
+        {
+            if (File.Exists(ClipboardSeqFilePath) &&
+                long.TryParse(File.ReadAllText(ClipboardSeqFilePath).Trim(), out var saved) &&
+                saved > _pcClipboardSeq)
+            {
+                _pcClipboardSeq = saved;
+            }
+        }
+        catch { }
+    }
 
     long NextPcClipboardSeqLocked()
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         _pcClipboardSeq = now > _pcClipboardSeq ? now : _pcClipboardSeq + 1;
+        try
+        {
+            var dir = Path.GetDirectoryName(ClipboardSeqFilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(ClipboardSeqFilePath, _pcClipboardSeq.ToString());
+        }
+        catch { }
         return _pcClipboardSeq;
     }
 
     void InitClipboardSync()
     {
+        lock (_clipboardGate) InitPersistedClipboardSeqLocked();
         SwClipboardSync.IsOn = _config.ClipboardSyncEnabled;
         _clipboardSyncUiReady = true;
         SyncClipboardServerState();
@@ -89,10 +117,10 @@ public sealed partial class MainWindow : Window
             bool shouldApply = false;
             Task<bool>? existingInFlight = null;
             TaskCompletionSource<bool>? newTcs = null;
+            long opId = 0;
             lock (_clipboardGate)
             {
-                if (string.Equals(incomingText, _inFlightPhoneClipText, StringComparison.Ordinal) &&
-                    _inFlightPhoneClipTask is { IsCompleted: false } activeTask)
+                if (_inFlightPhoneClipTasks.TryGetValue(incomingText, out var activeTask) && !activeTask.IsCompleted)
                 {
                     existingInFlight = activeTask;
                 }
@@ -103,8 +131,9 @@ public sealed partial class MainWindow : Window
                     _pendingPhoneClipApplies++;
                     shouldApply = true;
                     newTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    _inFlightPhoneClipText = incomingText;
-                    _inFlightPhoneClipTask = newTcs.Task;
+                    _inFlightPhoneClipTasks[incomingText] = newTcs.Task;
+                    opId = Interlocked.Increment(ref _nextPhoneClipOpId);
+                    Volatile.Write(ref _latestPhoneClipOpId, opId);
                 }
             }
 
@@ -131,11 +160,8 @@ public sealed partial class MainWindow : Window
                         if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
                         if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
                             _lastQueuedFromPhoneText = null;
-                        if (ReferenceEquals(_inFlightPhoneClipTask, tcs.Task))
-                        {
-                            _inFlightPhoneClipTask = null;
-                            _inFlightPhoneClipText = null;
-                        }
+                        if (_inFlightPhoneClipTasks.TryGetValue(incomingText, out var cur) && ReferenceEquals(cur, tcs.Task))
+                            _inFlightPhoneClipTasks.Remove(incomingText);
                     }
                 }
 
@@ -150,7 +176,7 @@ public sealed partial class MainWindow : Window
                     Interlocked.Exchange(ref pendingReleased, 1);
                     try
                     {
-                        tcs.TrySetResult(ApplyPhoneTextToWindowsClipboard(incomingText));
+                        tcs.TrySetResult(ApplyPhoneTextToWindowsClipboard(incomingText, opId));
                     }
                     catch
                     {
@@ -160,11 +186,8 @@ public sealed partial class MainWindow : Window
                     {
                         lock (_clipboardGate)
                         {
-                            if (ReferenceEquals(_inFlightPhoneClipTask, tcs.Task))
-                            {
-                                _inFlightPhoneClipTask = null;
-                                _inFlightPhoneClipText = null;
-                            }
+                            if (_inFlightPhoneClipTasks.TryGetValue(incomingText, out var cur) && ReferenceEquals(cur, tcs.Task))
+                                _inFlightPhoneClipTasks.Remove(incomingText);
                         }
                     }
                 });
@@ -215,11 +238,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    bool ApplyPhoneTextToWindowsClipboard(string text)
+    bool ApplyPhoneTextToWindowsClipboard(string text, long opId)
     {
         try
         {
-            if (_closed) return false;
+            if (_closed || Volatile.Read(ref _latestPhoneClipOpId) != opId)
+            {
+                lock (_clipboardGate)
+                {
+                    if (string.Equals(_lastQueuedFromPhoneText, text, StringComparison.Ordinal))
+                        _lastQueuedFromPhoneText = null;
+                }
+                return false;
+            }
             var ownerHwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
             if (!TrySetWin32ClipboardText(text, ownerHwnd, out var err))
             {

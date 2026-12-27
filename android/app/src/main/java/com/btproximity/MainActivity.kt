@@ -841,7 +841,7 @@ private object KeystoreWorker {
                 }
             }
             updateSnapshot { it.copy(updateStatusText = "正在从 GitHub Release 检查更新…") }
-            val ghRes = InterconnectClient.checkGitHubAppUpdate(curName)
+            val ghRes = InterconnectClient.checkGitHubAppUpdate(curName, curCode)
             val useGhOverP2p = ghRes.ok && ghRes.hasUpdate && (
                 p2pCandidate == null ||
                     InterconnectClient.compareVersionNames(ghRes.versionName, p2pCandidate.versionName) > 0 ||
@@ -1734,6 +1734,11 @@ class MainActivity : ComponentActivity() {
             checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
         ) {
             list.add(Manifest.permission.READ_PHONE_STATE)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            list.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
         return list
     }

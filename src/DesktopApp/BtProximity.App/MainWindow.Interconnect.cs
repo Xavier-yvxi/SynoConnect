@@ -559,6 +559,50 @@ public sealed partial class MainWindow : Window
                 var json = JsonSerializer.Serialize(items, InterconnectProtocol.JsonOptions);
                 return new InterconnectResponse(InterconnectStatus.Ok, json, null);
             }
+            case InterconnectOp.AckPcFileSaved:
+            {
+                if (string.IsNullOrEmpty(req.JsonMeta))
+                    return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                var ack = JsonSerializer.Deserialize<AckPcFileSavedMeta>(req.JsonMeta, InterconnectProtocol.JsonOptions);
+                if (string.IsNullOrEmpty(ack?.FileId))
+                    return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+
+                PendingPcFileEntry? entry = null;
+                string peerLabel = string.IsNullOrWhiteSpace(req.RemoteIp) ? "手机" : req.RemoteIp;
+                lock (_interconnectGate)
+                {
+                    if (ack.Ok)
+                    {
+                        if (_pendingPcFiles.Remove(ack.FileId, out entry))
+                            CleanupTempZipLocked(entry.TempCleanupPath);
+                    }
+                    else
+                    {
+                        _pendingPcFiles.TryGetValue(ack.FileId, out entry);
+                    }
+                    if (!string.IsNullOrWhiteSpace(req.RemoteIp) &&
+                        _onlinePhones.TryGetValue(req.RemoteIp, out var onlineInfo) &&
+                        !string.IsNullOrWhiteSpace(onlineInfo.DeviceName))
+                    {
+                        peerLabel = $"{onlineInfo.DeviceName} ({req.RemoteIp})";
+                    }
+                }
+                var label = ack.SavedName ?? entry?.FileName ?? ack.FileId;
+                if (ack.Ok)
+                {
+                    var msg = $"传输完成：{peerLabel} 已保存 {label}";
+                    SetTransferProgress(false, 100, msg);
+                    AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {msg}");
+                }
+                else
+                {
+                    var err = string.IsNullOrWhiteSpace(ack.Error) ? "保存失败" : ack.Error;
+                    var msg = $"{peerLabel} 保存 {label} 失败：{err}";
+                    SetTransferProgress(false, 0, msg);
+                    AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {msg}");
+                }
+                return new InterconnectResponse(InterconnectStatus.Ok, null, null);
+            }
             case InterconnectOp.DownloadPcFile:
             {
                 if (string.IsNullOrEmpty(req.JsonMeta))

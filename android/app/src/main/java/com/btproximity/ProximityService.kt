@@ -344,10 +344,87 @@ class ProximityService : Service() {
         }
     }
 
+    private data class DeferredInboxEntry(
+        val item: PcInboxItem,
+        var nextRetryMs: Long,
+        var attempts: Int,
+    )
+
     private var inboxFailedSeq: Long = -1L
     private var inboxFailedCount: Int = 0
+    private val deferredInboxItems = LinkedHashMap<Long, DeferredInboxEntry>()
+
+    private fun handleInboxFileItem(host: String, item: PcInboxItem): Boolean {
+        val fid = item.fileId ?: run {
+            Log.w(TAG, "Skipping malformed inbox file item seq=${item.seq} without fileId")
+            return true
+        }
+        val tmpDir = java.io.File(cacheDir, "inbox_dl").apply { mkdirs() }
+        val labelName = item.fileName ?: "文件"
+        var lastProgTick = 0L
+        val showProg = item.fileSize > 2 * 1024 * 1024L
+        if (showProg) updateDownloadProgressNotification(labelName, 0L, item.fileSize)
+        val dlRes = try {
+            InterconnectClient.downloadPcFileToFileWithStatus(applicationContext, host, fid, tmpDir) { recv, total ->
+                if (showProg) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastProgTick >= 800L) {
+                        lastProgTick = now
+                        updateDownloadProgressNotification(labelName, recv, total)
+                    }
+                }
+            }
+        } finally {
+            if (showProg) cancelDownloadProgressNotification()
+        }
+        return when (dlRes.status) {
+            InterconnectClient.PcFileDownloadStatus.GONE -> {
+                Log.w(TAG, "Inbox file expired/gone on PC (seq=${item.seq}, fileId=$fid), advancing seq")
+                true
+            }
+            InterconnectClient.PcFileDownloadStatus.TRANSIENT_ERROR -> false
+            InterconnectClient.PcFileDownloadStatus.OK -> {
+                val file = dlRes.file
+                val fname = dlRes.fileName
+                if (file == null || fname == null) {
+                    false
+                } else {
+                    val savedName = try {
+                        saveDownloadedFile(fname, file)
+                    } finally {
+                        file.delete()
+                    }
+                    if (savedName != null) {
+                        InterconnectClient.ackPcFileSaved(applicationContext, host, fid, true, savedName)
+                        val tapIntent = Intent(this, MainActivity::class.java).apply {
+                            action = ACTION_OPEN_DOWNLOADS_DIR
+                            putExtra(EXTRA_SAVED_FILE_NAME, savedName)
+                        }
+                        showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
+                        true
+                    } else {
+                        InterconnectClient.ackPcFileSaved(applicationContext, host, fid, false, fname, "手机端写入下载目录失败")
+                        false
+                    }
+                }
+            }
+        }
+    }
 
     private fun pollInterconnectInbox(host: String) {
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (deferredInboxItems.isNotEmpty()) {
+            val due = deferredInboxItems.values.filter { it.nextRetryMs <= nowMs }.take(2)
+            for (d in due) {
+                if (handleInboxFileItem(host, d.item)) {
+                    deferredInboxItems.remove(d.item.seq)
+                } else {
+                    d.attempts++
+                    d.nextRetryMs = nowMs + 30_000L
+                }
+            }
+        }
+
         val after = applicationContext.lastPcInboxSeq
         val items = InterconnectClient.pollPcInbox(applicationContext, host, after)
         if (items.isEmpty()) return
@@ -372,59 +449,7 @@ class ProximityService : Service() {
                     startFindPhoneRing()
                 }
                 "file" -> {
-                    val fid = item.fileId
-                    if (fid == null) {
-                        Log.w(TAG, "Skipping malformed inbox file item seq=${item.seq} without fileId")
-                    } else {
-                        val tmpDir = java.io.File(cacheDir, "inbox_dl").apply { mkdirs() }
-                        val labelName = item.fileName ?: "文件"
-                        var lastProgTick = 0L
-                        val showProg = item.fileSize > 2 * 1024 * 1024L
-                        if (showProg) updateDownloadProgressNotification(labelName, 0L, item.fileSize)
-                        val dlRes = try {
-                            InterconnectClient.downloadPcFileToFileWithStatus(applicationContext, host, fid, tmpDir) { recv, total ->
-                                if (showProg) {
-                                    val now = android.os.SystemClock.elapsedRealtime()
-                                    if (now - lastProgTick >= 800L) {
-                                        lastProgTick = now
-                                        updateDownloadProgressNotification(labelName, recv, total)
-                                    }
-                                }
-                            }
-                        } finally {
-                            if (showProg) cancelDownloadProgressNotification()
-                        }
-                        when (dlRes.status) {
-                            InterconnectClient.PcFileDownloadStatus.GONE -> {
-                                Log.w(TAG, "Inbox file expired/gone on PC (seq=${item.seq}, fileId=$fid), advancing seq")
-                            }
-                            InterconnectClient.PcFileDownloadStatus.TRANSIENT_ERROR -> {
-                                itemHandled = false
-                            }
-                            InterconnectClient.PcFileDownloadStatus.OK -> {
-                                val file = dlRes.file
-                                val fname = dlRes.fileName
-                                if (file == null || fname == null) {
-                                    itemHandled = false
-                                } else {
-                                    val savedName = try {
-                                        saveDownloadedFile(fname, file)
-                                    } finally {
-                                        file.delete()
-                                    }
-                                    if (savedName != null) {
-                                        val tapIntent = Intent(this, MainActivity::class.java).apply {
-                                            action = ACTION_OPEN_DOWNLOADS_DIR
-                                            putExtra(EXTRA_SAVED_FILE_NAME, savedName)
-                                        }
-                                        showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
-                                    } else {
-                                        itemHandled = false
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    itemHandled = handleInboxFileItem(host, item)
                 }
                 "mirror_start" -> {
                     RootMirrorClient.startAsync(applicationContext, host) { status ->
@@ -453,9 +478,16 @@ class ProximityService : Service() {
                 if (inboxFailedCount < 3) {
                     break
                 }
-                Log.w(TAG, "Inbox item seq=${item.seq} failed $inboxFailedCount times, skipping to unblock queue")
+                Log.w(TAG, "Inbox item seq=${item.seq} failed $inboxFailedCount times, deferring for retry to unblock queue")
+                if (item.kind == "file" && !deferredInboxItems.containsKey(item.seq)) {
+                    if (deferredInboxItems.size >= 10) {
+                        val oldestKey = deferredInboxItems.keys.firstOrNull()
+                        if (oldestKey != null) deferredInboxItems.remove(oldestKey)
+                    }
+                    deferredInboxItems[item.seq] = DeferredInboxEntry(item, nowMs + 30_000L, inboxFailedCount)
+                }
                 val label = item.fileName ?: item.kind
-                showInboxNotification("接收电脑内容失败已跳过", "请检查存储权限或网络后重发：$label", Intent(this, MainActivity::class.java))
+                showInboxNotification("接收电脑内容暂缓重试", "请检查存储权限或网络，稍后将自动重试：$label", Intent(this, MainActivity::class.java))
                 inboxFailedSeq = -1L
                 inboxFailedCount = 0
             } else if (inboxFailedSeq == item.seq) {
@@ -520,6 +552,14 @@ class ProximityService : Service() {
                     throw e
                 }
             } else {
+                if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    showInboxNotification(
+                        "缺少存储写入权限",
+                        "Android 8/9 保存文件需要存储权限，请点击打开应用授权",
+                        Intent(this, MainActivity::class.java)
+                    )
+                    return null
+                }
                 @Suppress("DEPRECATION")
                 val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SynoConnect")
                 dir.mkdirs()

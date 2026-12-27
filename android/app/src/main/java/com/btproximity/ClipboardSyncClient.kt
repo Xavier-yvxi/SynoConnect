@@ -256,6 +256,8 @@ object ClipboardSyncClient {
     )
 
     private val syncApplyLock = Any()
+    private val nextApplyOpId = java.util.concurrent.atomic.AtomicLong(0L)
+    private val latestApplyOpId = java.util.concurrent.atomic.AtomicLong(0L)
 
     /**
      * 串行化后台轮询、主界面手动同步与快捷磁贴同步：
@@ -319,9 +321,12 @@ object ClipboardSyncClient {
         beforeWrite: (() -> Unit)? = null,
     ): Boolean {
         val appCtx = context.applicationContext
+        val opId = nextApplyOpId.incrementAndGet()
+        latestApplyOpId.set(opId)
         val looper = android.os.Looper.getMainLooper()
         if (android.os.Looper.myLooper() == looper) {
             return try {
+                if (latestApplyOpId.get() != opId) return false
                 val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                     ?: return false
                 beforeWrite?.invoke()
@@ -337,7 +342,7 @@ object ClipboardSyncClient {
         var writeOk = false
         val mainHandler = android.os.Handler(looper)
         val runnable = Runnable {
-            if (!state.compareAndSet(0, 1)) {
+            if (!state.compareAndSet(0, 1) || latestApplyOpId.get() != opId) {
                 latch.countDown()
                 return@Runnable
             }

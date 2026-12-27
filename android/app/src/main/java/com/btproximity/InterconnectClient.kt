@@ -63,6 +63,7 @@ object InterconnectClient {
     const val OP_CALL_STATE: Byte = 13
     const val OP_FIND_PC: Byte = 14
     const val OP_DEVICE_STATUS: Byte = 15
+    const val OP_ACK_PC_FILE_SAVED: Byte = 18
     const val OP_CLIPBOARD_IMAGE: Byte = 16
     const val OP_REMOTE_INPUT: Byte = 17
 
@@ -592,6 +593,25 @@ object InterconnectClient {
         }
     }
 
+    fun ackPcFileSaved(
+        context: Context,
+        host: String,
+        fileId: String,
+        ok: Boolean,
+        savedName: String? = null,
+        error: String? = null,
+    ): Boolean {
+        val meta = JSONObject()
+            .put("fileId", fileId)
+            .put("ok", ok)
+            .apply {
+                if (!savedName.isNullOrBlank()) put("savedName", savedName)
+                if (!error.isNullOrBlank()) put("error", error)
+            }
+            .toString()
+        return execute(context, host, OP_ACK_PC_FILE_SAVED, meta, null, timeoutMs = 6000).ok
+    }
+
     data class AppUpdateCheckResult(
         val ok: Boolean,
         val hasUpdate: Boolean = false,
@@ -603,7 +623,7 @@ object InterconnectClient {
         val downloadUrl: String? = null,
     )
 
-    fun checkGitHubAppUpdate(currentName: String): AppUpdateCheckResult {
+    fun checkGitHubAppUpdate(currentName: String, currentCode: Int = 0): AppUpdateCheckResult {
         return try {
             val conn = (java.net.URL("https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -614,13 +634,16 @@ object InterconnectClient {
             }
             val code = conn.responseCode
             if (code == 403 || code == 429) {
-                checkGitHubAppUpdateViaWeb(currentName)?.let { return it }
+                checkGitHubAppUpdateViaWeb(currentName, currentCode)?.let { return it }
             }
             if (code !in 200..299) {
                 return AppUpdateCheckResult(ok = false, message = "GitHub 检查更新失败 (HTTP $code)")
             }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = JSONObject(body)
+            val releaseNotes = root.optString("body", "")
+            val parsedCode = Regex("""versionCode[:\s`]*(\d+)""", RegexOption.IGNORE_CASE)
+                .find(releaseNotes)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             val assets = root.optJSONArray("assets")
             var apkUrl: String? = null
             var apkSize = 0L
@@ -645,10 +668,12 @@ object InterconnectClient {
             if (apkUrl.isNullOrBlank()) {
                 return AppUpdateCheckResult(ok = false, message = "GitHub Release 未包含 APK 附件")
             }
-            val hasNew = compareDotVersion(apkVer, currentName) > 0
+            val cmp = compareDotVersion(apkVer, currentName)
+            val hasNew = cmp > 0 || (cmp == 0 && parsedCode > currentCode)
             AppUpdateCheckResult(
                 ok = true,
                 hasUpdate = hasNew,
+                versionCode = parsedCode,
                 versionName = apkVer,
                 fileSize = apkSize,
                 sha256 = apkSha256,
@@ -660,7 +685,7 @@ object InterconnectClient {
         }
     }
 
-    private fun checkGitHubAppUpdateViaWeb(currentName: String): AppUpdateCheckResult? {
+    private fun checkGitHubAppUpdateViaWeb(currentName: String, currentCode: Int = 0): AppUpdateCheckResult? {
         return try {
             val conn = (java.net.URL("https://github.com/Xavier-yvxi/SynoConnect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
                 instanceFollowRedirects = false

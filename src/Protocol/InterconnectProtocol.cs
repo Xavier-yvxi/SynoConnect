@@ -27,6 +27,7 @@ public enum InterconnectOp : byte
     DeviceStatus = 15,
     ClipboardImage = 16,
     RemoteInput = 17,
+    AckPcFileSaved = 18,
 }
 
 public enum InterconnectStatus : byte
@@ -86,6 +87,12 @@ public sealed record StreamFileChunkMeta(
 public sealed record StreamFileFinishMeta(
     string FileId,
     string? Sha256);
+
+public sealed record AckPcFileSavedMeta(
+    string FileId,
+    bool Ok,
+    string? SavedName = null,
+    string? Error = null);
 
 public sealed record DownloadFileChunkMeta(
     string FileId,
