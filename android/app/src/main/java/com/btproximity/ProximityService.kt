@@ -470,7 +470,7 @@ class ProximityService : Service() {
             getSharedPreferences("btp_inbox_acks", MODE_PRIVATE)
                 .edit()
                 .putString("acks", arr.toString())
-                .apply()
+                .commit()
         } catch (_: Exception) {
         }
     }
@@ -508,8 +508,12 @@ class ProximityService : Service() {
         persistPendingAcks()
     }
 
-    private fun handleInboxFileItem(host: String, item: PcInboxItem, isDeferredRetry: Boolean = false): Boolean {
-        val boundPcId = currentPcIdB64()
+    private fun handleInboxFileItem(
+        host: String,
+        item: PcInboxItem,
+        boundPcId: String,
+        isDeferredRetry: Boolean = false,
+    ): Boolean {
         val fid = item.fileId ?: run {
             Log.w(TAG, "Skipping malformed inbox file item seq=${item.seq} without fileId")
             return true
@@ -577,6 +581,7 @@ class ProximityService : Service() {
         val after = applicationContext.lastPcInboxSeq
         val items = InterconnectClient.pollPcInbox(applicationContext, host, after)
         for (item in items) {
+            if (curPc.isNotEmpty() && currentPcIdB64() != curPc) break
             var itemHandled = true
             when (item.kind) {
                 "url" -> {
@@ -595,7 +600,7 @@ class ProximityService : Service() {
                     startFindPhoneRing()
                 }
                 "file" -> {
-                    itemHandled = handleInboxFileItem(host, item, isDeferredRetry = false)
+                    itemHandled = handleInboxFileItem(host, item, boundPcId = curPc, isDeferredRetry = false)
                 }
                 "mirror_start" -> {
                     RootMirrorClient.startAsync(applicationContext, host) { status ->
@@ -657,7 +662,7 @@ class ProximityService : Service() {
                 it.nextRetryMs <= nowMs && (it.pcIdB64.isEmpty() || curPc.isEmpty() || it.pcIdB64 == curPc)
             }
             if (dueDeferred != null) {
-                if (handleInboxFileItem(host, dueDeferred.item, isDeferredRetry = true)) {
+                if (handleInboxFileItem(host, dueDeferred.item, boundPcId = dueDeferred.pcIdB64.ifEmpty { curPc }, isDeferredRetry = true)) {
                     deferredInboxItems.remove(dueDeferred.item.seq)
                 } else {
                     dueDeferred.attempts++

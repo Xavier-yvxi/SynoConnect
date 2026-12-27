@@ -18,6 +18,7 @@ public sealed partial class MainWindow : Window
 
     readonly Queue<PhoneClipWorkItem> _phoneClipQueue = new();
     bool _phoneClipDraining;
+    PhoneClipWorkItem? _executingPhoneClipItem;
     string? _latestQueuedOrAppliedText;
     PhoneClipWorkItem? _latestInFlightClipItem;
     long _nextPhoneClipOpId;
@@ -171,7 +172,7 @@ public sealed partial class MainWindow : Window
                 {
                     var effectiveLatest = _phoneClipQueue.Count > 0
                         ? (_latestQueuedOrAppliedText ?? _pcClipboardText)
-                        : _pcClipboardText;
+                        : (_executingPhoneClipItem?.Text ?? _pcClipboardText);
                     if (!string.Equals(incomingText, effectiveLatest, StringComparison.Ordinal))
                     {
                         var opId = Interlocked.Increment(ref _nextPhoneClipOpId);
@@ -281,12 +282,14 @@ public sealed partial class MainWindow : Window
                     return;
                 }
                 item = _phoneClipQueue.Dequeue();
+                _executingPhoneClipItem = item;
             }
 
             if (Interlocked.CompareExchange(ref item.State, 1, 0) != 0)
             {
                 lock (_clipboardGate)
                 {
+                    if (ReferenceEquals(_executingPhoneClipItem, item)) _executingPhoneClipItem = null;
                     if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
                 }
                 item.Tcs.TrySetResult(false);
@@ -306,6 +309,7 @@ public sealed partial class MainWindow : Window
             {
                 lock (_clipboardGate)
                 {
+                    if (ReferenceEquals(_executingPhoneClipItem, item)) _executingPhoneClipItem = null;
                     if (ReferenceEquals(_latestInFlightClipItem, item))
                     {
                         _latestInFlightClipItem = _phoneClipQueue.Count > 0 ? _phoneClipQueue.Last() : null;

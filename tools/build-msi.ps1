@@ -47,44 +47,58 @@ Get-ChildItem "$stage\app" -Directory | Where-Object {
     ($_.Name -match '^[a-z]{2}(-[A-Za-z0-9]{2,8})?$') -and ($keepCultures -notcontains $_.Name)
 } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
+function Get-CpSourceFingerprint([string]$cpRoot) {
+    $files = Get-ChildItem $cpRoot -Recurse -File -Include *.cpp,*.h,*.hpp,CMakeLists.txt,*.def |
+        Where-Object { $_.FullName -notmatch '\\build(_release)?\\' } |
+        Sort-Object FullName
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($f in $files) {
+        $rel = $f.FullName.Substring($cpRoot.Length).TrimStart('\')
+        $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+        [void]$sb.AppendLine("$rel=$h")
+    }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "")
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 Write-Host "3/5 Staging CP, APK, docs & scripts..."
-$cpDll = "$root\src\CredentialProvider\build_release\Release\BtProximityCP.dll"
+$cpDir = "$root\src\CredentialProvider"
+$cpDll = "$cpDir\build_release\Release\BtProximityCP.dll"
+$cpSrcFp = Get-CpSourceFingerprint $cpDir
 $vcvarsTmp = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if (Test-Path $vcvarsTmp) {
     Write-Host "  Building BtProximityCP.dll via CMake..."
-    $cpDir = "$root\src\CredentialProvider"
     $cpBuild = "$stage\cp_build"
     cmd /c "`"$vcvarsTmp`" && cmake -S `"$cpDir`" -B `"$cpBuild`" -A x64 && cmake --build `"$cpBuild`" --config Release"
     if ($LASTEXITCODE -ne 0) { throw "CP DLL build failed" }
     $cpDll = "$cpBuild\Release\BtProximityCP.dll"
     $cpHash = (Get-FileHash $cpDll -Algorithm SHA256).Hash
-    $cpRev = (git -C $root rev-parse HEAD 2>$null)
-    $cpPersistDir = "$root\src\CredentialProvider\build_release\Release"
+    $cpPersistDir = "$cpDir\build_release\Release"
     New-Item -ItemType Directory -Force -Path $cpPersistDir | Out-Null
     Copy-Item $cpDll "$cpPersistDir\BtProximityCP.dll" -Force
-    Set-Content -Path "$cpPersistDir\BtProximityCP.sha256" -Value "$cpHash $cpRev" -Encoding ASCII
+    Set-Content -Path "$cpPersistDir\BtProximityCP.sha256" -Value "$cpHash $cpSrcFp" -Encoding ASCII
 } elseif ($AllowPrebuiltCp -and (Test-Path $cpDll)) {
     $cpStamp = Join-Path (Split-Path $cpDll) "BtProximityCP.sha256"
     if (-not (Test-Path $cpStamp)) {
         throw "Prebuilt BtProximityCP.dll missing SHA-256 stamp ($cpStamp)."
     }
     $stampParts = ((Get-Content $cpStamp -Raw).Trim()) -split '\s+'
+    if ($stampParts.Length -lt 2) {
+        throw "Prebuilt BtProximityCP.dll stamp missing source fingerprint ($cpStamp)."
+    }
     $expectedHash = $stampParts[0]
-    $expectedRev = if ($stampParts.Length -ge 2) { $stampParts[1] } else { "" }
+    $expectedFp = $stampParts[1]
     $actualHash = (Get-FileHash $cpDll -Algorithm SHA256).Hash
     if ($actualHash -ne $expectedHash) {
         throw "Prebuilt BtProximityCP.dll SHA-256 mismatch."
     }
-    $curRev = (git -C $root rev-parse HEAD 2>$null)
-    if ($expectedRev -and $curRev -and ($expectedRev -ne $curRev)) {
-        throw "Prebuilt BtProximityCP.dll commit mismatch ($expectedRev != $curRev)."
-    }
-    $dllTime = (Get-Item $cpDll).LastWriteTimeUtc
-    $newestSrc = Get-ChildItem "$root\src\CredentialProvider" -Recurse -File -Include *.cpp,*.h,*.hpp,CMakeLists.txt,*.def |
-        Where-Object { $_.FullName -notmatch '\\build(_release)?\\' } |
-        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-    if ($newestSrc -and $newestSrc.LastWriteTimeUtc -gt $dllTime) {
-        throw "Prebuilt BtProximityCP.dll is older than $($newestSrc.Name)."
+    if ($cpSrcFp -ne $expectedFp) {
+        throw "Prebuilt BtProximityCP.dll source fingerprint mismatch (CP sources changed)."
     }
     Write-Host "  Using verified prebuilt BtProximityCP.dll ($cpDll, SHA256=$actualHash)"
 } else {
