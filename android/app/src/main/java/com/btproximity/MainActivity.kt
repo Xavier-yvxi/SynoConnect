@@ -594,20 +594,14 @@ private object KeystoreWorker {
                 }
                 return@runNet
             }
-            val res = ClipboardSyncClient.sync(
+            val outcome = ClipboardSyncClient.syncAndApply(
                 context = appCtx,
                 host = host,
                 op = op,
                 textToPush = pushText,
-                lastSeenPcSeq = appCtx.lastSeenPcClipboardSeq,
             )
-            var appliedRemote = false
-            if (res.ok && res.hasRemoteText && res.remoteText != null) {
-                appliedRemote = ClipboardSyncClient.applyRemoteTextOnMainThread(appCtx, res.remoteText)
-                if (appliedRemote) {
-                    appCtx.lastSeenPcClipboardSeq = res.pcSeq
-                }
-            }
+            val res = outcome.syncResult
+            val appliedRemote = outcome.appliedRemote
             val writeFailed = res.ok && res.hasRemoteText && res.remoteText != null && !appliedRemote
             val msg = if (writeFailed) "写入手机剪贴板失败，请重试" else (res.message ?: if (res.ok) "同步完成" else "同步失败")
             val preview = when {

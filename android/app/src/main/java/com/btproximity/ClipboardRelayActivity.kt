@@ -76,12 +76,7 @@ class ClipboardRelayActivity : Activity() {
                 val appCtx = applicationContext
                 val op = if (!text.isNullOrEmpty()) ClipboardSyncClient.OP_PUSH_AND_PULL else ClipboardSyncClient.OP_PULL_ONLY
                 Thread {
-                    val res = ClipboardSyncClient.sync(appCtx, host, op, text, appCtx.lastSeenPcClipboardSeq)
-                    if (res.ok && res.hasRemoteText && res.remoteText != null) {
-                        if (ClipboardSyncClient.applyRemoteTextOnMainThread(appCtx, res.remoteText)) {
-                            appCtx.lastSeenPcClipboardSeq = res.pcSeq
-                        }
-                    }
+                    ClipboardSyncClient.syncAndApply(appCtx, host, op, text)
                 }.start()
             }
         }

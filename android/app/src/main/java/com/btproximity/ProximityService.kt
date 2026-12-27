@@ -306,27 +306,22 @@ class ProximityService : Service() {
     private fun syncClipboardOnce(op: Byte, pushText: String?) = synchronized(clipboardSyncLock) {
         val host = KeyVault.resolvePcIp(this) ?: KeyVault.discoverPcIpThrottled(this) ?: ""
         if (!KeyVault.isPaired(this)) return@synchronized
-        val res = ClipboardSyncClient.sync(
+        val prevRemote = lastAppliedRemoteClip
+        val prevPushed = lastPushedLocalClip
+        val outcome = ClipboardSyncClient.syncAndApply(
             context = applicationContext,
             host = host,
             op = op,
             textToPush = pushText,
-            lastSeenPcSeq = applicationContext.lastSeenPcClipboardSeq,
+            writeTimeoutMs = 800L,
+            beforeWrite = { remoteText ->
+                lastAppliedRemoteClip = remoteText
+                lastPushedLocalClip = remoteText
+            },
         )
+        val res = outcome.syncResult
         if (res.ok && res.hasRemoteText && res.remoteText != null) {
-            val prevRemote = lastAppliedRemoteClip
-            val prevPushed = lastPushedLocalClip
-            val writeOk = ClipboardSyncClient.applyRemoteTextOnMainThread(
-                context = applicationContext,
-                remoteText = res.remoteText,
-                timeoutMs = 800L,
-                beforeWrite = {
-                    lastAppliedRemoteClip = res.remoteText
-                    lastPushedLocalClip = res.remoteText
-                },
-            )
-            if (writeOk) {
-                applicationContext.lastSeenPcClipboardSeq = res.pcSeq
+            if (outcome.appliedRemote) {
                 lastClipboardPreview = res.remoteText
                 lastClipboardStatus = "已自动同步（电脑 → 手机）"
             } else {

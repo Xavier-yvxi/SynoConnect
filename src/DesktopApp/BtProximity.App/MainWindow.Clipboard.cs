@@ -92,19 +92,27 @@ public sealed partial class MainWindow : Window
             {
                 var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 int state = 0; // 0=pending, 1=running, 2=timed out
+                int pendingReleased = 0;
+                void ReleasePendingOnce()
+                {
+                    if (Interlocked.Exchange(ref pendingReleased, 1) != 0) return;
+                    lock (_clipboardGate)
+                    {
+                        if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
+                        if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
+                            _lastQueuedFromPhoneText = null;
+                    }
+                }
+
                 bool enqueued = DispatcherQueue.TryEnqueue(() =>
                 {
                     if (Interlocked.CompareExchange(ref state, 1, 0) != 0)
                     {
-                        lock (_clipboardGate)
-                        {
-                            if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
-                            if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
-                                _lastQueuedFromPhoneText = null;
-                        }
+                        ReleasePendingOnce();
                         tcs.TrySetResult(false);
                         return;
                     }
+                    Interlocked.Exchange(ref pendingReleased, 1);
                     try
                     {
                         tcs.TrySetResult(ApplyPhoneTextToWindowsClipboard(incomingText));
@@ -116,31 +124,22 @@ public sealed partial class MainWindow : Window
                 });
                 if (!enqueued)
                 {
-                    lock (_clipboardGate)
-                    {
-                        if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
-                        if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
-                            _lastQueuedFromPhoneText = null;
-                    }
+                    ReleasePendingOnce();
                     return (ClipboardSyncStatus.Error, 0, null);
                 }
 
                 bool completed = tcs.Task.Wait(900);
                 if (!completed)
                 {
-                    // 若任务尚未开始，置为 timed out 使其出队时直接放弃写入；若已在执行则再短暂等待其收尾
+                    // 若任务尚未开始，置为 timed out 并立即释放一次挂起计数；若已在执行则等待其真实结果返回
                     if (Interlocked.CompareExchange(ref state, 2, 0) == 1)
                     {
-                        completed = tcs.Task.Wait(200);
+                        tcs.Task.Wait();
+                        completed = true;
                     }
                     else
                     {
-                        lock (_clipboardGate)
-                        {
-                            if (_pendingPhoneClipApplies > 0) _pendingPhoneClipApplies--;
-                            if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
-                                _lastQueuedFromPhoneText = null;
-                        }
+                        ReleasePendingOnce();
                     }
                 }
                 if (!completed || !tcs.Task.Result)

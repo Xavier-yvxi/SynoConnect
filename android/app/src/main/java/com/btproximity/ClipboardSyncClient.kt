@@ -1,6 +1,7 @@
 package com.btproximity
 
 import android.content.Context
+import com.btproximity.KeyVault.lastSeenPcClipboardSeq
 import java.io.EOFException
 import java.io.InputStream
 import java.net.InetSocketAddress
@@ -248,6 +249,65 @@ object ClipboardSyncClient {
         }
     }
 
+    data class SyncAndApplyResult(
+        val syncResult: ClipboardSyncResult,
+        val appliedRemote: Boolean = false,
+        val droppedStale: Boolean = false,
+    )
+
+    private val syncApplyLock = Any()
+
+    /**
+     * 串行化后台轮询、主界面手动同步与快捷磁贴同步：
+     * 1. 在同一把锁内读取并更新 lastSeenPcClipboardSeq，防止并发交错；
+     * 2. 若响应序号已落后于本地已应用最新序号，丢弃过期远端文本；
+     * 3. 仅在主线程真实写入剪贴板成功后才推进 lastSeenPcClipboardSeq。
+     */
+    fun syncAndApply(
+        context: Context,
+        host: String,
+        op: Byte,
+        textToPush: String? = null,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        writeTimeoutMs: Long = 800L,
+        beforeWrite: ((String) -> Unit)? = null,
+    ): SyncAndApplyResult = synchronized(syncApplyLock) {
+        val appCtx = context.applicationContext
+        val lastSeen = appCtx.lastSeenPcClipboardSeq
+        val res = sync(
+            context = appCtx,
+            host = host,
+            op = op,
+            textToPush = textToPush,
+            lastSeenPcSeq = lastSeen,
+            timeoutMs = timeoutMs,
+        )
+        if (!res.ok || !res.hasRemoteText || res.remoteText == null) {
+            return@synchronized SyncAndApplyResult(syncResult = res)
+        }
+        if (res.pcSeq <= appCtx.lastSeenPcClipboardSeq) {
+            return@synchronized SyncAndApplyResult(
+                syncResult = res.copy(hasRemoteText = false, remoteText = null, message = "电脑剪贴板无更新"),
+                appliedRemote = false,
+                droppedStale = true,
+            )
+        }
+        val applied = applyRemoteTextOnMainThread(
+            context = appCtx,
+            remoteText = res.remoteText,
+            timeoutMs = writeTimeoutMs,
+            beforeWrite = if (beforeWrite != null) ({ beforeWrite(res.remoteText) }) else null,
+        )
+        if (applied) {
+            appCtx.lastSeenPcClipboardSeq = res.pcSeq
+        }
+        SyncAndApplyResult(
+            syncResult = res,
+            appliedRemote = applied,
+            droppedStale = false,
+        )
+    }
+
     /**
      * 在主线程将远端剪贴板文本写入系统剪贴板并等待真实结果；
      * 若等待超时前回调尚未开始，则取消该次写入，避免迟到回调覆盖更新的剪贴板内容。
@@ -306,11 +366,12 @@ object ClipboardSyncClient {
                 mainHandler.removeCallbacks(runnable)
                 return false
             }
-            // 已开始在主线程执行，短暂等待其完成以拿到准确结果
-            finished = try {
-                latch.await(200L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            // 已开始在主线程执行，等待其真实完成，避免「已开始写入却先报失败」
+            try {
+                latch.await()
+                finished = true
             } catch (_: InterruptedException) {
-                false
+                finished = false
             }
         }
         return finished && writeOk
