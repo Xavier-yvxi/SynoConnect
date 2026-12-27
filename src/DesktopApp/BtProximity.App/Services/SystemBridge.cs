@@ -406,8 +406,10 @@ public static partial class SystemBridge
         try
         {
             new CredentialStore().Delete();
-            LsaCredentialStore.Delete();
-            return (true, "已清除本机保存的自动解锁凭据（DPAPI 与 LSA）");
+            var (lsaOk, lsaMsg) = LsaCredentialStore.Delete();
+            if (!lsaOk)
+                return (false, $"已删除本地凭据文件，但清除 LSA Secrets 失败：{lsaMsg}");
+            return (true, "已彻底清除本机保存的自动解锁凭据（DPAPI 与 LSA）");
         }
         catch (Exception ex)
         {

@@ -942,7 +942,7 @@
                                     <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                         <TextBlock Text="SynoConnect (BtProximity)" FontSize="20" FontWeight="SemiBold" />
                                         <Border Background="#204CC2FF" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
-                                            <TextBlock x:Name="TxtAboutVersion" Text="v0.6.98" FontSize="12" FontWeight="SemiBold" Foreground="#4CC2FF" />
+                                            <TextBlock x:Name="TxtAboutVersion" Text="v0.6.99" FontSize="12" FontWeight="SemiBold" Foreground="#4CC2FF" />
                                         </Border>
                                         <Border Background="#2022C55E" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
                                             <TextBlock Text="MIT License" FontSize="12" FontWeight="SemiBold" Foreground="#22C55E" />
@@ -973,8 +973,8 @@
                                 <TextBlock Text="• 作者与主要维护者：Xavier-yvxi" local:AppLoc.En="• Author &amp; Maintainer: Xavier-yvxi" TextWrapping="Wrap" />
                                 <TextBlock Text="• 开源贡献者：感谢所有提交 Issue、改进建议与代码贡献的社区开发者。" local:AppLoc.En="• Contributors: Thanks to all community contributors and testers." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Text="• 开源仓库：https://github.com/Xavier-yvxi/SynoConnect" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
-                                <TextBlock Text="• 配套协议与版本：桌面端 v0.6.98 · Android 端 v3.35（BTP1 HMAC-SHA256 / BTP2 硬件 ECDSA P-256）"
-                                           local:AppLoc.En="• Companion Versions: Desktop v0.6.98 · Android v3.35 (BTP1 HMAC-SHA256 / BTP2 Hardware ECDSA P-256)"
+                                <TextBlock Text="• 配套协议与版本：桌面端 v0.6.99 · Android 端 v3.36（BTP1 HMAC-SHA256 / BTP2 硬件 ECDSA P-256）"
+                                           local:AppLoc.En="• Companion Versions: Desktop v0.6.99 · Android v3.36 (BTP1 HMAC-SHA256 / BTP2 Hardware ECDSA P-256)"
                                            TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             </StackPanel>
                         </Border>

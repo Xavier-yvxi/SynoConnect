@@ -4,6 +4,16 @@ All notable changes to **SynoConnect (BtProximity)** are documented in this file
 
 ---
 
+## [v0.6.99] / Android v3.36 (2026-12-27)
+
+### Bug Fixes & Hardening
+- **双向剪贴板同步可靠性修复**：Windows 端写入剪贴板传入有效主窗口句柄 `HWND` 并在占用时重试（统一普通同步、托盘快捷复制与预览复制路径）；桌面端与 Android 端均在真实写入剪贴板成功后再确认回包、更新同步序号与去重状态，并修复 `A → B → A` 误判重复及错误状态码误报成功的问题。
+- **文件互传队列与完整性校验**：PC 待发文件队列上限提升至 50；Android 下载 PC 文件时校验 `eof` 标记与最终字节数，并区分过期/已清除文件（`STATUS_NO_DATA`）与临时网络失败，避免单个失效文件阻塞后续收件箱任务。
+- **安全性与稳定性加固**：`SystemBridge.ClearUnlockCredential` 在 LSA Secrets 删除失败时如实返回失败状态；`LocalSendProtocol.Dispose` 先取消令牌再释放引用；`GitHubUpdateService` 强制要求存在 SHA-256 摘要才允许下载安装；`MirrorPipeline` 在 H.264 队列拥堵时整批清理积压并请求关键帧，避免花屏。
+- **构建签名门禁**：Android Release 构建支持 `BTP_REQUIRE_RELEASE_SIGNING=1`，缺失正式签名密钥库时直接阻断发布包生成。
+
+---
+
 ## [v0.6.98] / Android v3.35 (2026-12-27)
 
 ### Bug Fixes & Hardening

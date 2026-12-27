@@ -76,7 +76,7 @@ public sealed partial class MainWindow : Window
     {
         if (op == ClipboardSyncOp.PushAndPull && !string.IsNullOrEmpty(incomingText) && !IsSecretClipboardText(incomingText))
         {
-            bool shouldEnqueue = false;
+            bool shouldApply = false;
             lock (_clipboardGate)
             {
                 if (!string.Equals(incomingText, _pcClipboardText, StringComparison.Ordinal) &&
@@ -84,13 +84,25 @@ public sealed partial class MainWindow : Window
                 {
                     _lastQueuedFromPhoneText = incomingText;
                     _pendingPhoneClipApplies++;
-                    shouldEnqueue = true;
+                    shouldApply = true;
                 }
             }
 
-            if (shouldEnqueue)
+            if (shouldApply)
             {
-                bool enqueued = DispatcherQueue.TryEnqueue(() => ApplyPhoneTextToWindowsClipboard(incomingText));
+                using var done = new ManualResetEventSlim(false);
+                bool writeOk = false;
+                bool enqueued = DispatcherQueue.TryEnqueue(() =>
+                {
+                    try
+                    {
+                        writeOk = ApplyPhoneTextToWindowsClipboard(incomingText);
+                    }
+                    finally
+                    {
+                        done.Set();
+                    }
+                });
                 if (!enqueued)
                 {
                     lock (_clipboardGate)
@@ -99,6 +111,18 @@ public sealed partial class MainWindow : Window
                         if (string.Equals(_lastQueuedFromPhoneText, incomingText, StringComparison.Ordinal))
                             _lastQueuedFromPhoneText = null;
                     }
+                    return (ClipboardSyncStatus.Error, 0, null);
+                }
+
+                if (!done.Wait(900) || !writeOk)
+                {
+                    return (ClipboardSyncStatus.Error, 0, null);
+                }
+
+                // 本次推送已真实写入电脑剪贴板，返回更新后的序号但不把同一条文本回发给发送方
+                lock (_clipboardGate)
+                {
+                    return (ClipboardSyncStatus.NoChange, _pcClipboardSeq, null);
                 }
             }
         }
@@ -116,12 +140,13 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    void ApplyPhoneTextToWindowsClipboard(string text)
+    bool ApplyPhoneTextToWindowsClipboard(string text)
     {
         try
         {
-            if (_closed) return;
-            if (!TrySetWin32ClipboardText(text, out var err))
+            if (_closed) return false;
+            var ownerHwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            if (!TrySetWin32ClipboardText(text, ownerHwnd, out var err))
             {
                 lock (_clipboardGate)
                 {
@@ -129,7 +154,7 @@ public sealed partial class MainWindow : Window
                         _lastQueuedFromPhoneText = null;
                 }
                 AppendClipboardHistory($"[写入失败] {err}");
-                return;
+                return false;
             }
 
             lock (_clipboardGate)
@@ -145,6 +170,7 @@ public sealed partial class MainWindow : Window
             TxtClipboardLastSync.Text = $"最近同步：{DateTime.Now:HH:mm:ss}（手机 → 电脑）";
             RecordRawClipboardItem(text);
             AppendClipboardHistory($"[{DateTime.Now:HH:mm:ss}] 手机 → 电脑: {TrimPreview(text)}");
+            return true;
         }
         finally
         {
@@ -296,41 +322,53 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    static bool TrySetWin32ClipboardText(string text, out string error)
+    static bool TrySetWin32ClipboardText(string text, IntPtr ownerHwnd, out string error)
     {
         error = "";
-        if (!OpenClipboard(IntPtr.Zero))
+        var chars = text.ToCharArray();
+        var bytes = (UIntPtr)((chars.Length + 1) * 2);
+        var hGlobal = GlobalAlloc(GmemMoveable, bytes);
+        if (hGlobal == IntPtr.Zero)
         {
+            error = "GlobalAlloc failed";
+            return false;
+        }
+        var ptr = GlobalLock(hGlobal);
+        if (ptr == IntPtr.Zero)
+        {
+            GlobalFree(hGlobal);
+            error = "GlobalLock failed";
+            return false;
+        }
+        try
+        {
+            Marshal.Copy(chars, 0, ptr, chars.Length);
+            Marshal.WriteInt16(ptr, chars.Length * 2, 0);
+        }
+        finally
+        {
+            GlobalUnlock(hGlobal);
+        }
+
+        bool opened = false;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            if (ownerHwnd != IntPtr.Zero && OpenClipboard(ownerHwnd))
+            {
+                opened = true;
+                break;
+            }
+            Thread.Sleep(15);
+        }
+        if (!opened)
+        {
+            GlobalFree(hGlobal);
             error = $"OpenClipboard failed ({Marshal.GetLastWin32Error()})";
             return false;
         }
         try
         {
             EmptyClipboard();
-            var chars = text.ToCharArray();
-            var bytes = (UIntPtr)((chars.Length + 1) * 2);
-            var hGlobal = GlobalAlloc(GmemMoveable, bytes);
-            if (hGlobal == IntPtr.Zero)
-            {
-                error = "GlobalAlloc failed";
-                return false;
-            }
-            var ptr = GlobalLock(hGlobal);
-            if (ptr == IntPtr.Zero)
-            {
-                GlobalFree(hGlobal);
-                error = "GlobalLock failed";
-                return false;
-            }
-            try
-            {
-                Marshal.Copy(chars, 0, ptr, chars.Length);
-                Marshal.WriteInt16(ptr, chars.Length * 2, 0);
-            }
-            finally
-            {
-                GlobalUnlock(hGlobal);
-            }
             if (SetClipboardData(CfUnicodeText, hGlobal) == IntPtr.Zero)
             {
                 GlobalFree(hGlobal);
@@ -403,7 +441,7 @@ public sealed partial class MainWindow : Window
     {
         var text = TxtClipboardPreview.Text;
         if (string.IsNullOrEmpty(text)) return;
-        TrySetWin32ClipboardText(text, out _);
+        TrySetWin32ClipboardText(text, WinRT.Interop.WindowNative.GetWindowHandle(this), out _);
     }
 
     void BtnClipboardClear_Click(object sender, RoutedEventArgs e)

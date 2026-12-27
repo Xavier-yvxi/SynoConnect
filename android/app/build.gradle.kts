@@ -20,8 +20,8 @@ android {
         applicationId = "com.btproximity"
         minSdk = 26
         targetSdk = 35
-        versionCode = 53
-        versionName = "3.35"
+        versionCode = 54
+        versionName = "3.36"
     }
     signingConfigs {
         create("release") {
@@ -38,6 +38,9 @@ android {
         release {
             isMinifyEnabled = false
             val relCfg = signingConfigs.getByName("release")
+            if (cfgProp("BTP_REQUIRE_RELEASE_SIGNING") == "1" && relCfg.storeFile == null) {
+                throw org.gradle.api.GradleException("Release signing keystore is required when BTP_REQUIRE_RELEASE_SIGNING=1.")
+            }
             signingConfig = if (relCfg.storeFile != null) relCfg else signingConfigs.getByName("debug")
         }
     }

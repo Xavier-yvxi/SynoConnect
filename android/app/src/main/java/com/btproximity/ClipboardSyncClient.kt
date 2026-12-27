@@ -35,6 +35,8 @@ object ClipboardSyncClient {
 
     const val STATUS_OK: Byte = 0
     const val STATUS_NO_CHANGE: Byte = 1
+    const val STATUS_REJECTED: Byte = 2
+    const val STATUS_ERROR: Byte = 3
 
     private val SERVER_LABEL = "BTP1-CLIP-SRV".toByteArray(Charsets.US_ASCII)
     private val ENC_LABEL = "BTP1-CLIP-ENC".toByteArray(Charsets.US_ASCII)
@@ -221,12 +223,19 @@ object ClipboardSyncClient {
                         pcSeq = pcSeq,
                         message = "已从电脑同步最新剪贴板",
                     )
-                } else {
+                } else if (status == STATUS_NO_CHANGE || status == STATUS_OK) {
                     ClipboardSyncResult(
                         ok = true,
                         hasRemoteText = false,
                         pcSeq = pcSeq,
                         message = if (op == OP_PUSH_AND_PULL && !textToPush.isNullOrEmpty()) "已推送到电脑剪贴板" else "电脑剪贴板无更新",
+                    )
+                } else {
+                    ClipboardSyncResult(
+                        ok = false,
+                        hasRemoteText = false,
+                        pcSeq = pcSeq,
+                        message = if (status == STATUS_REJECTED) "电脑端拒绝本次剪贴板同步" else "电脑端写入剪贴板失败，稍后将重试",
                     )
                 }
             }

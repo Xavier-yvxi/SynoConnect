@@ -161,15 +161,20 @@ internal class MirrorFrameQueue(
                 NONE
             }
             MirrorKinds.H264 -> {
-                while (q.size >= 60) {
-                    val idx = q.indexOfFirst { it.kind != MirrorKinds.STATUS }
-                    if (idx < 0) break
-                    val removed = q.removeAt(idx)
-                    queuedBytes = (queuedBytes - removed.length).coerceAtLeast(0L)
-                    droppedFrames++
+                if (q.size >= 60 || isCongested(nowMs)) {
+                    // 未区分关键帧/增量帧时，直接清空积压旧帧并请求新关键帧，避免逐帧丢弃破坏参考帧链
+                    dropQueued { it.kind == MirrorKinds.H264 }
+                    add(f)
+                    if (nowMs - lastKeyRequestMs >= keyRequestIntervalMs) {
+                        lastKeyRequestMs = nowMs
+                        OfferResult(requestKeyFrame = true, congested = true)
+                    } else {
+                        OfferResult(requestKeyFrame = false, congested = true)
+                    }
+                } else {
+                    add(f)
+                    NONE
                 }
-                add(f)
-                NONE
             }
             MirrorKinds.JPEG -> {
                 // JPEG 帧彼此独立：只保留最新一帧

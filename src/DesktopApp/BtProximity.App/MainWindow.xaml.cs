@@ -304,7 +304,7 @@ public sealed partial class MainWindow : Window
                 },
                 onCopyClipboardItem: text =>
                 {
-                    TrySetWin32ClipboardText(text, out _);
+                    TrySetWin32ClipboardText(text, hwnd, out _);
                 });
 
             _trayIcon = new TrayIconService(
@@ -1172,7 +1172,7 @@ public sealed partial class MainWindow : Window
     {
         var text = LogTextBox.Text;
         if (string.IsNullOrEmpty(text)) return;
-        TrySetWin32ClipboardText(text, out _);
+        TrySetWin32ClipboardText(text, WindowNative.GetWindowHandle(this), out _);
     }
 
     void BtnCopyDiagLogs_Click(object sender, RoutedEventArgs e)
@@ -1186,7 +1186,7 @@ public sealed partial class MainWindow : Window
             .AppendLine("--- 最近 30 条日志 ---");
         foreach (var line in _rawLogLines.Take(30))
             diagHeader.AppendLine(line);
-        TrySetWin32ClipboardText(diagHeader.ToString(), out _);
+        TrySetWin32ClipboardText(diagHeader.ToString(), WindowNative.GetWindowHandle(this), out _);
         ShowInfoBar(RulesStatusBar, true, "已复制诊断摘要与最近 30 条日志到剪贴板");
     }
 

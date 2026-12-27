@@ -110,10 +110,15 @@ class MirrorPipelineTest {
     }
 
     @Test
-    fun queueNeverDropsLegacyH264AndKeepsOnlyLatestJpeg() {
+    fun queueFlushesCongestedLegacyH264AndKeepsOnlyLatestJpeg() {
         val q = MirrorFrameQueue(maxQueuedFrames = 2, maxQueuedBytes = 1 shl 30, maxFrameAgeMs = 1L)
-        repeat(5) { q.offer(frame(MirrorKinds.H264, it.toLong() * 100), it.toLong() * 100) }
-        assertEquals(5, q.size)
+        var sawKeyframeReq = false
+        repeat(5) {
+            val res = q.offer(frame(MirrorKinds.H264, it.toLong() * 100), it.toLong() * 100)
+            if (res.requestKeyFrame) sawKeyframeReq = true
+        }
+        assertTrue(sawKeyframeReq)
+        assertTrue(q.size <= 2)
 
         val j = MirrorFrameQueue()
         j.offer(frame(MirrorKinds.JPEG, 0, 10), 0)

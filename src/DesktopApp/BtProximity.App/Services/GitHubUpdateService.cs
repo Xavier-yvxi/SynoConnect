@@ -20,7 +20,7 @@ public sealed record GitHubUpdateInfo(
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.6.98";
+    public const string CurrentVersion = "0.6.99";
     const string LatestReleaseApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest";
 
     static readonly HttpClient Http = CreateClient();
@@ -139,6 +139,8 @@ public static class GitHubUpdateService
                 }
             }
             catch { }
+            if (string.IsNullOrWhiteSpace(expectedSha))
+                return new GitHubUpdateInfo(false, false, CurrentVersion, cleanTag, null, msiName, null, null, loc, "无法获取安装包 SHA-256 校验摘要");
             bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion);
             return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, null, msiName, dlUrl, expectedSha, loc, null);
         }
@@ -155,6 +157,9 @@ public static class GitHubUpdateService
         IProgress<double>? progress = null,
         CancellationToken ct = default)
     {
+        if (string.IsNullOrWhiteSpace(expectedSha256))
+            throw new InvalidDataException("Missing expected SHA-256 digest");
+
         var safeName = Path.GetFileName(fileName);
         var destPath = Path.Combine(Path.GetTempPath(), safeName);
         using var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };

@@ -103,8 +103,8 @@ if ($LASTEXITCODE -ne 0) { throw "cl InstallerAction.cpp failed" }
 
 Write-Host "5/5 Building single-language MSIs (zh-CN & en-US)..."
 $productCode = "{" + ([guid]::NewGuid().ToString().ToUpper()) + "}"
-$msiZh = "$root\SynoConnect-0.6.98-zh-CN.msi"
-$msiEn = "$root\SynoConnect-0.6.98-en-US.msi"
+$msiZh = "$root\SynoConnect-0.6.99-zh-CN.msi"
+$msiEn = "$root\SynoConnect-0.6.99-en-US.msi"
 
 wix build "$root\src\Installer\BtProximity.wxs" `
     -arch x64 `

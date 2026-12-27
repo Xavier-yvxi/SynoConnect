@@ -314,23 +314,48 @@ class ProximityService : Service() {
             lastSeenPcSeq = applicationContext.lastSeenPcClipboardSeq,
         )
         if (res.ok && res.hasRemoteText && res.remoteText != null) {
-            applicationContext.lastSeenPcClipboardSeq = res.pcSeq
+            val prevRemote = lastAppliedRemoteClip
+            val prevPushed = lastPushedLocalClip
             lastAppliedRemoteClip = res.remoteText
             lastPushedLocalClip = res.remoteText
-            lastClipboardPreview = res.remoteText
-            lastClipboardStatus = "已自动同步（电脑 → 手机）"
+            var writeOk = false
+            val latch = java.util.concurrent.CountDownLatch(1)
             mainHandler.post {
                 try {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@post
-                    cm.setPrimaryClip(ClipData.newPlainText("SynoConnect", res.remoteText))
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("SynoConnect", res.remoteText))
+                        writeOk = true
+                    }
                 } catch (_: Exception) {
+                } finally {
+                    latch.countDown()
                 }
+            }
+            try {
+                latch.await(800L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+            }
+            if (writeOk) {
+                applicationContext.lastSeenPcClipboardSeq = res.pcSeq
+                lastClipboardPreview = res.remoteText
+                lastClipboardStatus = "已自动同步（电脑 → 手机）"
+            } else {
+                lastAppliedRemoteClip = prevRemote
+                lastPushedLocalClip = prevPushed
+                lastClipboardStatus = "写入手机剪贴板失败，稍后重试"
             }
             notifyStateChanged()
         } else if (res.ok && op == ClipboardSyncClient.OP_PUSH_AND_PULL && !pushText.isNullOrEmpty()) {
             lastPushedLocalClip = pushText
+            if (lastAppliedRemoteClip != pushText) {
+                lastAppliedRemoteClip = null
+            }
             lastClipboardPreview = pushText
             lastClipboardStatus = "已自动同步（手机 → 电脑）"
+            notifyStateChanged()
+        } else if (!res.ok) {
+            lastClipboardStatus = res.message ?: "剪贴板同步失败，稍后重试"
             notifyStateChanged()
         }
     }
@@ -362,15 +387,15 @@ class ProximityService : Service() {
                 "file" -> {
                     val fid = item.fileId
                     if (fid == null) {
-                        itemHandled = false
+                        Log.w(TAG, "Skipping malformed inbox file item seq=${item.seq} without fileId")
                     } else {
                         val tmpDir = java.io.File(cacheDir, "inbox_dl").apply { mkdirs() }
                         val labelName = item.fileName ?: "文件"
                         var lastProgTick = 0L
                         val showProg = item.fileSize > 2 * 1024 * 1024L
                         if (showProg) updateDownloadProgressNotification(labelName, 0L, item.fileSize)
-                        val downloaded = try {
-                            InterconnectClient.downloadPcFileToFile(applicationContext, host, fid, tmpDir) { recv, total ->
+                        val dlRes = try {
+                            InterconnectClient.downloadPcFileToFileWithStatus(applicationContext, host, fid, tmpDir) { recv, total ->
                                 if (showProg) {
                                     val now = android.os.SystemClock.elapsedRealtime()
                                     if (now - lastProgTick >= 800L) {
@@ -382,22 +407,34 @@ class ProximityService : Service() {
                         } finally {
                             if (showProg) cancelDownloadProgressNotification()
                         }
-                        if (downloaded == null) {
-                            itemHandled = false
-                        } else {
-                            val savedName = try {
-                                saveDownloadedFile(downloaded.first, downloaded.second)
-                            } finally {
-                                downloaded.second.delete()
+                        when (dlRes.status) {
+                            InterconnectClient.PcFileDownloadStatus.GONE -> {
+                                Log.w(TAG, "Inbox file expired/gone on PC (seq=${item.seq}, fileId=$fid), advancing seq")
                             }
-                            if (savedName != null) {
-                                val tapIntent = Intent(this, MainActivity::class.java).apply {
-                                    action = ACTION_OPEN_DOWNLOADS_DIR
-                                    putExtra(EXTRA_SAVED_FILE_NAME, savedName)
-                                }
-                                showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
-                            } else {
+                            InterconnectClient.PcFileDownloadStatus.TRANSIENT_ERROR -> {
                                 itemHandled = false
+                            }
+                            InterconnectClient.PcFileDownloadStatus.OK -> {
+                                val file = dlRes.file
+                                val fname = dlRes.fileName
+                                if (file == null || fname == null) {
+                                    itemHandled = false
+                                } else {
+                                    val savedName = try {
+                                        saveDownloadedFile(fname, file)
+                                    } finally {
+                                        file.delete()
+                                    }
+                                    if (savedName != null) {
+                                        val tapIntent = Intent(this, MainActivity::class.java).apply {
+                                            action = ACTION_OPEN_DOWNLOADS_DIR
+                                            putExtra(EXTRA_SAVED_FILE_NAME, savedName)
+                                        }
+                                        showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
+                                    } else {
+                                        itemHandled = false
+                                    }
+                                }
                             }
                         }
                     }

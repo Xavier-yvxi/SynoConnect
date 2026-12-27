@@ -887,9 +887,9 @@ public sealed class LocalSendReceiverServer : IDisposable
             t1 = _acceptTask;
             t2 = _udpRxTask;
             t3 = _udpAnnounceTask;
+            StopInternalLocked();
             cts = _cts;
             _cts = null;
-            StopInternalLocked();
         }
         foreach (var sid in _sessions.Keys.ToArray())
             CancelSession(sid);

@@ -475,7 +475,7 @@ public sealed partial class MainWindow : Window
                         {
                             _suppressedClipboardHash = ComputeClipboardHash(otp);
                         }
-                        if (TrySetWin32ClipboardText(otp, out _))
+                        if (TrySetWin32ClipboardText(otp, WinRT.Interop.WindowNative.GetWindowHandle(this), out _))
                         {
                             AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] [验证码] 已自动复制验证码 {otp} 到电脑剪贴板");
                             toastText = string.IsNullOrWhiteSpace(toastText)
@@ -1472,13 +1472,13 @@ public sealed partial class MainWindow : Window
         lock (_interconnectGate)
         {
             PrunePendingPcFilesLocked(now);
-            while (_pendingPcFiles.Count >= 20)
+            while (_pendingPcFiles.Count >= 50)
             {
                 var oldestKey = _pendingPcFiles.OrderBy(kv => kv.Value.AddedAt).First().Key;
                 if (_pendingPcFiles.Remove(oldestKey, out var evicted))
                 {
                     CleanupTempZipLocked(evicted.TempCleanupPath);
-                    AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] 待发队列已满(20)，已移除最早待发项: {evicted.FileName}");
+                    AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] 待发队列已满(50)，已移除最早待发项: {evicted.FileName}");
                 }
             }
             _pendingPcFiles[fileId] = new PendingPcFileEntry(

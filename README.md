@@ -1,13 +1,13 @@
 ﻿# SynoConnect (BtProximity)
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android-0078D4)
-![Release](https://img.shields.io/badge/Release-v0.6.98%20%2F%20Android%20v3.35-16A34A)
+![Release](https://img.shields.io/badge/Release-v0.6.99%20%2F%20Android%20v3.36-16A34A)
 ![Tests](https://img.shields.io/badge/.NET%20Tests-208%2F208%20Passing-22C55E)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
 跨平台近场感知与设备互联套件：支持 **Windows 10/11 PC ↔ Android 手机** 的靠近自动解锁、离座自动锁屏、手机投屏反控、文件互传、双向剪贴板、通知镜像与远程控制。
 
-> 最新版本：桌面端安装器 `v0.6.98`（`SynoConnect-0.6.98-zh-CN.msi` / `en-US.msi`） · Android 端 `v3.35`（`versionCode: 53`） · 完整更新记录见 [CHANGELOG.md](CHANGELOG.md) · 前往 [Releases](../../releases) 下载安装包与 APK。
+> 最新版本：桌面端安装器 `v0.6.99`（`SynoConnect-0.6.99-zh-CN.msi` / `en-US.msi`） · Android 端 `v3.36`（`versionCode: 54`） · 完整更新记录见 [CHANGELOG.md](CHANGELOG.md) · 前往 [Releases](../../releases) 下载安装包与 APK。
 
 ---
 

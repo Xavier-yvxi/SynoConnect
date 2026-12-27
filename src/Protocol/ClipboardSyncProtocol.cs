@@ -20,6 +20,7 @@ public enum ClipboardSyncStatus : byte
     Ok = 0,
     NoChange = 1,
     Rejected = 2,
+    Error = 3,
 }
 
 public sealed record ClipboardSyncResult(

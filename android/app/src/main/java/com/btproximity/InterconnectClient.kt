@@ -503,6 +503,14 @@ object InterconnectClient {
         }
     }
 
+    enum class PcFileDownloadStatus { OK, GONE, TRANSIENT_ERROR }
+
+    data class PcFileDownloadResult(
+        val status: PcFileDownloadStatus,
+        val fileName: String? = null,
+        val file: File? = null,
+    )
+
     fun downloadPcFileToFile(
         context: Context,
         host: String,
@@ -510,10 +518,27 @@ object InterconnectClient {
         destDir: File,
         onProgress: ((Long, Long) -> Unit)? = null,
     ): Pair<String, File>? {
+        val res = downloadPcFileToFileWithStatus(context, host, fileId, destDir, onProgress)
+        return if (res.status == PcFileDownloadStatus.OK && res.fileName != null && res.file != null) {
+            res.fileName to res.file
+        } else {
+            null
+        }
+    }
+
+    fun downloadPcFileToFileWithStatus(
+        context: Context,
+        host: String,
+        fileId: String,
+        destDir: File,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): PcFileDownloadResult {
         destDir.mkdirs()
         val tempFile = File.createTempFile("syno_dl_", ".part", destDir)
         var offset = 0L
         var resolvedName = "syno_file.bin"
+        var expectedFileSize = -1L
+        var eofSeen = false
         return try {
             FileOutputStream(tempFile).use { fos ->
                 while (true) {
@@ -529,28 +554,41 @@ object InterconnectClient {
                     }
                     if (!res.ok || res.status != STATUS_OK) {
                         tempFile.delete()
-                        return null
+                        val st = if (res.status == STATUS_NO_DATA) PcFileDownloadStatus.GONE else PcFileDownloadStatus.TRANSIENT_ERROR
+                        return PcFileDownloadResult(st)
                     }
                     val chunk = res.binaryPayload ?: ByteArray(0)
                     val meta = parseDownloadChunkMeta(res.jsonMeta, chunk.size)
                     if (offset == 0L) {
                         resolvedName = meta.fileName
                     }
+                    if (meta.fileSize > 0L) {
+                        expectedFileSize = meta.fileSize
+                    }
                     if (chunk.isNotEmpty()) {
                         fos.write(chunk)
                         offset += chunk.size
                         onProgress?.invoke(offset, meta.fileSize)
                     }
-                    if (meta.eof || chunk.isEmpty()) {
+                    if (meta.eof) {
+                        eofSeen = true
                         break
+                    }
+                    if (chunk.isEmpty()) {
+                        tempFile.delete()
+                        return PcFileDownloadResult(PcFileDownloadStatus.TRANSIENT_ERROR)
                     }
                 }
                 fos.flush()
             }
-            resolvedName to tempFile
+            if (!eofSeen || (expectedFileSize > 0L && offset != expectedFileSize)) {
+                tempFile.delete()
+                return PcFileDownloadResult(PcFileDownloadStatus.TRANSIENT_ERROR)
+            }
+            PcFileDownloadResult(PcFileDownloadStatus.OK, resolvedName, tempFile)
         } catch (_: Exception) {
             tempFile.delete()
-            null
+            PcFileDownloadResult(PcFileDownloadStatus.TRANSIENT_ERROR)
         }
     }
 
