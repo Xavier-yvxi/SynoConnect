@@ -599,11 +599,25 @@ private object KeystoreWorker {
                 host = host,
                 op = op,
                 textToPush = pushText,
+                onLateWriteFinished = { ok, remoteText ->
+                    val lateMsg = if (ok) "已从电脑同步最新剪贴板" else "写入手机剪贴板失败，请重试"
+                    updateSnapshot(KeystoreEvent.ToastMessage(lateMsg)) {
+                        it.copy(
+                            clipboardStatusText = lateMsg,
+                            clipboardPreview = if (ok) remoteText else it.clipboardPreview,
+                        )
+                    }
+                },
             )
             val res = outcome.syncResult
             val appliedRemote = outcome.appliedRemote
-            val writeFailed = res.ok && res.hasRemoteText && res.remoteText != null && !appliedRemote
-            val msg = if (writeFailed) "写入手机剪贴板失败，请重试" else (res.message ?: if (res.ok) "同步完成" else "同步失败")
+            val applyPending = outcome.applyPending
+            val writeFailed = res.ok && res.hasRemoteText && res.remoteText != null && !appliedRemote && !applyPending
+            val msg = when {
+                applyPending -> "正在写入手机剪贴板，结果待确认"
+                writeFailed -> "写入手机剪贴板失败，请重试"
+                else -> res.message ?: if (res.ok) "同步完成" else "同步失败"
+            }
             val preview = when {
                 appliedRemote && res.remoteText != null -> res.remoteText
                 !pushText.isNullOrEmpty() && res.ok -> pushText

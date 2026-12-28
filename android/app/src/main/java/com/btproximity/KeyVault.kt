@@ -82,6 +82,61 @@ object KeyVault {
 
     private fun ks() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
+    data class BindingSnapshot(
+        val pcId: ByteArray,
+        val pcIdB64: String,
+        val epoch: Long,
+        val host: String,
+    )
+
+    private fun nextPairingEpochLocked(prefs: android.content.SharedPreferences): Long =
+        prefs.getLong("pairingEpoch", 1L) + 1L
+
+    @Synchronized
+    fun captureBindingSnapshot(ctx: Context, explicitHost: String? = null): BindingSnapshot? {
+        val id = pcId(ctx) ?: return null
+        val store = try { ks() } catch (_: Exception) { return null }
+        if (resolveKeyAlias(ctx, store, id) == null) return null
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val ep = prefs.getLong("pairingEpoch", 1L)
+        val resolvedHost = explicitHost?.trim()?.takeIf { it.isNotEmpty() } ?: resolvePcIp(ctx).orEmpty()
+        return BindingSnapshot(
+            pcId = id.copyOf(),
+            pcIdB64 = b64(id),
+            epoch = ep,
+            host = resolvedHost,
+        )
+    }
+
+    @Synchronized
+    fun isBindingCurrent(ctx: Context, snapshot: BindingSnapshot): Boolean {
+        val cur = pcId(ctx) ?: return false
+        if (!MessageDigest.isEqual(cur, snapshot.pcId)) return false
+        val ep = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("pairingEpoch", 1L)
+        return ep == snapshot.epoch
+    }
+
+    @Synchronized
+    fun getPcInboxSeqForBinding(ctx: Context, snapshot: BindingSnapshot): Long? {
+        if (!isBindingCurrent(ctx, snapshot)) return null
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val epKey = "lastPcInboxSeq_ep_${snapshot.epoch}"
+        return if (prefs.contains(epKey)) prefs.getLong(epKey, 0L) else prefs.getLong("lastPcInboxSeq", 0L)
+    }
+
+    @Synchronized
+    fun advancePcInboxSeqForBinding(ctx: Context, snapshot: BindingSnapshot, newSeq: Long): Boolean {
+        if (!isBindingCurrent(ctx, snapshot)) return false
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val epKey = "lastPcInboxSeq_ep_${snapshot.epoch}"
+        val cur = if (prefs.contains(epKey)) prefs.getLong(epKey, 0L) else prefs.getLong("lastPcInboxSeq", 0L)
+        if (newSeq <= cur) return true
+        return prefs.edit()
+            .putLong(epKey, newSeq)
+            .putLong("lastPcInboxSeq", newSeq)
+            .commit()
+    }
+
     @Synchronized
     fun isPaired(ctx: Context): Boolean = try {
         val id = pcId(ctx)
@@ -118,12 +173,15 @@ object KeyVault {
                 store.deleteEntry(ALIAS)
                 prefs.edit().remove(PREF_LEGACY_OWNER).apply()
             }
+            val nextEpoch = nextPairingEpochLocked(prefs)
             val saved = prefs.edit()
                 .putString("pcId", newIdB64)
+                .putLong("pairingEpoch", nextEpoch)
                 .remove("lastPcIp")
                 .remove("manualPcIp")
                 .putLong("lastSeenPcClipSeq", 0L)
                 .putLong("lastPcInboxSeq", 0L)
+                .putLong("lastPcInboxSeq_ep_$nextEpoch", 0L)
                 .commit()
             if (!saved) {
                 throw IllegalStateException("Failed to persist pcId")
@@ -141,10 +199,14 @@ object KeyVault {
         val oldId = pcId(ctx)
         // 先同步清除 pcId 与已记忆/手动 PC IP，再删除 Keystore 密钥，防止并发挑战读到 pcId 后遇到缺失密钥
         try {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val nextEpoch = nextPairingEpochLocked(prefs)
+            prefs.edit()
                 .remove("pcId")
+                .putLong("pairingEpoch", nextEpoch)
                 .remove("lastPcIp")
                 .remove("manualPcIp")
+                .putLong("lastPcInboxSeq", 0L)
                 .commit()
         } catch (_: Exception) {
         }
@@ -198,11 +260,15 @@ object KeyVault {
         val cur = pcId(ctx)
         if (cur != null && MessageDigest.isEqual(cur, matchedPcId)) return
         val profile = listSavedPcs(ctx).firstOrNull { it.pcIdB64 == matchedB64 }
-        val ed = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val nextEpoch = nextPairingEpochLocked(prefs)
+        val ed = prefs.edit()
             .putString("pcId", matchedB64)
+            .putLong("pairingEpoch", nextEpoch)
             .remove("manualPcIp")
             .putLong("lastSeenPcClipSeq", 0L)
             .putLong("lastPcInboxSeq", 0L)
+            .putLong("lastPcInboxSeq_ep_$nextEpoch", 0L)
         if (!profile?.ip.isNullOrBlank()) {
             ed.putString("lastPcIp", profile!!.ip)
             ProximityService.updateLastPeerIp(profile.ip)
@@ -447,6 +513,11 @@ object KeyVault {
             list.add(0, SavedPcProfile(revokedB64.take(8), displayName, revokedB64, resolvePcIp(ctx), unboundByPc = true))
             savePcProfilesLocked(ctx, list)
         }
+        if (isActive) {
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val nextEpoch = nextPairingEpochLocked(prefs)
+            prefs.edit().putLong("pairingEpoch", nextEpoch).commit()
+        }
         return displayName
     }
 
@@ -488,6 +559,98 @@ object KeyVault {
     private var lastUdpDiscoverAtMs: Long = 0L
     private val udpDiscoverLock = Any()
     private val discoveryRng = SecureRandom()
+
+    /**
+     * 绑定到指定 [snapshot] 的限流 UDP 发现：仅探测 snapshot.pcId，且绝不在中途自动切换到其它电脑。
+     */
+    fun discoverPcIpThrottledForBinding(
+        ctx: Context,
+        snapshot: BindingSnapshot,
+        port: Int = PcControlClient.DEFAULT_PORT,
+        timeoutMs: Int = 1200,
+        minIntervalMs: Long = 3000L,
+    ): String? {
+        if (!isBindingCurrent(ctx, snapshot)) return null
+        val now = System.currentTimeMillis()
+        synchronized(udpDiscoverLock) {
+            if (now - lastUdpDiscoverAtMs < minIntervalMs) return null
+            lastUdpDiscoverAtMs = now
+        }
+        val appCtx = ctx.applicationContext
+        val nonce = ByteArray(16).also { discoveryRng.nextBytes(it) }
+        val reqBytes = synchronized(this) {
+            if (!isBindingCurrent(appCtx, snapshot)) return null
+            try {
+                BtpProtocol.buildPcDiscoveryRequest(snapshot.pcId, nonce, System.currentTimeMillis()) { msg ->
+                    hmacFor(appCtx, snapshot.pcId, msg)
+                }
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return null
+
+        val targets = LinkedHashSet<InetAddress>()
+        try {
+            targets.add(InetAddress.getByName("255.255.255.255"))
+            val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            for (ni in ifaces) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) {
+                    val bcast = ia.broadcast
+                    if (bcast is Inet4Address) targets.add(bcast)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (targets.isEmpty()) return null
+
+        return try {
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(200)
+                for (target in targets) {
+                    try { sock.send(DatagramPacket(reqBytes, reqBytes.size, target, port)) } catch (_: Exception) {}
+                }
+                val recvBuf = ByteArray(128)
+                while (true) {
+                    val rem = (deadline - System.currentTimeMillis()).toInt()
+                    if (rem <= 0) break
+                    sock.soTimeout = rem.coerceAtLeast(50)
+                    val dp = DatagramPacket(recvBuf, recvBuf.size)
+                    try {
+                        sock.receive(dp)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        break
+                    }
+                    val pkt = recvBuf.copyOfRange(0, dp.length)
+                    val verified = synchronized(this) {
+                        if (!isBindingCurrent(appCtx, snapshot)) return null
+                        BtpProtocol.verifyPcDiscoveryResponse(pkt, snapshot.pcId, nonce) { msg ->
+                            hmacFor(appCtx, snapshot.pcId, msg)
+                        } != null
+                    }
+                    if (verified) {
+                        val senderIp = dp.address?.hostAddress
+                        if (BtpProtocol.ipv4ToBytes(senderIp) != null && senderIp != null) {
+                            synchronized(this) {
+                                if (!isBindingCurrent(appCtx, snapshot)) return null
+                                updateSavedPcIpLocked(appCtx, snapshot.pcIdB64, senderIp)
+                                appCtx.lastPcIp = senderIp
+                                if (appCtx.manualPcIp != null && appCtx.manualPcIp != senderIp) {
+                                    appCtx.manualPcIp = null
+                                }
+                            }
+                            ProximityService.updateLastPeerIp(senderIp)
+                            return senderIp
+                        }
+                    }
+                }
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /**
      * 限流版 UDP 发现：在连接失败或缺少 PC IP 时自动触发，避免后台轮询频繁广播。
@@ -690,12 +853,18 @@ object KeyVault {
         set(v) { getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("rootSilentUpdate", v).apply() }
 
     @Synchronized
-    fun verifyInterconnectServerChallenge(ctx: Context, challenge: ByteArray, serverMac: ByteArray): Boolean {
+    fun verifyInterconnectServerChallenge(
+        ctx: Context,
+        challenge: ByteArray,
+        serverMac: ByteArray,
+        expectedBinding: BindingSnapshot? = null,
+    ): Boolean {
         if (challenge.size != BtpProtocol.CHALLENGE_LEN ||
             challenge[0] != BtpProtocol.VERSION ||
             serverMac.size != InterconnectClient.MAC_LEN
         ) return false
-        val id = pcId(ctx) ?: return false
+        if (expectedBinding != null && !isBindingCurrent(ctx, expectedBinding)) return false
+        val id = expectedBinding?.pcId ?: pcId(ctx) ?: return false
         return try {
             val expected = hmacFor(ctx, id, InterconnectClient.buildServerChallengeMacInput(id, challenge))
             expected.size == InterconnectClient.MAC_LEN && MessageDigest.isEqual(expected, serverMac)
@@ -705,9 +874,14 @@ object KeyVault {
     }
 
     @Synchronized
-    fun deriveInterconnectSessionKey(ctx: Context, challenge: ByteArray): ByteArray? {
+    fun deriveInterconnectSessionKey(
+        ctx: Context,
+        challenge: ByteArray,
+        expectedBinding: BindingSnapshot? = null,
+    ): ByteArray? {
         if (challenge.size != BtpProtocol.CHALLENGE_LEN || challenge[0] != BtpProtocol.VERSION) return null
-        val id = pcId(ctx) ?: return null
+        if (expectedBinding != null && !isBindingCurrent(ctx, expectedBinding)) return null
+        val id = expectedBinding?.pcId ?: pcId(ctx) ?: return null
         return try {
             val key = hmacFor(ctx, id, InterconnectClient.buildSessionKeyInput(id, challenge))
             if (key.size == 32) key else null
@@ -723,9 +897,11 @@ object KeyVault {
         op: Byte,
         iv: ByteArray,
         cipherAndTag: ByteArray,
+        expectedBinding: BindingSnapshot? = null,
     ): ByteArray? {
         if (challenge.size != BtpProtocol.CHALLENGE_LEN || iv.size != InterconnectClient.IV_LEN) return null
-        val id = pcId(ctx) ?: return null
+        if (expectedBinding != null && !isBindingCurrent(ctx, expectedBinding)) return null
+        val id = expectedBinding?.pcId ?: pcId(ctx) ?: return null
         return try {
             val mac = hmacFor(ctx, id, InterconnectClient.buildRequestMacInput(id, challenge, op, iv, cipherAndTag))
             if (mac.size == InterconnectClient.MAC_LEN) mac else null
@@ -742,12 +918,14 @@ object KeyVault {
         iv: ByteArray,
         cipherAndTag: ByteArray,
         respMac: ByteArray,
+        expectedBinding: BindingSnapshot? = null,
     ): Boolean {
         if (challenge.size != BtpProtocol.CHALLENGE_LEN ||
             iv.size != InterconnectClient.IV_LEN ||
             respMac.size != InterconnectClient.MAC_LEN
         ) return false
-        val id = pcId(ctx) ?: return false
+        if (expectedBinding != null && !isBindingCurrent(ctx, expectedBinding)) return false
+        val id = expectedBinding?.pcId ?: pcId(ctx) ?: return false
         return try {
             val expected = hmacFor(ctx, id, InterconnectClient.buildResponseMacInput(id, challenge, status, iv, cipherAndTag))
             expected.size == InterconnectClient.MAC_LEN && MessageDigest.isEqual(expected, respMac)
@@ -884,11 +1062,15 @@ object KeyVault {
     @Synchronized
     fun switchToPcProfile(ctx: Context, profile: SavedPcProfile): SwitchResult {
         if (!hasKeyForPc(ctx, profile.pcIdB64)) return SwitchResult.KEY_MISSING
-        val ok = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val nextEpoch = nextPairingEpochLocked(prefs)
+        val ok = prefs.edit()
             .putString("pcId", profile.pcIdB64)
+            .putLong("pairingEpoch", nextEpoch)
             .remove("lastPcIp")
             .putLong("lastSeenPcClipSeq", 0L)
             .putLong("lastPcInboxSeq", 0L)
+            .putLong("lastPcInboxSeq_ep_$nextEpoch", 0L)
             .apply {
                 if (!profile.ip.isNullOrBlank()) putString("manualPcIp", profile.ip) else remove("manualPcIp")
             }

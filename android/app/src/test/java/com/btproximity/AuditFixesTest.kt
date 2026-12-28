@@ -109,4 +109,40 @@ class AuditFixesTest {
         assertFalse(BootReceiver.isHandledAction(Intent.ACTION_PACKAGE_REPLACED))
         assertFalse(BootReceiver.isHandledAction(null))
     }
+
+    @Test
+    fun clipboardSessionEpochAcceptsSmallerNumericSeqOnNewPcSession() {
+        val oldSessionSeq = (900_000L shl 24) or 42L
+        val restartedLowerSessionSeq = (12_345L shl 24) or 1L
+        val sameSessionOlderSeq = (900_000L shl 24) or 41L
+        val sameSessionSameSeq = (900_000L shl 24) or 42L
+        val sameSessionNewerSeq = (900_000L shl 24) or 43L
+
+        // 不同会话代次（即使数值更小，例如电脑重启 + 时钟回拨）也绝不能被判为过期
+        assertFalse(ClipboardSyncClient.isRemoteSeqStale(restartedLowerSessionSeq, oldSessionSeq))
+        // 同一会话代次内严格按低 24 位递增比较
+        assertTrue(ClipboardSyncClient.isRemoteSeqStale(sameSessionOlderSeq, oldSessionSeq))
+        assertTrue(ClipboardSyncClient.isRemoteSeqStale(sameSessionSameSeq, oldSessionSeq))
+        assertFalse(ClipboardSyncClient.isRemoteSeqStale(sameSessionNewerSeq, oldSessionSeq))
+    }
+
+    @Test
+    fun androidUpdateManifestAndApkSpecificVersionCodeExtraction() {
+        val manifest = InterconnectClient.parseAndroidUpdateManifest(
+            """{"versionCode":55,"versionName":"3.36","apkFile":"SynoConnect-3.36.apk","sha256":"sha256:abcd"}"""
+        )
+        assertEquals(55, manifest?.versionCode)
+        assertEquals("3.36", manifest?.versionName)
+        assertEquals("abcd", manifest?.sha256)
+
+        val notesWithHistoricalFirst = """
+            Previously fixed in versionCode: 51 and versionCode = 53.
+            ### Downloads
+            - `SynoConnect-3.36.apk` — Android 客户端（正式签名、`**versionCode**: 55`）
+        """.trimIndent()
+        assertEquals(
+            55,
+            InterconnectClient.extractVersionCodeForApk(notesWithHistoricalFirst, "SynoConnect-3.36.apk", "3.36")
+        )
+    }
 }

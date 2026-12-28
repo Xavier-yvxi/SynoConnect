@@ -32,4 +32,5 @@ android/.idea/
 *.msi
 *.exe
 *.apk
+android-update.json
 !tools/*.exe

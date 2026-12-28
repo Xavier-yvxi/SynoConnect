@@ -117,16 +117,14 @@ if (Test-Path "C:\Program Files\BtProximity\使用说明.md") {
     Copy-Item "$root\docs\xiaomi-keepalive.md" "$stage\使用说明.md" -Force
 }
 
-$latestApk = if ($BundleApk) { Get-ChildItem $root -Filter "SynoConnect-*.apk" | Sort-Object LastWriteTime -Descending | Select-Object -First 1 } else { $null }
-if ($latestApk) {
-    New-Item -ItemType Directory -Force -Path "$stage\app\apk" | Out-Null
-    Copy-Item $latestApk.FullName "$stage\app\apk\$($latestApk.Name)" -Force
-    $ver = $latestApk.BaseName -replace '^SynoConnect-', ''
+$anyApk = Get-ChildItem $root -Filter "SynoConnect-*.apk" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($anyApk) {
+    $ver = $anyApk.BaseName -replace '^SynoConnect-', ''
     $verCode = $null
-    $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk" } else { "" }
+    $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk" } else { "" }
     $aapt2 = Get-ChildItem "$sdkRoot\build-tools\*\aapt2.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
     if ($aapt2) {
-        $badging = & $aapt2.FullName dump badging $latestApk.FullName 2>$null | Select-Object -First 1
+        $badging = & $aapt2.FullName dump badging $anyApk.FullName 2>$null | Select-Object -First 1
         if ($badging -match "versionCode='(\d+)'") { $verCode = [int]$Matches[1] }
         if ($badging -match "versionName='([^']+)'") { $ver = $Matches[1] }
     }
@@ -137,10 +135,17 @@ if ($latestApk) {
             if ($gradleText -match 'versionCode\s*=\s*(\d+)') { $verCode = [int]$Matches[1] }
         }
     }
-    if (-not $verCode) { throw "Cannot determine versionCode for $($latestApk.Name)" }
-    $updateJson = '{"versionCode":' + $verCode + ',"versionName":"' + $ver + '","apkFile":"' + $latestApk.Name + '"}'
-    [System.IO.File]::WriteAllText("$stage\app\apk\update.json", $updateJson, [System.Text.UTF8Encoding]::new($false))
-    Write-Host "  Bundled APK update.json: $updateJson"
+    if (-not $verCode) { throw "Cannot determine versionCode for $($anyApk.Name)" }
+    $apkSha256 = (Get-FileHash $anyApk.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $releaseManifestJson = '{"versionCode":' + $verCode + ',"versionName":"' + $ver + '","apkFile":"' + $anyApk.Name + '","sha256":"' + $apkSha256 + '"}'
+    [System.IO.File]::WriteAllText("$root\android-update.json", $releaseManifestJson, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "  Generated release android-update.json: $releaseManifestJson"
+    if ($BundleApk) {
+        New-Item -ItemType Directory -Force -Path "$stage\app\apk" | Out-Null
+        Copy-Item $anyApk.FullName "$stage\app\apk\$($anyApk.Name)" -Force
+        [System.IO.File]::WriteAllText("$stage\app\apk\update.json", $releaseManifestJson, [System.Text.UTF8Encoding]::new($false))
+        Write-Host "  Bundled APK update.json: $releaseManifestJson"
+    }
 }
 
 Write-Host "4/5 Building InstallerAction.dll (x64)..."

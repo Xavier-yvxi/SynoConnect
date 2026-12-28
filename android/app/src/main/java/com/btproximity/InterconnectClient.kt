@@ -134,15 +134,30 @@ object InterconnectClient {
         binaryPayload: ByteArray? = null,
         port: Int = DEFAULT_PORT,
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        binding: KeyVault.BindingSnapshot? = null,
     ): InterconnectResult {
-        val initialHost = host.trim().ifEmpty { KeyVault.discoverPcIpThrottled(context).orEmpty() }
-        val first = executeOnce(context, initialHost, op, jsonMeta, binaryPayload, port, timeoutMs)
+        val snap = binding ?: KeyVault.captureBindingSnapshot(context, host)
+            ?: return InterconnectResult(ok = false, message = "尚未配对")
+        if (!KeyVault.isBindingCurrent(context, snap)) {
+            return InterconnectResult(ok = false, message = "配对状态已变更")
+        }
+        val initialHost = host.trim().ifEmpty { snap.host }.ifEmpty {
+            KeyVault.discoverPcIpThrottledForBinding(context, snap).orEmpty()
+        }
+        val first = executeOnce(context, initialHost, op, jsonMeta, binaryPayload, port, timeoutMs, snap)
+        if (!KeyVault.isBindingCurrent(context, snap)) {
+            return InterconnectResult(ok = false, message = "配对状态已变更")
+        }
         if (!first.ok && first.message != null &&
             (first.message.contains("超时") || first.message.contains("失败") || first.message.contains("未发现"))
         ) {
-            val discovered = KeyVault.discoverPcIpThrottled(context)
-            if (!discovered.isNullOrBlank() && discovered != initialHost) {
-                return executeOnce(context, discovered, op, jsonMeta, binaryPayload, port, timeoutMs)
+            val discovered = KeyVault.discoverPcIpThrottledForBinding(context, snap)
+            if (!discovered.isNullOrBlank() && discovered != initialHost && KeyVault.isBindingCurrent(context, snap)) {
+                val retried = executeOnce(context, discovered, op, jsonMeta, binaryPayload, port, timeoutMs, snap)
+                if (!KeyVault.isBindingCurrent(context, snap)) {
+                    return InterconnectResult(ok = false, message = "配对状态已变更")
+                }
+                return retried
             }
         }
         return first
@@ -156,10 +171,15 @@ object InterconnectClient {
         binaryPayload: ByteArray? = null,
         port: Int = DEFAULT_PORT,
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        binding: KeyVault.BindingSnapshot? = null,
     ): InterconnectResult {
         val trimmed = host.trim()
         if (trimmed.isEmpty()) return InterconnectResult(ok = false, message = "未发现电脑 IP")
-        if (!KeyVault.isPaired(context)) return InterconnectResult(ok = false, message = "尚未配对")
+        if (binding != null) {
+            if (!KeyVault.isBindingCurrent(context, binding)) return InterconnectResult(ok = false, message = "配对状态已变更")
+        } else if (!KeyVault.isPaired(context)) {
+            return InterconnectResult(ok = false, message = "尚未配对")
+        }
 
         var sessionKey: ByteArray? = null
         return try {
@@ -173,11 +193,11 @@ object InterconnectClient {
                 val hello = readExact(input, SERVER_HELLO_LEN)
                 val challenge = hello.copyOfRange(0, BtpProtocol.CHALLENGE_LEN)
                 val serverMac = hello.copyOfRange(BtpProtocol.CHALLENGE_LEN, SERVER_HELLO_LEN)
-                if (!KeyVault.verifyInterconnectServerChallenge(context, challenge, serverMac)) {
+                if (!KeyVault.verifyInterconnectServerChallenge(context, challenge, serverMac, binding)) {
                     return InterconnectResult(ok = false, message = "电脑端设备互联身份验证失败")
                 }
 
-                sessionKey = KeyVault.deriveInterconnectSessionKey(context, challenge)
+                sessionKey = KeyVault.deriveInterconnectSessionKey(context, challenge, binding)
                     ?: return InterconnectResult(ok = false, message = "派生互联会话密钥失败")
 
                 val iv = ByteArray(IV_LEN)
@@ -201,7 +221,7 @@ object InterconnectClient {
                     plain.fill(0)
                 }
 
-                val reqMac = KeyVault.signInterconnectRequest(context, challenge, op, iv, cipherAndTag)
+                val reqMac = KeyVault.signInterconnectRequest(context, challenge, op, iv, cipherAndTag, binding)
                     ?: return InterconnectResult(ok = false, message = "签名互联请求失败")
 
                 val reqBuf = ByteBuffer.allocate(1 + IV_LEN + 4 + cipherAndTag.size + MAC_LEN).order(ByteOrder.BIG_ENDIAN)
@@ -224,7 +244,7 @@ object InterconnectClient {
 
                 val rspCipher = if (rspCipherLen > 0) readExact(input, rspCipherLen) else ByteArray(0)
                 val rspMac = readExact(input, MAC_LEN)
-                if (!KeyVault.verifyInterconnectResponse(context, challenge, status, rspIv, rspCipher, rspMac)) {
+                if (!KeyVault.verifyInterconnectResponse(context, challenge, status, rspIv, rspCipher, rspMac, binding)) {
                     return InterconnectResult(ok = false, message = "电脑端互联响应验签失败")
                 }
 
@@ -467,7 +487,12 @@ object InterconnectClient {
         return execute(context, host, OP_OPEN_URL, meta, null, timeoutMs = 3500)
     }
 
-    fun pollPcInbox(context: Context, host: String, afterSeq: Long): List<PcInboxItem> {
+    fun pollPcInbox(
+        context: Context,
+        host: String,
+        afterSeq: Long,
+        binding: KeyVault.BindingSnapshot? = null,
+    ): List<PcInboxItem> {
         val devName = try {
             val market = android.provider.Settings.Global.getString(context.contentResolver, "market_name")?.trim()
             val custom = android.provider.Settings.Global.getString(context.contentResolver, "device_name")?.trim()
@@ -480,7 +505,7 @@ object InterconnectClient {
             .put("afterSeq", afterSeq)
             .put("deviceName", devName)
             .toString()
-        val res = execute(context, host, OP_POLL_PC_INBOX, meta, null, timeoutMs = 3000)
+        val res = execute(context, host, OP_POLL_PC_INBOX, meta, null, timeoutMs = 3000, binding = binding)
         if (!res.ok || res.status != STATUS_OK || res.jsonMeta.isNullOrBlank()) return emptyList()
         return try {
             val arr = JSONArray(res.jsonMeta)
@@ -519,7 +544,7 @@ object InterconnectClient {
         destDir: File,
         onProgress: ((Long, Long) -> Unit)? = null,
     ): Pair<String, File>? {
-        val res = downloadPcFileToFileWithStatus(context, host, fileId, destDir, onProgress)
+        val res = downloadPcFileToFileWithStatus(context, host, fileId, destDir, binding = null, onProgress = onProgress)
         return if (res.status == PcFileDownloadStatus.OK && res.fileName != null && res.file != null) {
             res.fileName to res.file
         } else {
@@ -532,6 +557,7 @@ object InterconnectClient {
         host: String,
         fileId: String,
         destDir: File,
+        binding: KeyVault.BindingSnapshot? = null,
         onProgress: ((Long, Long) -> Unit)? = null,
     ): PcFileDownloadResult {
         destDir.mkdirs()
@@ -543,15 +569,23 @@ object InterconnectClient {
         return try {
             FileOutputStream(tempFile).use { fos ->
                 while (true) {
+                    if (binding != null && !KeyVault.isBindingCurrent(context, binding)) {
+                        tempFile.delete()
+                        return PcFileDownloadResult(PcFileDownloadStatus.TRANSIENT_ERROR)
+                    }
                     val reqMeta = buildDownloadFileChunkRequestJson(
                         fileId = fileId,
                         offset = offset,
                         maxBytes = STREAM_CHUNK_BYTES,
                     )
-                    var res = execute(context, host, OP_DOWNLOAD_PC_FILE, reqMeta, null, timeoutMs = 30000)
+                    var res = execute(context, host, OP_DOWNLOAD_PC_FILE, reqMeta, null, timeoutMs = 30000, binding = binding)
                     if (!res.ok && res.status != STATUS_NO_DATA) {
+                        if (binding != null && !KeyVault.isBindingCurrent(context, binding)) {
+                            tempFile.delete()
+                            return PcFileDownloadResult(PcFileDownloadStatus.TRANSIENT_ERROR)
+                        }
                         try { Thread.sleep(600L) } catch (_: InterruptedException) {}
-                        res = execute(context, host, OP_DOWNLOAD_PC_FILE, reqMeta, null, timeoutMs = 30000)
+                        res = execute(context, host, OP_DOWNLOAD_PC_FILE, reqMeta, null, timeoutMs = 30000, binding = binding)
                     }
                     if (!res.ok || res.status != STATUS_OK) {
                         tempFile.delete()
@@ -600,6 +634,7 @@ object InterconnectClient {
         ok: Boolean,
         savedName: String? = null,
         error: String? = null,
+        binding: KeyVault.BindingSnapshot? = null,
     ): Boolean {
         val meta = JSONObject()
             .put("fileId", fileId)
@@ -609,9 +644,71 @@ object InterconnectClient {
                 if (!error.isNullOrBlank()) put("error", error)
             }
             .toString()
-        val res = execute(context, host, OP_ACK_PC_FILE_SAVED, meta, null, timeoutMs = 2500)
+        val res = execute(context, host, OP_ACK_PC_FILE_SAVED, meta, null, timeoutMs = 2500, binding = binding)
         // OK 或 NO_DATA（电脑端已不存在该文件记录）均视为终态，不再无限重试
         return res.ok || res.status == STATUS_NO_DATA
+    }
+
+    internal data class AndroidUpdateManifest(
+        val versionCode: Int,
+        val versionName: String,
+        val apkFile: String,
+        val sha256: String,
+    )
+
+    internal fun parseAndroidUpdateManifest(jsonText: String): AndroidUpdateManifest? {
+        if (jsonText.isBlank()) return null
+        val code = Regex(""""versionCode"\s*:\s*(\d+)""").find(jsonText)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val name = Regex(""""versionName"\s*:\s*"([^"]+)"""").find(jsonText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (code <= 0 || name.isEmpty()) return null
+        val apkFile = Regex(""""apkFile"\s*:\s*"([^"]*)"""").find(jsonText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val sha = Regex(""""sha256"\s*:\s*"([^"]*)"""").find(jsonText)?.groupValues?.getOrNull(1)?.trim()
+            .orEmpty().removePrefix("sha256:").trim()
+        return AndroidUpdateManifest(
+            versionCode = code,
+            versionName = name,
+            apkFile = apkFile,
+            sha256 = sha,
+        )
+    }
+
+    private fun fetchUpdateManifestFromUrl(url: String, currentName: String): AndroidUpdateManifest? {
+        return try {
+            val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty("User-Agent", "SynoConnect-Android/$currentName")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            parseAndroidUpdateManifest(text)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun extractVersionCodeForApk(text: String, apkFileName: String, apkVer: String): Int {
+        if (text.isBlank()) return 0
+        if (apkFileName.isNotBlank()) {
+            val lineMatch = Regex(
+                Regex.escape(apkFileName) + """[^\r\n]*?versionCode[\s*`:=<>/a-zA-Z"]*?(\d+)""",
+                RegexOption.IGNORE_CASE
+            ).find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (lineMatch != null && lineMatch > 0) return lineMatch
+        }
+        if (apkVer.isNotBlank()) {
+            val verMatch = Regex(
+                """SynoConnect-""" + Regex.escape(apkVer) + """\.apk[^\r\n]*?versionCode[\s*`:=<>/a-zA-Z"]*?(\d+)""",
+                RegexOption.IGNORE_CASE
+            ).find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (verMatch != null && verMatch > 0) return verMatch
+        }
+        return Regex("""versionCode[\s*`:=<>/a-zA-Z"]*?(\d+)""", RegexOption.IGNORE_CASE)
+            .findAll(text)
+            .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+            .maxOrNull() ?: 0
     }
 
     data class AppUpdateCheckResult(
@@ -644,18 +741,21 @@ object InterconnectClient {
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = JSONObject(body)
             val releaseNotes = root.optString("body", "")
-            val parsedCode = Regex("""versionCode[\s*`:=]*(\d+)""", RegexOption.IGNORE_CASE)
-                .find(releaseNotes)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             val assets = root.optJSONArray("assets")
             var apkUrl: String? = null
+            var apkName = ""
             var apkSize = 0L
             var apkVer = ""
             var apkSha256 = ""
+            var manifestUrl: String? = null
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val a = assets.optJSONObject(i) ?: continue
                     val name = a.optString("name", "")
-                    if (name.startsWith("SynoConnect-", ignoreCase = true) && name.endsWith(".apk", ignoreCase = true)) {
+                    if (name.equals("android-update.json", ignoreCase = true) || name.equals("update.json", ignoreCase = true)) {
+                        manifestUrl = a.optString("browser_download_url", "").takeIf { it.isNotBlank() }
+                    } else if (apkUrl == null && name.startsWith("SynoConnect-", ignoreCase = true) && name.endsWith(".apk", ignoreCase = true)) {
+                        apkName = name
                         apkUrl = a.optString("browser_download_url", "").takeIf { it.isNotBlank() }
                         apkSize = a.optLong("size", 0L)
                         apkVer = name.removePrefix("SynoConnect-").removeSuffix(".apk")
@@ -663,13 +763,18 @@ object InterconnectClient {
                         if (dig.startsWith("sha256:", ignoreCase = true)) {
                             apkSha256 = dig.substring(7).trim()
                         }
-                        break
                     }
                 }
             }
             if (apkUrl.isNullOrBlank()) {
                 return AppUpdateCheckResult(ok = false, message = "GitHub Release 未包含 APK 附件")
             }
+            val manifest = manifestUrl?.let { fetchUpdateManifestFromUrl(it, currentName) }
+            if (manifest != null) {
+                if (manifest.versionName.isNotBlank()) apkVer = manifest.versionName
+                if (apkSha256.isBlank() && manifest.sha256.isNotBlank()) apkSha256 = manifest.sha256
+            }
+            val parsedCode = manifest?.versionCode ?: extractVersionCodeForApk(releaseNotes, apkName, apkVer)
             val cmp = compareDotVersion(apkVer, currentName)
             val hasNew = cmp > 0 || (cmp == 0 && parsedCode > currentCode)
             AppUpdateCheckResult(
@@ -712,21 +817,32 @@ object InterconnectClient {
             val m = Regex("""href="(/Xavier-yvxi/SynoConnect/releases/download/[^"]+/SynoConnect-([^"/]+)\.apk)"""").find(html)
                 ?: return null
             val relPath = m.groupValues[1]
-            val apkVer = m.groupValues[2]
+            var apkVer = m.groupValues[2]
+            val apkName = "SynoConnect-$apkVer.apk"
+            val manifest = fetchUpdateManifestFromUrl(
+                "https://github.com/Xavier-yvxi/SynoConnect/releases/download/$tag/android-update.json",
+                currentName
+            )
+            var apkSha256 = ""
             var parsedCode = 0
-            try {
-                val tagConn = (java.net.URL("https://github.com/Xavier-yvxi/SynoConnect/releases/tag/$tag").openConnection() as java.net.HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                    setRequestProperty("User-Agent", "SynoConnect-Android/$currentName")
+            if (manifest != null) {
+                parsedCode = manifest.versionCode
+                if (manifest.versionName.isNotBlank()) apkVer = manifest.versionName
+                apkSha256 = manifest.sha256
+            } else {
+                try {
+                    val tagConn = (java.net.URL("https://github.com/Xavier-yvxi/SynoConnect/releases/tag/$tag").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 6000
+                        readTimeout = 6000
+                        setRequestProperty("User-Agent", "SynoConnect-Android/$currentName")
+                    }
+                    if (tagConn.responseCode in 200..299) {
+                        val tagHtml = tagConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        parsedCode = extractVersionCodeForApk(tagHtml, apkName, apkVer)
+                    }
+                } catch (_: Exception) {
                 }
-                if (tagConn.responseCode in 200..299) {
-                    val tagHtml = tagConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    parsedCode = Regex("""versionCode\s*[:=`<>/a-zA-Z"\s]*?(\d+)""", RegexOption.IGNORE_CASE)
-                        .find(tagHtml)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                }
-            } catch (_: Exception) {
             }
             val cmp = compareDotVersion(apkVer, currentName)
             val hasNew = cmp > 0 || (cmp == 0 && parsedCode > currentCode)
@@ -735,6 +851,7 @@ object InterconnectClient {
                 hasUpdate = hasNew,
                 versionCode = parsedCode,
                 versionName = apkVer,
+                sha256 = apkSha256,
                 message = if (hasNew) "GitHub 发现新版本 v$apkVer" else "当前已是最新版本 ($currentName)",
                 downloadUrl = "https://github.com$relPath"
             )

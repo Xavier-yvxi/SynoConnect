@@ -259,21 +259,52 @@ object ClipboardSyncClient {
         }
     }
 
+    enum class ApplyRemoteStatus { APPLIED, PENDING, FAILED }
+
+    data class RemoteApplyOpState(
+        val opId: Long,
+        val pcSeq: Long,
+        val remoteText: String,
+        @Volatile var status: ApplyRemoteStatus = ApplyRemoteStatus.PENDING,
+    )
+
     data class SyncAndApplyResult(
         val syncResult: ClipboardSyncResult,
         val appliedRemote: Boolean = false,
+        val applyPending: Boolean = false,
+        val applyOpId: Long = 0L,
         val droppedStale: Boolean = false,
     )
 
     private val syncApplyLock = Any()
     private val nextApplyOpId = java.util.concurrent.atomic.AtomicLong(0L)
     private val latestApplyOpId = java.util.concurrent.atomic.AtomicLong(0L)
+    private val applyOps = LinkedHashMap<Long, RemoteApplyOpState>()
+    @Volatile
+    private var inFlightApplyOp: RemoteApplyOpState? = null
+
+    internal fun sessionOf(seq: Long): Long = if (seq <= 0L) 0L else (seq ushr 24)
+    internal fun counterOf(seq: Long): Long = if (seq <= 0L) 0L else (seq and 0xFF_FFFFL)
+
+    internal fun isRemoteSeqStale(remoteSeq: Long, lastSeenSeq: Long): Boolean {
+        if (remoteSeq <= 0L) return true
+        if (lastSeenSeq <= 0L) return false
+        val rSess = sessionOf(remoteSeq)
+        val lSess = sessionOf(lastSeenSeq)
+        // 不同会话代次代表电脑端重启进入新会话，不能当成旧响应跳过
+        if (rSess != lSess) return false
+        return counterOf(remoteSeq) <= counterOf(lastSeenSeq)
+    }
+
+    fun queryApplyOpStatus(opId: Long): ApplyRemoteStatus? = synchronized(syncApplyLock) {
+        applyOps[opId]?.status
+    }
 
     /**
      * 串行化后台轮询、主界面手动同步与快捷磁贴同步：
      * 1. 在同一把锁内读取并更新 lastSeenPcClipboardSeq，防止并发交错；
-     * 2. 若响应序号已落后于本地已应用最新序号，丢弃过期远端文本；
-     * 3. 仅在主线程真实写入剪贴板成功后才推进 lastSeenPcClipboardSeq。
+     * 2. 支持电脑端「会话代次(高39位) + 会话内序号(低24位)」，电脑重启或时钟回拨均能自动识别新会话并重建游标；
+     * 3. 主线程写入超时但已开始时返回 applyPending=true（结果待确认），并在实际完成后推进游标与回调状态。
      */
     fun syncAndApply(
         context: Context,
@@ -283,6 +314,7 @@ object ClipboardSyncClient {
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
         writeTimeoutMs: Long = 800L,
         beforeWrite: ((String) -> Unit)? = null,
+        onLateWriteFinished: ((Boolean, String) -> Unit)? = null,
     ): SyncAndApplyResult = synchronized(syncApplyLock) {
         val appCtx = context.applicationContext
         val lastSeen = appCtx.lastSeenPcClipboardSeq
@@ -294,65 +326,121 @@ object ClipboardSyncClient {
             lastSeenPcSeq = lastSeen,
             timeoutMs = timeoutMs,
         )
-        if (!res.ok || !res.hasRemoteText || res.remoteText == null) {
+        if (!res.ok) {
             return@synchronized SyncAndApplyResult(syncResult = res)
         }
-        if (res.pcSeq <= appCtx.lastSeenPcClipboardSeq) {
+        if (!res.hasRemoteText || res.remoteText == null) {
+            // 电脑重启后尚无新剪贴板（NoChange）但会话代次已变时，立即对齐到新会话起点游标
+            if (!res.pending && res.pcSeq > 0L && sessionOf(res.pcSeq) != sessionOf(appCtx.lastSeenPcClipboardSeq)) {
+                appCtx.lastSeenPcClipboardSeq = res.pcSeq
+            }
+            return@synchronized SyncAndApplyResult(syncResult = res)
+        }
+        if (isRemoteSeqStale(res.pcSeq, appCtx.lastSeenPcClipboardSeq)) {
             return@synchronized SyncAndApplyResult(
                 syncResult = res.copy(hasRemoteText = false, remoteText = null, message = "电脑剪贴板无更新"),
                 appliedRemote = false,
                 droppedStale = true,
             )
         }
-        val applied = applyRemoteTextOnMainThread(
+        val activeOp = inFlightApplyOp
+        if (activeOp != null && activeOp.status == ApplyRemoteStatus.PENDING &&
+            activeOp.pcSeq == res.pcSeq && activeOp.remoteText == res.remoteText
+        ) {
+            return@synchronized SyncAndApplyResult(
+                syncResult = res.copy(pending = true, message = "正在写入手机剪贴板，结果待确认"),
+                appliedRemote = false,
+                applyPending = true,
+                applyOpId = activeOp.opId,
+            )
+        }
+        val (status, opId) = applyRemoteTextWithStatus(
             context = appCtx,
             remoteText = res.remoteText,
+            pcSeq = res.pcSeq,
             timeoutMs = writeTimeoutMs,
             beforeWrite = if (beforeWrite != null) ({ beforeWrite(res.remoteText) }) else null,
+            onLateWriteFinished = onLateWriteFinished,
         )
-        if (applied) {
-            appCtx.lastSeenPcClipboardSeq = res.pcSeq
+        when (status) {
+            ApplyRemoteStatus.APPLIED -> {
+                appCtx.lastSeenPcClipboardSeq = res.pcSeq
+                SyncAndApplyResult(syncResult = res, appliedRemote = true, applyOpId = opId)
+            }
+            ApplyRemoteStatus.PENDING -> {
+                SyncAndApplyResult(
+                    syncResult = res.copy(pending = true, message = "正在写入手机剪贴板，结果待确认"),
+                    appliedRemote = false,
+                    applyPending = true,
+                    applyOpId = opId,
+                )
+            }
+            ApplyRemoteStatus.FAILED -> {
+                SyncAndApplyResult(syncResult = res, appliedRemote = false, applyOpId = opId)
+            }
         }
-        SyncAndApplyResult(
-            syncResult = res,
-            appliedRemote = applied,
-            droppedStale = false,
-        )
     }
 
-    /**
-     * 在主线程将远端剪贴板文本写入系统剪贴板并等待真实结果；
-     * 若等待超时前回调尚未开始，则取消该次写入，避免迟到回调覆盖更新的剪贴板内容。
-     */
     fun applyRemoteTextOnMainThread(
         context: Context,
         remoteText: String,
         timeoutMs: Long = 800L,
         beforeWrite: (() -> Unit)? = null,
     ): Boolean {
+        val (st, _) = applyRemoteTextWithStatus(context, remoteText, 0L, timeoutMs, beforeWrite, null)
+        return st == ApplyRemoteStatus.APPLIED
+    }
+
+    private fun recordOpStateLocked(opState: RemoteApplyOpState) {
+        applyOps[opState.opId] = opState
+        while (applyOps.size > 32) {
+            val oldest = applyOps.keys.firstOrNull() ?: break
+            applyOps.remove(oldest)
+        }
+    }
+
+    fun applyRemoteTextWithStatus(
+        context: Context,
+        remoteText: String,
+        pcSeq: Long = 0L,
+        timeoutMs: Long = 800L,
+        beforeWrite: (() -> Unit)? = null,
+        onLateWriteFinished: ((Boolean, String) -> Unit)? = null,
+    ): Pair<ApplyRemoteStatus, Long> {
         val appCtx = context.applicationContext
         val opId = nextApplyOpId.incrementAndGet()
         val prevOpId = latestApplyOpId.getAndSet(opId)
+        val opState = RemoteApplyOpState(opId = opId, pcSeq = pcSeq, remoteText = remoteText)
+        synchronized(syncApplyLock) { recordOpStateLocked(opState) }
+
         val looper = android.os.Looper.getMainLooper()
         if (android.os.Looper.myLooper() == looper) {
-            return try {
-                if (latestApplyOpId.get() != opId) return false
-                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                    ?: return false
-                beforeWrite?.invoke()
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("SynoConnect", remoteText))
-                true
+            val ok = try {
+                if (latestApplyOpId.get() != opId) false
+                else {
+                    val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    if (cm == null) false
+                    else {
+                        beforeWrite?.invoke()
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("SynoConnect", remoteText))
+                        true
+                    }
+                }
             } catch (_: Exception) {
                 false
             }
+            opState.status = if (ok) ApplyRemoteStatus.APPLIED else ApplyRemoteStatus.FAILED
+            return opState.status to opId
         }
 
-        val state = java.util.concurrent.atomic.AtomicInteger(0) // 0=pending, 1=running, 2=timed out
+        val state = java.util.concurrent.atomic.AtomicInteger(0) // 0=pending, 1=running, 2=cancelled
+        val returnedAsPending = java.util.concurrent.atomic.AtomicBoolean(false)
         val latch = java.util.concurrent.CountDownLatch(1)
         var writeOk = false
         val mainHandler = android.os.Handler(looper)
         val runnable = Runnable {
             if (!state.compareAndSet(0, 1) || latestApplyOpId.get() != opId) {
+                opState.status = ApplyRemoteStatus.FAILED
                 latch.countDown()
                 return@Runnable
             }
@@ -365,12 +453,29 @@ object ClipboardSyncClient {
                 }
             } catch (_: Exception) {
             } finally {
+                opState.status = if (writeOk) ApplyRemoteStatus.APPLIED else ApplyRemoteStatus.FAILED
+                if (inFlightApplyOp?.opId == opId) {
+                    inFlightApplyOp = null
+                }
                 latch.countDown()
+                if (returnedAsPending.get()) {
+                    synchronized(syncApplyLock) {
+                        if (writeOk && pcSeq > 0L && latestApplyOpId.get() == opId &&
+                            !isRemoteSeqStale(pcSeq, appCtx.lastSeenPcClipboardSeq)
+                        ) {
+                            appCtx.lastSeenPcClipboardSeq = pcSeq
+                        }
+                    }
+                    if (latestApplyOpId.get() == opId) {
+                        onLateWriteFinished?.invoke(writeOk, remoteText)
+                    }
+                }
             }
         }
         if (!mainHandler.post(runnable)) {
             latestApplyOpId.compareAndSet(opId, prevOpId)
-            return false
+            opState.status = ApplyRemoteStatus.FAILED
+            return ApplyRemoteStatus.FAILED to opId
         }
         var finished = try {
             latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -381,16 +486,27 @@ object ClipboardSyncClient {
             if (state.compareAndSet(0, 2)) {
                 latestApplyOpId.compareAndSet(opId, prevOpId)
                 mainHandler.removeCallbacks(runnable)
-                return false
+                opState.status = ApplyRemoteStatus.FAILED
+                return ApplyRemoteStatus.FAILED to opId
             }
-            // 已开始在主线程执行，等待其完成（上限 5s），避免先报失败后写入
+            // 已开始在主线程执行：再短等 400 ms；若仍未完成则返回 PENDING（结果待确认），绝不先报失败后写入
             finished = try {
-                latch.await(5000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                latch.await(400L, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 false
             }
+            if (!finished) {
+                inFlightApplyOp = opState
+                returnedAsPending.set(true)
+                // 若恰好在设置标记瞬间已完成，立即收敛最终状态
+                if (latch.count == 0L) {
+                    inFlightApplyOp = null
+                    return (if (writeOk) ApplyRemoteStatus.APPLIED else ApplyRemoteStatus.FAILED) to opId
+                }
+                return ApplyRemoteStatus.PENDING to opId
+            }
         }
-        return finished && writeOk
+        return (if (finished && writeOk) ApplyRemoteStatus.APPLIED else ApplyRemoteStatus.FAILED) to opId
     }
 
     private fun readExact(input: InputStream, len: Int): ByteArray {

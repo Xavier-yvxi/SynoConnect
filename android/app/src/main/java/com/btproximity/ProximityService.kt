@@ -318,12 +318,25 @@ class ProximityService : Service() {
                 lastAppliedRemoteClip = remoteText
                 lastPushedLocalClip = remoteText
             },
+            onLateWriteFinished = { ok, remoteText ->
+                if (ok) {
+                    lastClipboardPreview = remoteText
+                    lastClipboardStatus = "已自动同步（电脑 → 手机）"
+                } else {
+                    if (lastAppliedRemoteClip == remoteText) lastAppliedRemoteClip = prevRemote
+                    if (lastPushedLocalClip == remoteText) lastPushedLocalClip = prevPushed
+                    lastClipboardStatus = "写入手机剪贴板失败，稍后重试"
+                }
+                notifyStateChanged()
+            },
         )
         val res = outcome.syncResult
         if (res.ok && res.hasRemoteText && res.remoteText != null) {
             if (outcome.appliedRemote) {
                 lastClipboardPreview = res.remoteText
                 lastClipboardStatus = "已自动同步（电脑 → 手机）"
+            } else if (outcome.applyPending) {
+                lastClipboardStatus = "正在写入手机剪贴板，结果待确认"
             } else {
                 lastAppliedRemoteClip = prevRemote
                 lastPushedLocalClip = prevPushed
@@ -349,6 +362,7 @@ class ProximityService : Service() {
 
     private data class DeferredInboxEntry(
         val pcIdB64: String,
+        val epoch: Long,
         val item: PcInboxItem,
         var nextRetryMs: Long,
         var attempts: Int,
@@ -356,13 +370,17 @@ class ProximityService : Service() {
 
     private data class PendingFileAck(
         val pcIdB64: String,
+        val epoch: Long,
         val fileId: String,
         val ok: Boolean,
         val savedName: String?,
         val error: String?,
         var nextRetryMs: Long = 0L,
         var attempts: Int = 0,
+        var exhausted: Boolean = false,
     )
+
+    private enum class AckOutcome { CONFIRMED, PERSISTED_PENDING, PERSIST_FAILED, EXHAUSTED }
 
     private var inboxFailedSeq: Long = -1L
     private var inboxFailedCount: Int = 0
@@ -370,26 +388,59 @@ class ProximityService : Service() {
     private var deferredLoaded = false
     private val pendingFileAcks = LinkedHashMap<String, PendingFileAck>()
     private var acksLoaded = false
+    private val savedInboxFiles = LinkedHashMap<String, String>()
+    private var savedFilesLoaded = false
 
-    private fun currentPcIdB64(): String =
-        KeyVault.pcId(applicationContext)?.let {
-            android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
-        }.orEmpty()
+    private fun ensureSavedFilesLoaded() {
+        if (savedFilesLoaded) return
+        savedFilesLoaded = true
+        try {
+            val raw = getSharedPreferences("btp_saved_inbox_files", MODE_PRIVATE).getString("files", null) ?: return
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val key = o.optString("key", "").takeIf { it.isNotBlank() } ?: continue
+                val name = o.optString("savedName", "").takeIf { it.isNotBlank() } ?: continue
+                savedInboxFiles[key] = name
+            }
+        } catch (_: Exception) {
+        }
+    }
 
-    private fun ensureDeferredLoaded() {
+    private fun persistSavedInboxFiles(): Boolean {
+        return try {
+            while (savedInboxFiles.size > 200) {
+                val oldest = savedInboxFiles.keys.firstOrNull() ?: break
+                savedInboxFiles.remove(oldest)
+            }
+            val arr = org.json.JSONArray()
+            for ((k, v) in savedInboxFiles) {
+                arr.put(org.json.JSONObject().put("key", k).put("savedName", v))
+            }
+            getSharedPreferences("btp_saved_inbox_files", MODE_PRIVATE)
+                .edit()
+                .putString("files", arr.toString())
+                .commit()
+        } catch (e: Exception) {
+            Log.w(TAG, "persistSavedInboxFiles failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun ensureDeferredLoaded(snap: KeyVault.BindingSnapshot) {
         if (deferredLoaded) return
         deferredLoaded = true
         try {
             val raw = getSharedPreferences("btp_inbox_retry", MODE_PRIVATE).getString("items", null) ?: return
             val arr = org.json.JSONArray(raw)
             val nowMs = android.os.SystemClock.elapsedRealtime()
-            val curPc = currentPcIdB64()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val seq = o.optLong("seq", -1L)
                 val fid = o.optString("fileId", "").takeIf { it.isNotBlank() } ?: continue
                 val pcId = o.optString("pcIdB64", "")
-                if (pcId.isNotEmpty() && curPc.isNotEmpty() && pcId != curPc) continue
+                val ep = o.optLong("epoch", snap.epoch)
+                if ((pcId.isNotEmpty() && pcId != snap.pcIdB64) || ep != snap.epoch) continue
                 val item = PcInboxItem(
                     seq = seq,
                     kind = "file",
@@ -398,7 +449,7 @@ class ProximityService : Service() {
                     fileName = o.optString("fileName", "").takeIf { it.isNotBlank() },
                     fileSize = o.optLong("fileSize", 0L),
                 )
-                deferredInboxItems[seq] = DeferredInboxEntry(pcId.ifEmpty { curPc }, item, nowMs, o.optInt("attempts", 1))
+                deferredInboxItems[seq] = DeferredInboxEntry(snap.pcIdB64, ep, item, nowMs, o.optInt("attempts", 1))
             }
         } catch (_: Exception) {
         }
@@ -411,6 +462,7 @@ class ProximityService : Service() {
                 arr.put(
                     org.json.JSONObject()
                         .put("pcIdB64", d.pcIdB64)
+                        .put("epoch", d.epoch)
                         .put("seq", d.item.seq)
                         .put("fileId", d.item.fileId)
                         .put("fileName", d.item.fileName ?: "")
@@ -426,45 +478,55 @@ class ProximityService : Service() {
         }
     }
 
-    private fun ensureAcksLoaded() {
+    private fun ensureAcksLoaded(snap: KeyVault.BindingSnapshot) {
         if (acksLoaded) return
         acksLoaded = true
         try {
             val raw = getSharedPreferences("btp_inbox_acks", MODE_PRIVATE).getString("acks", null) ?: return
             val arr = org.json.JSONArray(raw)
             val nowMs = android.os.SystemClock.elapsedRealtime()
-            val curPc = currentPcIdB64()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val fid = o.optString("fileId", "").takeIf { it.isNotBlank() } ?: continue
                 val pcId = o.optString("pcIdB64", "")
-                if (pcId.isNotEmpty() && curPc.isNotEmpty() && pcId != curPc) continue
+                val ep = o.optLong("epoch", snap.epoch)
+                if ((pcId.isNotEmpty() && pcId != snap.pcIdB64) || ep != snap.epoch) continue
                 pendingFileAcks[fid] = PendingFileAck(
-                    pcIdB64 = pcId.ifEmpty { curPc },
+                    pcIdB64 = snap.pcIdB64,
+                    epoch = ep,
                     fileId = fid,
                     ok = o.optBoolean("ok", true),
                     savedName = o.optString("savedName", "").takeIf { it.isNotBlank() },
                     error = o.optString("error", "").takeIf { it.isNotBlank() },
                     nextRetryMs = nowMs,
                     attempts = o.optInt("attempts", 0),
+                    exhausted = o.optBoolean("exhausted", false),
                 )
             }
+            refreshExhaustedAckCount()
         } catch (_: Exception) {
         }
     }
 
+    private fun refreshExhaustedAckCount() {
+        exhaustedFileAckCount = pendingFileAcks.values.count { it.exhausted }
+    }
+
     private fun persistPendingAcks(): Boolean {
+        refreshExhaustedAckCount()
         return try {
             val arr = org.json.JSONArray()
             for (a in pendingFileAcks.values) {
                 arr.put(
                     org.json.JSONObject()
                         .put("pcIdB64", a.pcIdB64)
+                        .put("epoch", a.epoch)
                         .put("fileId", a.fileId)
                         .put("ok", a.ok)
                         .put("savedName", a.savedName ?: "")
                         .put("error", a.error ?: "")
                         .put("attempts", a.attempts)
+                        .put("exhausted", a.exhausted)
                 )
             }
             val ok = getSharedPreferences("btp_inbox_acks", MODE_PRIVATE)
@@ -479,12 +541,24 @@ class ProximityService : Service() {
         }
     }
 
-    private fun sendOrQueueFileAck(host: String, ack: PendingFileAck): Boolean {
-        val curPc = currentPcIdB64()
-        if (ack.pcIdB64.isNotEmpty() && curPc.isNotEmpty() && ack.pcIdB64 != curPc) {
+    private fun showExhaustedAckNotification(ack: PendingFileAck) {
+        val retryIntent = Intent(this, ProximityService::class.java).setAction(ACTION_RETRY_EXHAUSTED_ACKS)
+        showInboxNotification(
+            "文件接收确认发送失败",
+            "文件已保存（${ack.savedName ?: ack.fileId}），但向电脑回传确认失败，点击手动补发",
+            retryIntent,
+            isServiceIntent = true,
+        )
+    }
+
+    private fun sendOrQueueFileAck(snap: KeyVault.BindingSnapshot, host: String, ack: PendingFileAck): AckOutcome {
+        if (!KeyVault.isBindingCurrent(applicationContext, snap) ||
+            ack.pcIdB64 != snap.pcIdB64 ||
+            ack.epoch != snap.epoch
+        ) {
             pendingFileAcks.remove(ack.fileId)
             persistPendingAcks()
-            return true
+            return AckOutcome.CONFIRMED
         }
         // 先落盘持久化回执，防止首次发送前服务被杀导致回执永久丢失
         pendingFileAcks[ack.fileId] = ack
@@ -496,43 +570,74 @@ class ProximityService : Service() {
             ack.ok,
             ack.savedName,
             ack.error,
+            binding = snap,
         )
         if (done) {
             pendingFileAcks.remove(ack.fileId)
             persistPendingAcks()
-            return true
+            return AckOutcome.CONFIRMED
         }
         ack.attempts++
         if (ack.attempts >= 20) {
-            pendingFileAcks.remove(ack.fileId)
+            ack.exhausted = true
+            pendingFileAcks[ack.fileId] = ack
             persistPendingAcks()
-            Log.w(TAG, "Dropping file ack after 20 failed attempts: fileId=${ack.fileId}")
-            return false
+            Log.w(TAG, "File ack exhausted after 20 attempts (retained for manual retry): fileId=${ack.fileId}")
+            recordError("有 ${pendingFileAcks.values.count { it.exhausted }} 条文件确认待手动补发")
+            showExhaustedAckNotification(ack)
+            return AckOutcome.EXHAUSTED
         }
         val backoffMs = (30_000L shl (ack.attempts - 1).coerceAtMost(4)).coerceAtMost(600_000L)
         ack.nextRetryMs = android.os.SystemClock.elapsedRealtime() + backoffMs
         pendingFileAcks[ack.fileId] = ack
         val persistedAfterFail = persistPendingAcks()
-        return persistedBeforeSend || persistedAfterFail
+        return if (persistedBeforeSend || persistedAfterFail) AckOutcome.PERSISTED_PENDING else AckOutcome.PERSIST_FAILED
+    }
+
+    private fun retryExhaustedAcksNow() {
+        val snap = KeyVault.captureBindingSnapshot(applicationContext) ?: return
+        ensureAcksLoaded(snap)
+        val host = snap.host.ifEmpty { KeyVault.discoverPcIpThrottledForBinding(applicationContext, snap).orEmpty() }
+        val targets = pendingFileAcks.values.filter {
+            it.exhausted && it.pcIdB64 == snap.pcIdB64 && it.epoch == snap.epoch
+        }
+        if (targets.isEmpty()) return
+        for (ack in targets) {
+            ack.exhausted = false
+            ack.attempts = 0
+            ack.nextRetryMs = 0L
+            sendOrQueueFileAck(snap, host, ack)
+        }
+        notifyStateChanged()
     }
 
     private fun handleInboxFileItem(
+        snap: KeyVault.BindingSnapshot,
         host: String,
         item: PcInboxItem,
-        boundPcId: String,
         isDeferredRetry: Boolean = false,
     ): Boolean {
         val fid = item.fileId ?: run {
             Log.w(TAG, "Skipping malformed inbox file item seq=${item.seq} without fileId")
             return true
         }
+        ensureSavedFilesLoaded()
+        val savedKey = "${snap.pcIdB64}|${snap.epoch}|$fid"
+        val existingSavedName = savedInboxFiles[savedKey]
+        if (existingSavedName != null) {
+            // 文件已落盘，仅补发或确认持久化回执，绝不重复下载保存副本
+            val existingAck = pendingFileAcks[fid] ?: PendingFileAck(snap.pcIdB64, snap.epoch, fid, true, existingSavedName, null)
+            val ackOut = sendOrQueueFileAck(snap, host, existingAck)
+            return ackOut == AckOutcome.CONFIRMED || ackOut == AckOutcome.PERSISTED_PENDING || ackOut == AckOutcome.EXHAUSTED
+        }
+
         val tmpDir = java.io.File(cacheDir, "inbox_dl").apply { mkdirs() }
         val labelName = item.fileName ?: "文件"
         var lastProgTick = 0L
         val showProg = item.fileSize > 2 * 1024 * 1024L
         if (showProg) updateDownloadProgressNotification(labelName, 0L, item.fileSize)
         val dlRes = try {
-            InterconnectClient.downloadPcFileToFileWithStatus(applicationContext, host, fid, tmpDir) { recv, total ->
+            InterconnectClient.downloadPcFileToFileWithStatus(applicationContext, host, fid, tmpDir, binding = snap) { recv, total ->
                 if (showProg) {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - lastProgTick >= 800L) {
@@ -557,22 +662,29 @@ class ProximityService : Service() {
                 if (file == null || fname == null) {
                     false
                 } else {
+                    if (!KeyVault.isBindingCurrent(applicationContext, snap)) {
+                        file.delete()
+                        return false
+                    }
                     val savedName = try {
                         saveDownloadedFile(fname, file)
                     } finally {
                         file.delete()
                     }
                     if (savedName != null) {
-                        // 文件已成功落盘：回执独立异步重试，不再因回执失败而重复下载并保存同一文件副本
-                        sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, true, savedName, null))
+                        savedInboxFiles[savedKey] = savedName
+                        val savedRecordPersisted = persistSavedInboxFiles()
+                        val ackOut = sendOrQueueFileAck(snap, host, PendingFileAck(snap.pcIdB64, snap.epoch, fid, true, savedName, null))
                         val tapIntent = Intent(this, MainActivity::class.java).apply {
                             action = ACTION_OPEN_DOWNLOADS_DIR
                             putExtra(EXTRA_SAVED_FILE_NAME, savedName)
                         }
                         showInboxNotification("收到电脑文件", "已保存到下载/SynoConnect：$savedName", tapIntent)
-                        true
+                        // 仅当电脑已确认，或已保存记录与待发回执均已可靠持久化时才推进收件游标
+                        ackOut == AckOutcome.CONFIRMED ||
+                            (savedRecordPersisted && (ackOut == AckOutcome.PERSISTED_PENDING || ackOut == AckOutcome.EXHAUSTED))
                     } else {
-                        sendOrQueueFileAck(host, PendingFileAck(boundPcId, fid, false, fname, "手机端写入下载目录失败"))
+                        sendOrQueueFileAck(snap, host, PendingFileAck(snap.pcIdB64, snap.epoch, fid, false, fname, "手机端写入下载目录失败"))
                         false
                     }
                 }
@@ -581,16 +693,18 @@ class ProximityService : Service() {
     }
 
     private fun pollInterconnectInbox(host: String) {
-        ensureDeferredLoaded()
-        ensureAcksLoaded()
+        val snap = KeyVault.captureBindingSnapshot(applicationContext, host) ?: return
+        ensureDeferredLoaded(snap)
+        ensureAcksLoaded(snap)
+        ensureSavedFilesLoaded()
         val nowMs = android.os.SystemClock.elapsedRealtime()
-        val curPc = currentPcIdB64()
+        val targetHost = host.ifBlank { snap.host }
 
         // 先处理正常新收件，避免积压的回执或失败重试拖慢新消息
-        val after = applicationContext.lastPcInboxSeq
-        val items = InterconnectClient.pollPcInbox(applicationContext, host, after)
+        val after = KeyVault.getPcInboxSeqForBinding(applicationContext, snap) ?: return
+        val items = InterconnectClient.pollPcInbox(applicationContext, targetHost, after, binding = snap)
         for (item in items) {
-            if (curPc.isNotEmpty() && currentPcIdB64() != curPc) break
+            if (!KeyVault.isBindingCurrent(applicationContext, snap)) break
             var itemHandled = true
             when (item.kind) {
                 "url" -> {
@@ -609,10 +723,10 @@ class ProximityService : Service() {
                     startFindPhoneRing()
                 }
                 "file" -> {
-                    itemHandled = handleInboxFileItem(host, item, boundPcId = curPc, isDeferredRetry = false)
+                    itemHandled = handleInboxFileItem(snap, targetHost, item, isDeferredRetry = false)
                 }
                 "mirror_start" -> {
-                    RootMirrorClient.startAsync(applicationContext, host) { status ->
+                    RootMirrorClient.startAsync(applicationContext, targetHost) { status ->
                         Log.i(TAG, "RootMirror: $status")
                         notifyStateChanged()
                     }
@@ -621,7 +735,7 @@ class ProximityService : Service() {
                     RootMirrorClient.stop()
                 }
                 "open_notif" -> {
-                    RootMirrorClient.startAsync(applicationContext, host) { status ->
+                    RootMirrorClient.startAsync(applicationContext, targetHost) { status ->
                         Log.i(TAG, "RootMirror(notif): $status")
                         notifyStateChanged()
                     }
@@ -640,7 +754,7 @@ class ProximityService : Service() {
                 }
                 Log.w(TAG, "Inbox item seq=${item.seq} failed $inboxFailedCount times, deferring for persistent retry to unblock queue")
                 if (item.kind == "file" && !deferredInboxItems.containsKey(item.seq)) {
-                    deferredInboxItems[item.seq] = DeferredInboxEntry(curPc, item, nowMs + 30_000L, inboxFailedCount)
+                    deferredInboxItems[item.seq] = DeferredInboxEntry(snap.pcIdB64, snap.epoch, item, nowMs + 30_000L, inboxFailedCount)
                     persistDeferredItems()
                 }
                 val label = item.fileName ?: item.kind
@@ -651,29 +765,31 @@ class ProximityService : Service() {
                 inboxFailedSeq = -1L
                 inboxFailedCount = 0
             }
-            // 处理期间若已换绑电脑，禁止用旧批次推进新电脑的收件游标
-            if (curPc.isNotEmpty() && currentPcIdB64() != curPc) break
-            if (item.seq > applicationContext.lastPcInboxSeq) {
-                applicationContext.lastPcInboxSeq = item.seq
+            // 原子校验配对身份与代次并提交收件游标（即使同一 pcId 重新配对也会因 epoch 不同而拒绝覆盖）
+            if (!KeyVault.advancePcInboxSeqForBinding(applicationContext, snap, item.seq)) {
+                break
             }
         }
 
-        // 每轮最多补发 2 条到期回执、重试 1 条到期失败文件
+        if (!KeyVault.isBindingCurrent(applicationContext, snap)) return
+
+        // 每轮最多补发 2 条未耗尽的到期回执、重试 1 条到期失败文件
         if (pendingFileAcks.isNotEmpty()) {
             val dueAcks = pendingFileAcks.values.filter {
-                it.nextRetryMs <= nowMs && (it.pcIdB64.isEmpty() || curPc.isEmpty() || it.pcIdB64 == curPc)
+                !it.exhausted && it.nextRetryMs <= nowMs && it.pcIdB64 == snap.pcIdB64 && it.epoch == snap.epoch
             }.take(2)
             for (ack in dueAcks) {
-                sendOrQueueFileAck(host, ack)
+                if (!KeyVault.isBindingCurrent(applicationContext, snap)) break
+                sendOrQueueFileAck(snap, targetHost, ack)
             }
         }
 
-        if (deferredInboxItems.isNotEmpty()) {
+        if (deferredInboxItems.isNotEmpty() && KeyVault.isBindingCurrent(applicationContext, snap)) {
             val dueDeferred = deferredInboxItems.values.firstOrNull {
-                it.nextRetryMs <= nowMs && (it.pcIdB64.isEmpty() || curPc.isEmpty() || it.pcIdB64 == curPc)
+                it.nextRetryMs <= nowMs && it.pcIdB64 == snap.pcIdB64 && it.epoch == snap.epoch
             }
             if (dueDeferred != null) {
-                if (handleInboxFileItem(host, dueDeferred.item, boundPcId = dueDeferred.pcIdB64.ifEmpty { curPc }, isDeferredRetry = true)) {
+                if (handleInboxFileItem(snap, targetHost, dueDeferred.item, isDeferredRetry = true)) {
                     deferredInboxItems.remove(dueDeferred.item.seq)
                 } else {
                     dueDeferred.attempts++
@@ -1089,6 +1205,14 @@ class ProximityService : Service() {
             }
             return START_STICKY
         }
+        if (intent?.action == ACTION_RETRY_EXHAUSTED_ACKS) {
+            if (!foregroundStarted || destroyed) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            batteryExecutor.execute { retryExhaustedAcksNow() }
+            return START_STICKY
+        }
         if (intent?.action == ACTION_SYNC_CLIPBOARD) {
             if (!foregroundStarted || destroyed) {
                 stopSelf()
@@ -1226,7 +1350,12 @@ class ProximityService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun showInboxNotification(title: String, text: String, tapIntent: Intent?) {
+    private fun showInboxNotification(
+        title: String,
+        text: String,
+        tapIntent: Intent?,
+        isServiceIntent: Boolean = false,
+    ) {
         try {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
@@ -1239,12 +1368,21 @@ class ProximityService : Service() {
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setAutoCancel(true)
             if (tapIntent != null) {
-                val pi = PendingIntent.getActivity(
-                    this,
-                    inboxNotificationSeq.get(),
-                    tapIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
+                val pi = if (isServiceIntent) {
+                    PendingIntent.getService(
+                        this,
+                        inboxNotificationSeq.get(),
+                        tapIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                } else {
+                    PendingIntent.getActivity(
+                        this,
+                        inboxNotificationSeq.get(),
+                        tapIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                }
                 b.setContentIntent(pi)
             }
             // 每条推送独立 ID，避免连续推送互相覆盖，也不再占用「低电量提醒」通知
@@ -2200,6 +2338,7 @@ class ProximityService : Service() {
         const val ACTION_SYNC_P2P = "com.btproximity.SYNC_P2P"
         const val ACTION_SYNC_BATTERY_GUARD = "com.btproximity.SYNC_BATTERY_GUARD"
         const val ACTION_SYNC_CLIPBOARD = "com.btproximity.SYNC_CLIPBOARD"
+        const val ACTION_RETRY_EXHAUSTED_ACKS = "com.btproximity.RETRY_EXHAUSTED_ACKS"
         const val EXTRA_CLIPBOARD_TEXT = "clip_text"
         const val ACTION_OPEN_DOWNLOADS_DIR = "com.btproximity.OPEN_DOWNLOADS_DIR"
         const val EXTRA_SAVED_FILE_NAME = "saved_file_name"
@@ -2255,6 +2394,10 @@ class ProximityService : Service() {
             lastPeerIp = ip?.trim()?.takeIf { it.isNotEmpty() }
             notifyStateChanged()
         }
+
+        @Volatile
+        var exhaustedFileAckCount: Int = 0
+            private set
 
         @Volatile
         var lastError: String? = null
