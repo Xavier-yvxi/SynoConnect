@@ -20,7 +20,7 @@ public sealed record GitHubUpdateInfo(
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.6.99";
+    public const string CurrentVersion = "0.7.00";
     const string LatestReleaseApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest";
 
     static readonly HttpClient Http = CreateClient();

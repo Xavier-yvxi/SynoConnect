@@ -4,6 +4,17 @@ All notable changes to **SynoConnect (BtProximity)** are documented in this file
 
 ---
 
+## [v0.7.00] / Android v3.37 (2026-12-28)
+
+### Highlights & Reliability Hardening
+- **自动发现与远程控制诊断增强**：优化局域网/蓝牙 IP 发现与错误提示（连接失败时明确展示实际连接的 `IP:端口` 便于排障）。
+- **LocalSend 防火墙与校验加固**：Windows 安装器自动为 LocalSend 默认端口 `53317` 配置限本地子网（`localsubnet`，专用/域网络）入站防火墙规则并在卸载时清理；接收端强化大小与取消校验。
+- **剪贴板会话代次与全链路并发修复**：桌面端采用「39 位会话代次 + 24 位会话内序号」免疫重启与时钟回拨，引入单消费者串行队列、`Pending` 待确认状态与实时有效队尾去重；Android 端统一三处同步入口，支持本机写入 `PENDING` 状态收敛与操作 ID 去重。
+- **文件互传回执、多手机广播与配对代次隔离**：Android 按 `(pcId, epoch, fileId)` 持久化已保存文件记录与待发回执（支持耗尽后手动补发），新增 `pairingEpoch` 绑定网络请求与原子游标提交；广播文件保留 60 分钟，收件列表淘汰保护未领取文件。
+- **结构化更新清单与独立打包**：打包脚本支持独立输出目录与生成 `android-update.json`（含 `versionCode: 55`、`versionName: "3.37"` 与 `sha256`），Android 端 API 与网页回退共用同一结构化清单。
+
+---
+
 ## [v0.6.99] / Android v3.36 (2026-12-27)
 
 ### Bug Fixes & Hardening

@@ -20,8 +20,8 @@ android {
         applicationId = "com.btproximity"
         minSdk = 26
         targetSdk = 35
-        versionCode = 54
-        versionName = "3.36"
+        versionCode = 55
+        versionName = "3.37"
     }
     signingConfigs {
         create("release") {
