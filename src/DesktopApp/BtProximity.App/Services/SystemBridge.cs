@@ -54,6 +54,7 @@ public sealed class AppServiceConfig
     public string? OnPresentUnlockCommand { get; set; }
     public int TransferPopupAutoCloseSeconds { get; set; } = 5;
     public bool LocalSendEnabled { get; set; } = false;
+    public int LocalSendPort { get; set; } = LocalSendConstants.DefaultPort;
     public bool TaskbarWidgetEnabled { get; set; } = false;
     public int? TaskbarWidgetCustomX { get; set; }
     public bool OnboardingCompleted { get; set; } = false;
@@ -928,12 +929,15 @@ public static partial class SystemBridge
         // 2. 配对密钥状态 (v1 / v2)
         bool hasV1 = new PairingStore().Exists;
         bool hasV2 = HasV2PublicKey();
+        bool canReadV1 = TryLoadPairingKeys(out _, out var diagnosticKey);
+        CryptographicOperations.ZeroMemory(diagnosticKey);
         if (hasV1 || hasV2)
         {
             var modes = new List<string>();
-            if (hasV1) modes.Add("v1 (pairing.bin)");
+            if (hasV1) modes.Add(canReadV1 ? "v1 可读取" : "v1 文件存在但无法读取");
             if (hasV2) modes.Add("v2 (pairing_v2.pub)");
-            items.Add(new DiagnosticCheckItem("设备配对密钥", "正常", $"已存在：{string.Join(" + ", modes)}"));
+            if (!hasV1) modes.Add("遥控、剪贴板和互联需要 v1 密钥");
+            items.Add(new DiagnosticCheckItem("设备配对密钥", canReadV1 ? "正常" : "警告", string.Join("；", modes)));
         }
         else
         {
@@ -983,7 +987,7 @@ public static partial class SystemBridge
                 $"互联({xconPort}): {(tcpPorts.Contains(xconPort) ? "监听中" : "未监听")}"
             };
 
-            bool okPorts = (!cfg.RemoteControlEnabled || tcpPorts.Contains(rcPort))
+            bool okPorts = (!cfg.RemoteControlEnabled || (tcpPorts.Contains(rcPort) && udpPorts.Contains(rcPort)))
                 && (!cfg.ClipboardSyncEnabled || tcpPorts.Contains(clipPort))
                 && (!cfg.InterconnectEnabled || tcpPorts.Contains(xconPort));
 

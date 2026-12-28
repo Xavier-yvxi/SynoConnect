@@ -688,7 +688,7 @@
                                            FontSize="12"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <ToggleSwitch x:Name="SwLocalSend"
-                                              Header="兼容 LocalSend 协议接收文件（端口 53317）"
+                                              Header="兼容 LocalSend 协议接收文件"
                                               IsOn="False"
                                               Toggled="SwLocalSend_Toggled" />
                                 <TextBlock x:Name="TxtLocalSendStatus"

@@ -336,10 +336,13 @@ public sealed class RemoteControlHost : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_started) return;
-            _listener.Start(backlog: MaxConcurrentConnections * 2);
-            _started = true;
-            _loop = Task.Run(AcceptLoopAsync);
+            if (!_started)
+            {
+                _listener.Start(backlog: MaxConcurrentConnections * 2);
+                _started = true;
+                _loop = Task.Run(AcceptLoopAsync);
+            }
+            if (_udpListener is not null) return;
 
             UdpClient? udp = null;
             try
@@ -355,16 +358,20 @@ public sealed class RemoteControlHost : IDisposable
                 }
                 _udpListener = udp;
                 _udpLoop = Task.Run(() => UdpAcceptLoopAsync(udp));
+                DiscoveryError = null;
             }
-            catch
+            catch (SocketException ex)
             {
                 // UDP 发现监听绑定失败时不影响 TCP 遥控主服务
                 try { udp?.Dispose(); } catch { }
                 _udpListener?.Dispose();
                 _udpListener = null;
+                DiscoveryError = ex.Message;
             }
         }
     }
+
+    public string? DiscoveryError { get; private set; }
 
     bool TryEnterRef()
     {

@@ -55,18 +55,21 @@ public sealed partial class MainWindow : Window
             RefreshToastDiagStatus();
             return;
         }
+        var port = _config.InterconnectPort is >= 1 and <= 65535
+            ? _config.InterconnectPort : InterconnectProtocol.DefaultPort;
         try
         {
             var srv = new InterconnectServer(
                 key,
                 pcId,
                 HandleInterconnectRequest,
-                _config.InterconnectPort,
+                port,
                 msg => AppendInterconnectFeed($"[互联] {msg}"),
                 HandleMirrorStreamAsync);
-            srv.Start();
+            try { srv.Start(); }
+            catch { srv.Dispose(); throw; }
             _interconnectServer = srv;
-            TxtInterconnectStatus.Text = $"监听中（TCP {_config.InterconnectPort} · AES-256-GCM 文件/通知/链接/媒体）";
+            TxtInterconnectStatus.Text = $"监听中（TCP {port} · AES-256-GCM 文件/通知/链接/媒体）";
         }
         catch (Exception ex)
         {
@@ -174,6 +177,7 @@ public sealed partial class MainWindow : Window
                 try { st.Popup?.Close(); } catch { }
             }
             _incomingStreams.Clear();
+            _completedIncomingStreams.Clear();
 
             foreach (var entry in _pendingPcFiles.Values)
             {
@@ -280,16 +284,25 @@ public sealed partial class MainWindow : Window
                 {
                     fs = new FileStream(partPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536);
                     IncomingStreamState state;
-                    IncomingStreamState? prevState;
                     lock (_interconnectGate)
                     {
                         var now = DateTimeOffset.UtcNow;
                         PrunePendingPcFilesLocked(now);
-                        if (_incomingStreams.Remove(meta.FileId, out prevState))
+                        if (_finishingIncomingStreams.ContainsKey(meta.FileId) ||
+                            (_completedIncomingStreams.TryGetValue(meta.FileId, out var completed) &&
+                             now - completed.CompletedAt <= TimeSpan.FromMinutes(15)))
                         {
-                            prevState.Cancelled = true;
-                            try { prevState.Stream.Dispose(); } catch { }
-                            try { if (File.Exists(prevState.PartPath)) File.Delete(prevState.PartPath); } catch { }
+                            fs.Dispose();
+                            File.Delete(partPath);
+                            return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                        }
+                        if (_incomingStreams.TryGetValue(meta.FileId, out var previous))
+                        {
+                            fs.Dispose();
+                            File.Delete(partPath);
+                            var status = !previous.Cancelled && previous.FileName == safeName &&
+                                previous.ExpectedSize == meta.FileSize ? InterconnectStatus.Ok : InterconnectStatus.Rejected;
+                            return new InterconnectResponse(status, null, null);
                         }
                         state = new IncomingStreamState
                         {
@@ -306,7 +319,6 @@ public sealed partial class MainWindow : Window
                     var expectedSize = meta.FileSize;
                     DispatcherQueue.TryEnqueue(() =>
                     {
-                        prevState?.Popup?.MarkFailedOrCancelled("传输已重新开始");
                         if (_closed || state.Cancelled) return;
                         try
                         {
@@ -349,6 +361,25 @@ public sealed partial class MainWindow : Window
                 {
                     if (!_incomingStreams.TryGetValue(meta.FileId, out st) || st.Cancelled)
                         return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                    if (meta.Offset < st.BytesWritten && chunk.Length <= st.BytesWritten - meta.Offset)
+                    {
+                        var existing = new byte[chunk.Length];
+                        try
+                        {
+                            st.Stream.Position = meta.Offset;
+                            st.Stream.ReadExactly(existing);
+                        }
+                        finally
+                        {
+                            st.Stream.Position = st.BytesWritten;
+                        }
+                        if (chunk.AsSpan().SequenceEqual(existing))
+                        {
+                            st.LastActive = DateTimeOffset.UtcNow;
+                            return new InterconnectResponse(InterconnectStatus.Ok, null, null);
+                        }
+                        return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                    }
                     if (meta.Offset != st.BytesWritten || st.BytesWritten + chunk.Length > InterconnectProtocol.MaxStreamFileBytes)
                         return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
 
@@ -389,14 +420,40 @@ public sealed partial class MainWindow : Window
                 if (meta is null || string.IsNullOrWhiteSpace(meta.FileId))
                     return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
 
-                IncomingStreamState? st;
+                IncomingStreamState? st = null;
+                TaskCompletionSource<string?> completion;
+                bool joiningExistingFinish;
                 lock (_interconnectGate)
                 {
-                    if (!_incomingStreams.Remove(meta.FileId, out st))
-                        return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                    if (_completedIncomingStreams.TryGetValue(meta.FileId, out var completed) &&
+                        DateTimeOffset.UtcNow - completed.CompletedAt <= TimeSpan.FromMinutes(15) &&
+                        string.Equals(meta.Sha256?.Trim(), completed.Sha256, StringComparison.OrdinalIgnoreCase))
+                        return new InterconnectResponse(InterconnectStatus.Ok, completed.Response, null);
+                    joiningExistingFinish = _finishingIncomingStreams.TryGetValue(meta.FileId, out var ongoing);
+                    if (joiningExistingFinish)
+                    {
+                        if (!string.Equals(meta.Sha256?.Trim(), ongoing.Sha256, StringComparison.OrdinalIgnoreCase))
+                            return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                        completion = ongoing.Completion;
+                    }
+                    else
+                    {
+                        if (!_incomingStreams.Remove(meta.FileId, out st))
+                            return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                        completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _finishingIncomingStreams.Add(meta.FileId, (meta.Sha256?.Trim(), completion));
+                    }
                 }
 
-                var stateRef = st;
+                if (joiningExistingFinish)
+                {
+                    return completion.Task.Wait(TimeSpan.FromSeconds(5)) && completion.Task.Result is { } priorResponse
+                        ? new InterconnectResponse(InterconnectStatus.Ok, priorResponse, null)
+                        : new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                }
+                var stateRef = st!;
+                st = stateRef;
+                string? completedResponse = null;
                 try
                 {
                     st.Stream.Flush();
@@ -429,6 +486,17 @@ public sealed partial class MainWindow : Window
 
                     var finalPath = MovePartToReceivedFile(st.PartPath, st.FileName);
                     var savedName = Path.GetFileName(finalPath);
+                    var response = JsonSerializer.Serialize(new { saved = savedName }, InterconnectProtocol.JsonOptions);
+                    completedResponse = response;
+                    lock (_interconnectGate)
+                    {
+                        if (_completedIncomingStreams.Count >= 128)
+                        {
+                            var oldest = _completedIncomingStreams.MinBy(x => x.Value.CompletedAt).Key;
+                            _completedIncomingStreams.Remove(oldest);
+                        }
+                        _completedIncomingStreams[meta.FileId] = (meta.Sha256?.Trim(), response, DateTimeOffset.UtcNow);
+                    }
                     RecordRecentFile("收到", savedName, totalBytes, finalPath);
                     var msg = $"收到手机大文件: {savedName} ({totalBytes / 1024.0 / 1024.0:0.##} MB) -> {finalPath}";
                     AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {msg}");
@@ -446,7 +514,7 @@ public sealed partial class MainWindow : Window
                             ShowReceivedFilePopup("SynoConnect · 收到手机文件", savedName, totalBytes, finalPath);
                         }
                     });
-                    return new InterconnectResponse(InterconnectStatus.Ok, JsonSerializer.Serialize(new { saved = savedName }, InterconnectProtocol.JsonOptions), null);
+                    return new InterconnectResponse(InterconnectStatus.Ok, response, null);
                 }
                 catch
                 {
@@ -455,6 +523,11 @@ public sealed partial class MainWindow : Window
                     SetTransferProgress(false, 0, "");
                     DispatcherQueue.TryEnqueue(() => stateRef.Popup?.MarkFailedOrCancelled("接收文件失败"));
                     return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                }
+                finally
+                {
+                    completion.TrySetResult(completedResponse);
+                    lock (_interconnectGate) _finishingIncomingStreams.Remove(meta.FileId);
                 }
             }
             case InterconnectOp.PushNotification:
@@ -976,6 +1049,12 @@ public sealed partial class MainWindow : Window
                 selectedIdx = _interconnectTargetIps.Count - 1;
             }
         }
+        if (prevIp is not null && selectedIdx == 0)
+        {
+            _interconnectTargetIps.Add(prevIp);
+            CmbInterconnectTarget.Items.Add($"离线设备 ({prevIp})");
+            selectedIdx = _interconnectTargetIps.Count - 1;
+        }
         CmbInterconnectTarget.SelectedIndex = selectedIdx;
     }
 
@@ -1161,7 +1240,12 @@ public sealed partial class MainWindow : Window
                     .Where(l => !string.IsNullOrEmpty(l) && (File.Exists(l) || Directory.Exists(l)))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                try { File.Delete(qPath); } catch { }
+                try { File.Delete(qPath); }
+                catch
+                {
+                    // Leave the batch for a future attempt if it could not be claimed.
+                    lines.Clear();
+                }
             });
             if (lines.Count == 0) return;
 
@@ -1179,7 +1263,7 @@ public sealed partial class MainWindow : Window
                         isTempZip = true;
                     }
                     var tcs = new TaskCompletionSource();
-                    DispatcherQueue.TryEnqueue(async () =>
+                    if (!DispatcherQueue.TryEnqueue(async () =>
                     {
                         try
                         {
@@ -1191,7 +1275,12 @@ public sealed partial class MainWindow : Window
                             }
                         }
                         finally { tcs.TrySetResult(); }
-                    });
+                    }))
+                    {
+                        if (isTempZip)
+                            lock (_interconnectGate) CleanupTempZipLocked(sendPath);
+                        break;
+                    }
                     await tcs.Task;
                 }
             });
@@ -1210,10 +1299,11 @@ public sealed partial class MainWindow : Window
                 TransferPopupWindow? activePopup = null;
                 LocalSendServer? srv = null;
                 srv = new LocalSendServer(
+                    port: _config.LocalSendPort is >= 1 and <= 65535 ? _config.LocalSendPort : LocalSendConstants.DefaultPort,
                     onPrepareUpload: async (peerAlias, fileName, fileSize) =>
                     {
                         var tcs = new TaskCompletionSource<bool>();
-                        DispatcherQueue.TryEnqueue(async () =>
+                        if (!DispatcherQueue.TryEnqueue(async () =>
                         {
                             if (_closed) { tcs.TrySetResult(false); return; }
                             try
@@ -1235,7 +1325,7 @@ public sealed partial class MainWindow : Window
                             {
                                 tcs.TrySetResult(false);
                             }
-                        });
+                        })) return false;
                         return await tcs.Task;
                     },
                     onProgress: (received, total) => activePopup?.UpdateProgress(received, total),
@@ -1534,7 +1624,26 @@ public sealed partial class MainWindow : Window
         }
         var fileName = fileInfo.Name;
         long fileSize = fileInfo.Length;
+        var targetIp = useOverrideTarget ? targetIpOverride : GetSelectedInterconnectTargetIp();
+        var sourcePath = isTempZip ? null : fileInfo.FullName;
+        var sourceWriteTime = fileInfo.LastWriteTimeUtc;
+        bool IsSamePendingFile(PendingPcFileEntry entry) =>
+            sourcePath is not null && string.Equals(entry.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(entry.TargetIp, targetIp, StringComparison.OrdinalIgnoreCase) &&
+            entry.FileSize == fileSize && entry.SourceWriteTimeUtc == sourceWriteTime;
+
+        lock (_interconnectGate)
+        {
+            PrunePendingPcFilesLocked(DateTimeOffset.UtcNow);
+            if (_pendingPcFiles.Values.Any(IsSamePendingFile))
+            {
+                ShowInfoBar(statusBar, true, "该文件已在待发队列中");
+                return (true, fileName, fileSize);
+            }
+        }
+
         byte[]? smallData = null;
+        string? stagedPath = isTempZip ? filePath : null;
         if (fileSize <= 2 * 1024 * 1024)
         {
             smallData = await File.ReadAllBytesAsync(filePath);
@@ -1552,16 +1661,38 @@ public sealed partial class MainWindow : Window
                 lock (_interconnectGate) CleanupTempZipLocked(filePath);
             }
         }
+        else if (!isTempZip)
+        {
+            stagedPath = Path.Combine(Path.GetTempPath(), $"SynoConnect_{Guid.NewGuid():N}.part");
+            try
+            {
+                await using var source = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+                if (source.Length != fileSize || File.GetLastWriteTimeUtc(filePath) != sourceWriteTime)
+                    throw new IOException("源文件已更改");
+                await using var snapshot = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+                await source.CopyToAsync(snapshot);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                lock (_interconnectGate) CleanupTempZipLocked(stagedPath);
+                ShowInfoBar(statusBar, false, $"无法准备文件：{ex.Message}");
+                return (false, fileName, 0);
+            }
+        }
 
-        var targetIp = useOverrideTarget ? targetIpOverride : GetSelectedInterconnectTargetIp();
         var fileId = Guid.NewGuid().ToString("N")[..10];
         var now = DateTimeOffset.UtcNow;
         lock (_interconnectGate)
         {
             PrunePendingPcFilesLocked(now);
+            if (_closed || _pendingPcFiles.Values.Any(IsSamePendingFile))
+            {
+                CleanupTempZipLocked(stagedPath);
+                return (!_closed, fileName, _closed ? 0 : fileSize);
+            }
             if (_pendingPcFiles.Count >= 50)
             {
-                CleanupTempZipLocked(isTempZip ? filePath : null);
+                CleanupTempZipLocked(stagedPath);
                 AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] 待发队列已满(50)，未加入: {fileName}");
                 SetTransferProgress(false, 0, "待发队列已满（50 项），请等待手机接收后再试");
                 ShowInfoBar(statusBar, false, "待发队列已满（50 项），请等待手机接收后再试");
@@ -1569,12 +1700,14 @@ public sealed partial class MainWindow : Window
             }
             _pendingPcFiles[fileId] = new PendingPcFileEntry(
                 fileName,
-                smallData is null ? filePath : null,
+                smallData is null ? stagedPath : null,
                 smallData,
                 fileSize,
                 now,
                 targetIp,
-                smallData is null && isTempZip ? filePath : null);
+                smallData is null ? stagedPath : null,
+                sourcePath,
+                sourceWriteTime);
         }
         EnqueuePcInbox("file", fileId: fileId, fileName: fileName, fileSize: fileSize, targetIp: targetIp);
         RecordRecentFile("发出", fileName, fileSize, isTempZip ? string.Empty : filePath);

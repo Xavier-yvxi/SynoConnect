@@ -108,17 +108,20 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        var port = _config.ClipboardSyncPort is >= 1 and <= 65535
+            ? _config.ClipboardSyncPort : ClipboardSyncProtocol.DefaultPort;
         try
         {
             var server = new ClipboardSyncServer(
                 key,
                 pcId,
                 HandleClipboardSyncRequest,
-                _config.ClipboardSyncPort,
+                port,
                 msg => AppendClipboardHistory($"[服务] {msg}"));
-            server.Start();
+            try { server.Start(); }
+            catch { server.Dispose(); throw; }
             _clipboardServer = server;
-            TxtClipboardStatus.Text = $"监听中（TCP {_config.ClipboardSyncPort} · AES-256-GCM 双向加密）";
+            TxtClipboardStatus.Text = $"监听中（TCP {port} · AES-256-GCM 双向加密）";
         }
         catch (Exception ex)
         {
@@ -267,6 +270,15 @@ public sealed partial class MainWindow : Window
             EnsureClipboardSessionInitializedLocked();
             long clientSession = (long)((ulong)Math.Max(0L, lastSeenPcSeq) >> 24);
             long clientCounter = Math.Max(0L, lastSeenPcSeq) & 0xFF_FFFFL;
+            // Older clients compare the entire signed 64-bit value before applying remote text.
+            // Keep a new session's first delivery above this client's previously applied sequence.
+            if (_pcClipboardCounter > 0 && clientSession != _pcClipboardSessionId &&
+                lastSeenPcSeq > _pcClipboardSeq && clientSession < (1L << 39) - 1)
+            {
+                _pcClipboardSessionId = clientSession + 1;
+                _pcClipboardCounter = 1;
+                _pcClipboardSeq = (_pcClipboardSessionId << 24) | _pcClipboardCounter;
+            }
             bool hasNewForClient = _pcClipboardCounter > 0 &&
                 (clientSession != _pcClipboardSessionId || _pcClipboardCounter > clientCounter);
             if (hasNewForClient &&

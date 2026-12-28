@@ -176,7 +176,16 @@ public class StreamingAndLocalSendTests
                 Info = info,
                 Files = new Dictionary<string, LocalSendFileMetaDto>
                 {
-                    ["f1"] = new LocalSendFileMetaDto { Id = "f1", FileName = "photo.jpg", Size = payload.Length, FileType = "image/jpeg" }
+                    ["f1"] = new LocalSendFileMetaDto
+                    {
+                        Id = "f1", FileName = "photo.jpg", Size = payload.Length,
+                        FileType = "image/jpeg", Sha256 = Convert.ToHexString(SHA256.HashData(payload))
+                    },
+                    ["f2"] = new LocalSendFileMetaDto
+                    {
+                        Id = "f2", FileName = "invalid.jpg", Size = payload.Length,
+                        FileType = "image/jpeg", Sha256 = new string('0', 64)
+                    }
                 }
             };
             var prepResp = await http.PostAsJsonAsync("/api/localsend/v2/prepare-upload", prepReq, ct);
@@ -194,6 +203,24 @@ public class StreamingAndLocalSendTests
             Assert.NotNull(savedPath);
             Assert.Equal(payload.Length, savedBytes);
             Assert.Equal(payload, await File.ReadAllBytesAsync(savedPath!, ct));
+
+            using var retryContent = new ByteArrayContent(payload);
+            using var retryResponse = await http.PostAsync(
+                $"/api/localsend/v2/upload?sessionId={prepDto.SessionId}&fileId=f1&token={token}",
+                retryContent, ct);
+            retryResponse.EnsureSuccessStatusCode();
+
+            using var repeatedPrepare = await http.PostAsJsonAsync("/api/localsend/v2/prepare-upload", prepReq, ct);
+            repeatedPrepare.EnsureSuccessStatusCode();
+            var repeatedSession = await repeatedPrepare.Content.ReadFromJsonAsync<LocalSendPrepareUploadResponse>(cancellationToken: ct);
+            Assert.Equal(prepDto.SessionId, repeatedSession?.SessionId);
+
+            using var invalidContent = new ByteArrayContent(payload);
+            using var invalidResponse = await http.PostAsync(
+                $"/api/localsend/v2/upload?sessionId={prepDto.SessionId}&fileId=f2&token={prepDto.Files["f2"]}",
+                invalidContent, ct);
+            Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, invalidResponse.StatusCode);
+            Assert.Single(Directory.GetFiles(tmpDir));
         }
         finally
         {

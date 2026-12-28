@@ -1,6 +1,7 @@
 package com.btproximity
 
 import android.content.Context
+import com.btproximity.KeyVault.manualPcIp
 import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
@@ -148,7 +149,7 @@ object InterconnectClient {
         if (!KeyVault.isBindingCurrent(context, snap)) {
             return InterconnectResult(ok = false, message = "配对状态已变更")
         }
-        if (!first.ok && first.message != null &&
+        if (context.manualPcIp == null && !first.ok && first.message != null &&
             (first.message.contains("超时") || first.message.contains("失败") || first.message.contains("未发现"))
         ) {
             val discovered = KeyVault.discoverPcIpThrottledForBinding(context, snap)
@@ -401,8 +402,19 @@ object InterconnectClient {
             return InterconnectResult(ok = false, message = "$fileName 超过 2GB 上限")
         }
         val fileId = generateStreamFileId()
+        val binding = KeyVault.captureBindingSnapshot(context, host)
+            ?: return InterconnectResult(ok = false, message = "尚未配对")
+        fun sendStep(op: Byte, meta: String, payload: ByteArray?, timeoutMs: Int): InterconnectResult {
+            val result = execute(context, host, op, meta, payload, timeoutMs = timeoutMs, binding = binding)
+            if (!result.ok && result.status == STATUS_OK &&
+                KeyVault.isBindingCurrent(context, binding)
+            ) {
+                return execute(context, host, op, meta, payload, timeoutMs = timeoutMs, binding = binding)
+            }
+            return result
+        }
         val startMeta = buildSendFileStartJson(fileId, fileName, totalSize.coerceAtLeast(0L))
-        val startRes = execute(context, host, OP_SEND_FILE_START, startMeta, null, timeoutMs = 15000)
+        val startRes = sendStep(OP_SEND_FILE_START, startMeta, null, 15000)
         if (!startRes.ok || startRes.status != STATUS_OK) {
             return startRes
         }
@@ -432,7 +444,7 @@ object InterconnectClient {
                     digest.update(buf, 0, chunkLen)
                     val payload = if (chunkLen == buf.size) buf else buf.copyOf(chunkLen)
                     val chunkMeta = buildSendFileChunkJson(fileId, offset)
-                    val chunkRes = execute(context, host, OP_SEND_FILE_CHUNK, chunkMeta, payload, timeoutMs = 30000)
+                    val chunkRes = sendStep(OP_SEND_FILE_CHUNK, chunkMeta, payload, 30000)
                     if (!chunkRes.ok || chunkRes.status != STATUS_OK) {
                         return chunkRes
                     }
@@ -449,7 +461,7 @@ object InterconnectClient {
         onProgress(1f)
         val sha256 = toHexLower(digest.digest())
         val finishMeta = buildSendFileFinishJson(fileId, sha256)
-        return execute(context, host, OP_SEND_FILE_FINISH, finishMeta, null, timeoutMs = 30000)
+        return sendStep(OP_SEND_FILE_FINISH, finishMeta, null, 30000)
     }
 
     fun pushNotification(
@@ -594,6 +606,12 @@ object InterconnectClient {
                     }
                     val chunk = res.binaryPayload ?: ByteArray(0)
                     val meta = parseDownloadChunkMeta(res.jsonMeta, chunk.size)
+                    if (meta.offset != offset || meta.fileSize < 0 ||
+                        (expectedFileSize >= 0 && expectedFileSize != meta.fileSize) ||
+                        (meta.fileSize > 0 && offset + chunk.size > meta.fileSize)) {
+                        tempFile.delete()
+                        return PcFileDownloadResult(PcFileDownloadStatus.TRANSIENT_ERROR)
+                    }
                     if (offset == 0L) {
                         resolvedName = meta.fileName
                     }
@@ -708,7 +726,8 @@ object InterconnectClient {
         return Regex("""versionCode[\s*`:=<>/a-zA-Z"]*?(\d+)""", RegexOption.IGNORE_CASE)
             .findAll(text)
             .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
-            .maxOrNull() ?: 0
+            .distinct()
+            .singleOrNull() ?: 0
     }
 
     data class AppUpdateCheckResult(
@@ -748,28 +767,36 @@ object InterconnectClient {
             var apkVer = ""
             var apkSha256 = ""
             var manifestUrl: String? = null
+            val apkAssets = mutableListOf<JSONObject>()
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val a = assets.optJSONObject(i) ?: continue
                     val name = a.optString("name", "")
                     if (name.equals("android-update.json", ignoreCase = true) || name.equals("update.json", ignoreCase = true)) {
                         manifestUrl = a.optString("browser_download_url", "").takeIf { it.isNotBlank() }
-                    } else if (apkUrl == null && name.startsWith("SynoConnect-", ignoreCase = true) && name.endsWith(".apk", ignoreCase = true)) {
-                        apkName = name
-                        apkUrl = a.optString("browser_download_url", "").takeIf { it.isNotBlank() }
-                        apkSize = a.optLong("size", 0L)
-                        apkVer = name.removePrefix("SynoConnect-").removeSuffix(".apk")
-                        val dig = a.optString("digest", "").trim()
-                        if (dig.startsWith("sha256:", ignoreCase = true)) {
-                            apkSha256 = dig.substring(7).trim()
-                        }
+                    } else if (name.startsWith("SynoConnect-", ignoreCase = true) && name.endsWith(".apk", ignoreCase = true)) {
+                        apkAssets.add(a)
                     }
                 }
+            }
+            val manifest = manifestUrl?.let { fetchUpdateManifestFromUrl(it, currentName) }
+            val asset = if (manifest != null) {
+                apkAssets.firstOrNull { it.optString("name") == manifest.apkFile }
+                    ?: return AppUpdateCheckResult(ok = false, message = "更新清单指定的 APK 附件不存在")
+            } else {
+                apkAssets.firstOrNull()
+            }
+            if (asset != null) {
+                apkName = asset.optString("name")
+                apkUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
+                apkSize = asset.optLong("size", 0L)
+                apkVer = apkName.removePrefix("SynoConnect-").removeSuffix(".apk")
+                val digest = asset.optString("digest").trim()
+                if (digest.startsWith("sha256:", ignoreCase = true)) apkSha256 = digest.substring(7).trim()
             }
             if (apkUrl.isNullOrBlank()) {
                 return AppUpdateCheckResult(ok = false, message = "GitHub Release 未包含 APK 附件")
             }
-            val manifest = manifestUrl?.let { fetchUpdateManifestFromUrl(it, currentName) }
             if (manifest != null) {
                 if (manifest.versionName.isNotBlank()) apkVer = manifest.versionName
                 if (apkSha256.isBlank() && manifest.sha256.isNotBlank()) apkSha256 = manifest.sha256
@@ -814,15 +841,20 @@ object InterconnectClient {
             }
             if (assetsConn.responseCode !in 200..299) return null
             val html = assetsConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val m = Regex("""href="(/Xavier-yvxi/SynoConnect/releases/download/[^"]+/SynoConnect-([^"/]+)\.apk)"""").find(html)
-                ?: return null
-            val relPath = m.groupValues[1]
-            var apkVer = m.groupValues[2]
-            val apkName = "SynoConnect-$apkVer.apk"
             val manifest = fetchUpdateManifestFromUrl(
                 "https://github.com/Xavier-yvxi/SynoConnect/releases/download/$tag/android-update.json",
                 currentName
             )
+            val apkLinks = Regex("""href="(/Xavier-yvxi/SynoConnect/releases/download/[^"]+/SynoConnect-([^"/]+)\.apk)"""").findAll(html)
+            val m = if (manifest != null) {
+                apkLinks.firstOrNull { it.groupValues[1].substringAfterLast('/') == manifest.apkFile }
+                    ?: return AppUpdateCheckResult(ok = false, message = "更新清单指定的 APK 附件不存在")
+            } else {
+                apkLinks.firstOrNull() ?: return null
+            }
+            val relPath = m.groupValues[1]
+            var apkVer = m.groupValues[2]
+            val apkName = relPath.substringAfterLast('/')
             var apkSha256 = ""
             var parsedCode = 0
             if (manifest != null) {

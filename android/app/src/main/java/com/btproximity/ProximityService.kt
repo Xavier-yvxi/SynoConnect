@@ -81,6 +81,7 @@ class ProximityService : Service() {
     private var clipboardListenerRegistered = false
     @Volatile
     private var clipboardThread: Thread? = null
+    private val retryExhaustedAcksRequested = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var lastAppliedRemoteClip: String? = null
     @Volatile
@@ -271,6 +272,7 @@ class ProximityService : Service() {
                             }
                         }
                         pollInterconnectInbox(host)
+                        if (retryExhaustedAcksRequested.getAndSet(false)) retryExhaustedAcksNow()
                         maybePushDeviceStatus(host)
                     }
                     if (KeyVault.isPaired(this)) {
@@ -455,8 +457,8 @@ class ProximityService : Service() {
         }
     }
 
-    private fun persistDeferredItems() {
-        try {
+    private fun persistDeferredItems(): Boolean {
+        return try {
             val arr = org.json.JSONArray()
             for (d in deferredInboxItems.values) {
                 arr.put(
@@ -473,8 +475,9 @@ class ProximityService : Service() {
             getSharedPreferences("btp_inbox_retry", MODE_PRIVATE)
                 .edit()
                 .putString("items", arr.toString())
-                .apply()
+                .commit()
         } catch (_: Exception) {
+            false
         }
     }
 
@@ -581,11 +584,13 @@ class ProximityService : Service() {
         if (ack.attempts >= 20) {
             ack.exhausted = true
             pendingFileAcks[ack.fileId] = ack
-            persistPendingAcks()
+            val exhaustedPersisted = persistPendingAcks()
             Log.w(TAG, "File ack exhausted after 20 attempts (retained for manual retry): fileId=${ack.fileId}")
             recordError("有 ${pendingFileAcks.values.count { it.exhausted }} 条文件确认待手动补发")
             showExhaustedAckNotification(ack)
-            return AckOutcome.EXHAUSTED
+            return if (exhaustedPersisted) AckOutcome.EXHAUSTED
+                else if (persistedBeforeSend) AckOutcome.PERSISTED_PENDING
+                else AckOutcome.PERSIST_FAILED
         }
         val backoffMs = (30_000L shl (ack.attempts - 1).coerceAtMost(4)).coerceAtMost(600_000L)
         ack.nextRetryMs = android.os.SystemClock.elapsedRealtime() + backoffMs
@@ -623,12 +628,17 @@ class ProximityService : Service() {
         }
         ensureSavedFilesLoaded()
         val savedKey = "${snap.pcIdB64}|${snap.epoch}|$fid"
-        val existingSavedName = savedInboxFiles[savedKey]
+        val existingSavedName = savedInboxFiles[savedKey] ?: recoverSavedInboxFile(savedKey)
         if (existingSavedName != null) {
             // 文件已落盘，仅补发或确认持久化回执，绝不重复下载保存副本
-            val existingAck = pendingFileAcks[fid] ?: PendingFileAck(snap.pcIdB64, snap.epoch, fid, true, existingSavedName, null)
+            savedInboxFiles[savedKey] = existingSavedName
+            val savedRecordPersisted = persistSavedInboxFiles()
+            val existingAck = pendingFileAcks[fid]?.takeIf { it.ok && it.epoch == snap.epoch && it.pcIdB64 == snap.pcIdB64 }
+                ?: PendingFileAck(snap.pcIdB64, snap.epoch, fid, true, existingSavedName, null)
             val ackOut = sendOrQueueFileAck(snap, host, existingAck)
-            return ackOut == AckOutcome.CONFIRMED || ackOut == AckOutcome.PERSISTED_PENDING || ackOut == AckOutcome.EXHAUSTED
+            if (savedRecordPersisted) forgetSavedInboxDestination(savedKey)
+            return ackOut == AckOutcome.CONFIRMED ||
+                (savedRecordPersisted && (ackOut == AckOutcome.PERSISTED_PENDING || ackOut == AckOutcome.EXHAUSTED))
         }
 
         val tmpDir = java.io.File(cacheDir, "inbox_dl").apply { mkdirs() }
@@ -667,13 +677,14 @@ class ProximityService : Service() {
                         return false
                     }
                     val savedName = try {
-                        saveDownloadedFile(fname, file)
+                        saveDownloadedFile(savedKey, fname, file)
                     } finally {
                         file.delete()
                     }
                     if (savedName != null) {
                         savedInboxFiles[savedKey] = savedName
                         val savedRecordPersisted = persistSavedInboxFiles()
+                        if (savedRecordPersisted) forgetSavedInboxDestination(savedKey)
                         val ackOut = sendOrQueueFileAck(snap, host, PendingFileAck(snap.pcIdB64, snap.epoch, fid, true, savedName, null))
                         val tapIntent = Intent(this, MainActivity::class.java).apply {
                             action = ACTION_OPEN_DOWNLOADS_DIR
@@ -755,8 +766,8 @@ class ProximityService : Service() {
                 Log.w(TAG, "Inbox item seq=${item.seq} failed $inboxFailedCount times, deferring for persistent retry to unblock queue")
                 if (item.kind == "file" && !deferredInboxItems.containsKey(item.seq)) {
                     deferredInboxItems[item.seq] = DeferredInboxEntry(snap.pcIdB64, snap.epoch, item, nowMs + 30_000L, inboxFailedCount)
-                    persistDeferredItems()
                 }
+                if (item.kind == "file" && !persistDeferredItems()) break
                 val label = item.fileName ?: item.kind
                 showInboxNotification("接收电脑内容暂缓重试", "请检查存储权限或网络，稍后将自动重试：$label", Intent(this, MainActivity::class.java))
                 inboxFailedSeq = -1L
@@ -824,31 +835,72 @@ class ProximityService : Service() {
         try { getSystemService(NotificationManager::class.java)?.cancel(INBOX_NOTIFICATION_BASE - 1) } catch (_: Exception) {}
     }
 
-    private fun saveDownloadedFile(rawName: String, sourceFile: java.io.File): String? {
-        val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "syno_file.bin" }
+    private fun savedInboxDestinations() = getSharedPreferences("btp_inbox_destinations", MODE_PRIVATE)
+
+    private fun forgetSavedInboxDestination(key: String) {
+        savedInboxDestinations().edit().remove(key).commit()
+    }
+
+    private fun recoverSavedInboxFile(key: String): String? {
+        val destination = savedInboxDestinations().getString(key, null) ?: return null
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                contentResolver.query(
+                    Uri.parse(destination),
+                    arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.IS_PENDING),
+                    null, null, null,
+                )?.use { cursor -> if (cursor.moveToFirst() && cursor.getInt(1) == 0) cursor.getString(0) else null }
+            } else {
+                java.io.File(destination).takeIf { it.isFile }?.name
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveDownloadedFile(key: String, rawName: String, sourceFile: java.io.File): String? {
+        val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trimEnd('.', ' ')
+            .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "syno_file.bin"
+        val destinations = savedInboxDestinations()
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val pendingUri = destinations.getString(key, null)?.let(Uri::parse)?.let { uri ->
+                    contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.IS_PENDING), null, null, null)
+                        ?.use { cursor ->
+                            if (!cursor.moveToFirst()) null
+                            else if (cursor.getInt(0) == 1) uri
+                            else return recoverSavedInboxFile(key)
+                        }
+                }
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, safeName)
                     put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SynoConnect")
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                val uri = pendingUri ?: contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                if (!destinations.edit().putString(key, uri.toString()).commit()) {
+                    if (pendingUri == null) contentResolver.delete(uri, null, null)
+                    return null
+                }
                 try {
-                    contentResolver.openOutputStream(uri)?.use { out ->
+                    contentResolver.openOutputStream(uri, "wt")?.use { out ->
                         sourceFile.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
                     } ?: run {
                         contentResolver.delete(uri, null, null)
+                        forgetSavedInboxDestination(key)
                         return null
                     }
-                    contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
                     var actualName = safeName
                     contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                         if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { actualName = it }
                     }
-                    actualName
+                    val published = contentResolver.update(uri, ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }, null, null)
+                    actualName.takeIf { published == 1 }
                 } catch (e: Exception) {
                     try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                    forgetSavedInboxDestination(key)
                     throw e
                 }
             } else {
@@ -863,18 +915,22 @@ class ProximityService : Service() {
                 @Suppress("DEPRECATION")
                 val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SynoConnect")
                 dir.mkdirs()
-                var dst = java.io.File(dir, safeName)
+                var dst = destinations.getString(key, null)?.let { java.io.File(it) } ?: java.io.File(dir, safeName)
                 if (dst.exists()) {
                     val dot = safeName.lastIndexOf('.')
                     val stem = if (dot > 0) safeName.substring(0, dot) else safeName
                     val ext = if (dot > 0) safeName.substring(dot) else ""
-                    for (i in 1..999) {
-                        val cand = java.io.File(dir, "${stem}_$i$ext")
-                        if (!cand.exists()) { dst = cand; break }
-                    }
+                    dst = java.io.File(dir, "${stem}_${java.util.UUID.randomUUID()}$ext")
                 }
-                sourceFile.inputStream().use { input ->
-                    dst.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+                if (!destinations.edit().putString(key, dst.absolutePath).commit()) return null
+                val part = java.io.File(dir, ".syno-${key.substringAfterLast('|')}.part")
+                try {
+                    sourceFile.inputStream().use { input ->
+                        part.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+                    }
+                    java.nio.file.Files.move(part.toPath(), dst.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                } finally {
+                    part.delete()
                 }
                 dst.name
             }
@@ -1210,7 +1266,7 @@ class ProximityService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            batteryExecutor.execute { retryExhaustedAcksNow() }
+            retryExhaustedAcksRequested.set(true)
             return START_STICKY
         }
         if (intent?.action == ACTION_SYNC_CLIPBOARD) {

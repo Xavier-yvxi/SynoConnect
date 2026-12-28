@@ -259,6 +259,7 @@ object KeyVault {
         val matchedB64 = b64(matchedPcId)
         val cur = pcId(ctx)
         if (cur != null && MessageDigest.isEqual(cur, matchedPcId)) return
+        if (ctx.manualPcIp != null) return
         val profile = listSavedPcs(ctx).firstOrNull { it.pcIdB64 == matchedB64 }
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val nextEpoch = nextPairingEpochLocked(prefs)
@@ -444,22 +445,19 @@ object KeyVault {
             ed.apply()
         }
 
-    /** 统一解析目标 PC IP：运行时已认证发现 > 手动指定 > 持久化已认证发现。 */
+    /** 手动指定优先，其次使用本次运行或持久化的发现结果。 */
     fun resolvePcIp(ctx: Context): String? =
-        ProximityService.lastPeerIp ?: ctx.manualPcIp ?: ctx.lastPcIp
+        ctx.manualPcIp ?: ProximityService.lastPeerIp ?: ctx.lastPcIp
 
     /**
      * 记录经双向 HMAC 认证的电脑 IP（来自 BLE IP_SYNC_UUID、P2P 挑战或 UDP 发现），
-     * 更新 lastPcIp 与运行时 lastPeerIp，并在手动 IP 已过期时自动清除。
+     * 更新自动发现结果，保留手动设置。
      */
     @Synchronized
     fun recordAuthenticatedPcIp(ctx: Context, ip: String?) {
         val clean = ip?.trim()?.takeIf { BtpProtocol.ipv4ToBytes(it) != null } ?: return
         val appCtx = ctx.applicationContext
         appCtx.lastPcIp = clean
-        if (appCtx.manualPcIp != null && appCtx.manualPcIp != clean) {
-            appCtx.manualPcIp = null
-        }
         ProximityService.updateLastPeerIp(clean)
     }
 
@@ -472,7 +470,7 @@ object KeyVault {
         val ip = BtpProtocol.verifyAndParsePcIpSync(packet, matched) { msg -> hmacFor(ctx, matched, msg) } ?: return null
         autoActivateMatchedPcLocked(ctx, matched)
         updateSavedPcIpLocked(ctx, b64(matched), ip)
-        return ip
+        return ip.takeIf { pcId(ctx)?.contentEquals(matched) == true }
     }
 
     /** 校验并解析 BLE PC->Phone 锁屏状态同步帧 (BTP1-PCST, 58B)，支持匹配任意已绑定电脑并自动切换。 */
@@ -484,7 +482,7 @@ object KeyVault {
         val state = BtpProtocol.verifyAndParsePcState(packet, matched) { msg -> hmacFor(ctx, matched, msg) } ?: return null
         autoActivateMatchedPcLocked(ctx, matched)
         clearUnboundFlagLocked(ctx, b64(matched))
-        return state
+        return state.takeIf { pcId(ctx)?.contentEquals(matched) == true }
     }
 
     /** 处理电脑发来的 BLE 解绑通知帧：仅当该 pcId 确实在本机已绑定列表中时标记为已被电脑解绑并返回电脑名称。 */
@@ -636,9 +634,6 @@ object KeyVault {
                                 if (!isBindingCurrent(appCtx, snapshot)) return null
                                 updateSavedPcIpLocked(appCtx, snapshot.pcIdB64, senderIp)
                                 appCtx.lastPcIp = senderIp
-                                if (appCtx.manualPcIp != null && appCtx.manualPcIp != senderIp) {
-                                    appCtx.manualPcIp = null
-                                }
                             }
                             ProximityService.updateLastPeerIp(senderIp)
                             return senderIp
@@ -679,6 +674,7 @@ object KeyVault {
         timeoutMs: Int = 1200,
     ): String? {
         val appCtx = ctx.applicationContext
+        appCtx.manualPcIp?.let { return it }
         val boundIds = synchronized(this) { allBoundPcIdsLocked(appCtx) }
         if (boundIds.isEmpty()) return null
 
@@ -752,6 +748,7 @@ object KeyVault {
                         val senderIp = dp.address?.hostAddress
                         if (BtpProtocol.ipv4ToBytes(senderIp) != null && senderIp != null) {
                             synchronized(this) {
+                                appCtx.manualPcIp?.let { return it }
                                 autoActivateMatchedPcLocked(appCtx, matchedId!!)
                                 updateSavedPcIpLocked(appCtx, b64(matchedId!!), senderIp)
                             }

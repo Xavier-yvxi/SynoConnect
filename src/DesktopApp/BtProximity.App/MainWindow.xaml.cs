@@ -25,6 +25,7 @@ public sealed partial class MainWindow : Window
     readonly CancellationTokenSource _windowCts = new();
     AppServiceConfig _config = new();
     bool _isAdmin;
+    long _nextDesktopListenerRetry;
     bool _closed;
     bool _clipboardSyncUiReady;
     readonly object _clipboardGate = new();
@@ -49,7 +50,9 @@ public sealed partial class MainWindow : Window
         long FileSize,
         DateTimeOffset AddedAt,
         string? TargetIp,
-        string? TempCleanupPath = null);
+        string? TempCleanupPath = null,
+        string? SourcePath = null,
+        DateTime SourceWriteTimeUtc = default);
     readonly Dictionary<string, PendingPcFileEntry> _pendingPcFiles = new();
     readonly HashSet<string> _tempQueuedZipFiles = new(StringComparer.OrdinalIgnoreCase);
     sealed class IncomingStreamState
@@ -65,6 +68,8 @@ public sealed partial class MainWindow : Window
         public bool Cancelled { get; set; }
     }
     readonly Dictionary<string, IncomingStreamState> _incomingStreams = new();
+    readonly Dictionary<string, (string? Sha256, TaskCompletionSource<string?> Completion)> _finishingIncomingStreams = new();
+    readonly Dictionary<string, (string? Sha256, string Response, DateTimeOffset CompletedAt)> _completedIncomingStreams = new();
     LocalSendServer? _localSendServer;
     readonly List<string> _interconnectFeed = [];
     List<SystemBridge.DeviceProfileRecord> _savedDevices = [];
@@ -141,6 +146,13 @@ public sealed partial class MainWindow : Window
             if (AppWindow.IsVisible)
             {
                 RefreshStatusAndLogs();
+            }
+            var now = Environment.TickCount64;
+            if (now >= _nextDesktopListenerRetry)
+            {
+                _nextDesktopListenerRetry = now + 10_000;
+                if (_config.ClipboardSyncEnabled && _clipboardServer is null) SyncClipboardServerState();
+                if (_config.InterconnectEnabled && _interconnectServer is null) SyncInterconnectServerState();
             }
             _ = PollLocalClipboardAsync();
         };
@@ -595,10 +607,12 @@ public sealed partial class MainWindow : Window
                     if (!string.IsNullOrWhiteSpace(manualHost) &&
                         !string.Equals(manualHost, "auto", StringComparison.OrdinalIgnoreCase))
                     {
-                        var activeIps = _interconnectTargetIps
-                            .Where(ip => !string.IsNullOrWhiteSpace(ip))
-                            .Cast<string>()
-                            .ToList();
+                        List<string> activeIps;
+                        lock (_interconnectGate)
+                        {
+                            var cutoff = DateTimeOffset.Now.AddMinutes(-30);
+                            activeIps = _onlinePhones.Where(x => x.Value.LastSeen >= cutoff).Select(x => x.Key).ToList();
+                        }
                         if (activeIps.Count > 0 && !activeIps.Contains(manualHost, StringComparer.OrdinalIgnoreCase))
                         {
                             P2pHostMismatchBar.Message = $"当前手动填入了 {manualHost}，但在线手机 IP 为 {string.Join(" / ", activeIps)}，可能导致 P2P 超时并增加误锁风险。";

@@ -203,20 +203,33 @@ extern "C" __declspec(dllexport) UINT __stdcall ConfigureServiceRecovery(MSIHAND
                 L"advfirewall firewall add rule name=\"SynoConnect Inbound\" dir=in action=allow protocol=TCP localport=47822,47823,47824,47825 profile=any",
                 L"advfirewall firewall delete rule name=\"SynoConnect Inbound UDP\"",
                 L"advfirewall firewall add rule name=\"SynoConnect Inbound UDP\" dir=in action=allow protocol=UDP localport=47822,47824 profile=any",
+                L"advfirewall firewall delete rule name=\"SynoConnect LocalSend TCP\"",
+                L"advfirewall firewall add rule name=\"SynoConnect LocalSend TCP\" dir=in action=allow protocol=TCP localport=53317 remoteip=localsubnet profile=private,domain",
+                L"advfirewall firewall delete rule name=\"SynoConnect LocalSend UDP\"",
+                L"advfirewall firewall add rule name=\"SynoConnect LocalSend UDP\" dir=in action=allow protocol=UDP localport=53317 remoteip=localsubnet profile=private,domain",
             };
-            for (const wchar_t* cmd : cmds)
+            for (int i = 0; i < _countof(cmds); ++i)
             {
                 SHELLEXECUTEINFOW sei{};
                 sei.cbSize = sizeof(sei);
                 sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
                 sei.lpVerb = L"open";
                 sei.lpFile = netshPath;
-                sei.lpParameters = cmd;
+                sei.lpParameters = cmds[i];
                 sei.nShow = SW_HIDE;
+                DWORD exitCode = ERROR_GEN_FAILURE;
                 if (ShellExecuteExW(&sei) && sei.hProcess)
                 {
-                    WaitForSingleObject(sei.hProcess, 5000);
+                    if (WaitForSingleObject(sei.hProcess, 5000) == WAIT_OBJECT_0)
+                        GetExitCodeProcess(sei.hProcess, &exitCode);
                     CloseHandle(sei.hProcess);
+                }
+                if (wcsstr(cmds[i], L" add rule ") && exitCode != ERROR_SUCCESS)
+                {
+                    PMSIHANDLE record = MsiCreateRecord(1);
+                    MsiRecordSetStringW(record, 0, L"SynoConnect: firewall rule creation failed (exit [1]).");
+                    MsiRecordSetInteger(record, 1, static_cast<int>(exitCode));
+                    MsiProcessMessage(hInstall, INSTALLMESSAGE_WARNING, record);
                 }
             }
         }
@@ -273,6 +286,8 @@ extern "C" __declspec(dllexport) UINT __stdcall CleanupMachineRegistrations(MSIH
             const wchar_t* fwCmds[] = {
                 L"advfirewall firewall delete rule name=\"SynoConnect Inbound\"",
                 L"advfirewall firewall delete rule name=\"SynoConnect Inbound UDP\"",
+                L"advfirewall firewall delete rule name=\"SynoConnect LocalSend TCP\"",
+                L"advfirewall firewall delete rule name=\"SynoConnect LocalSend UDP\"",
             };
             for (const wchar_t* cmd : fwCmds)
             {

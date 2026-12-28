@@ -1,6 +1,7 @@
 package com.btproximity
 
 import android.content.Context
+import com.btproximity.KeyVault.manualPcIp
 import com.btproximity.KeyVault.lastSeenPcClipboardSeq
 import java.io.EOFException
 import java.io.InputStream
@@ -119,7 +120,7 @@ object ClipboardSyncClient {
         if (first.ok && initialHost.isNotBlank()) {
             KeyVault.recordAuthenticatedPcIp(context, initialHost)
         }
-        if (!first.ok && first.message != null &&
+        if (context.manualPcIp == null && !first.ok && first.message != null &&
             (first.message.contains("超时") || first.message.contains("失败") || first.message.contains("未发现"))
         ) {
             val discovered = KeyVault.discoverPcIpThrottled(context)
@@ -277,6 +278,7 @@ object ClipboardSyncClient {
     )
 
     private val syncApplyLock = Any()
+    private val lateApplyExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val nextApplyOpId = java.util.concurrent.atomic.AtomicLong(0L)
     private val latestApplyOpId = java.util.concurrent.atomic.AtomicLong(0L)
     private val applyOps = LinkedHashMap<Long, RemoteApplyOpState>()
@@ -344,15 +346,20 @@ object ClipboardSyncClient {
             )
         }
         val activeOp = inFlightApplyOp
-        if (activeOp != null && activeOp.status == ApplyRemoteStatus.PENDING &&
-            activeOp.pcSeq == res.pcSeq && activeOp.remoteText == res.remoteText
-        ) {
-            return@synchronized SyncAndApplyResult(
-                syncResult = res.copy(pending = true, message = "正在写入手机剪贴板，结果待确认"),
-                appliedRemote = false,
-                applyPending = true,
-                applyOpId = activeOp.opId,
-            )
+        if (activeOp != null && activeOp.pcSeq == res.pcSeq && activeOp.remoteText == res.remoteText &&
+            latestApplyOpId.get() == activeOp.opId) {
+            when (activeOp.status) {
+                ApplyRemoteStatus.APPLIED -> {
+                    appCtx.lastSeenPcClipboardSeq = res.pcSeq
+                    return@synchronized SyncAndApplyResult(res, appliedRemote = true, applyOpId = activeOp.opId)
+                }
+                ApplyRemoteStatus.PENDING -> return@synchronized SyncAndApplyResult(
+                    syncResult = res.copy(pending = true, message = "正在写入手机剪贴板，结果待确认"),
+                    applyPending = true,
+                    applyOpId = activeOp.opId,
+                )
+                ApplyRemoteStatus.FAILED -> Unit
+            }
         }
         val (status, opId) = applyRemoteTextWithStatus(
             context = appCtx,
@@ -454,20 +461,22 @@ object ClipboardSyncClient {
             } catch (_: Exception) {
             } finally {
                 opState.status = if (writeOk) ApplyRemoteStatus.APPLIED else ApplyRemoteStatus.FAILED
-                if (inFlightApplyOp?.opId == opId) {
-                    inFlightApplyOp = null
-                }
                 latch.countDown()
                 if (returnedAsPending.get()) {
-                    synchronized(syncApplyLock) {
-                        if (writeOk && pcSeq > 0L && latestApplyOpId.get() == opId &&
-                            !isRemoteSeqStale(pcSeq, appCtx.lastSeenPcClipboardSeq)
-                        ) {
-                            appCtx.lastSeenPcClipboardSeq = pcSeq
+                    lateApplyExecutor.execute {
+                        synchronized(syncApplyLock) {
+                            if (inFlightApplyOp?.opId == opId) inFlightApplyOp = null
+                            if (writeOk && pcSeq > 0L && latestApplyOpId.get() == opId &&
+                                !isRemoteSeqStale(pcSeq, appCtx.lastSeenPcClipboardSeq)
+                            ) {
+                                appCtx.lastSeenPcClipboardSeq = pcSeq
+                            }
                         }
-                    }
-                    if (latestApplyOpId.get() == opId) {
-                        onLateWriteFinished?.invoke(writeOk, remoteText)
+                        if (onLateWriteFinished != null) {
+                            mainHandler.post {
+                                if (latestApplyOpId.get() == opId) onLateWriteFinished(writeOk, remoteText)
+                            }
+                        }
                     }
                 }
             }

@@ -139,6 +139,36 @@ public class IpSyncAndPcDiscoveryTests
     }
 
     [Fact]
+    public async Task RemoteControlHost_RetriesUdpBindingWithoutRestartingTcp()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var udpBlocker = new UdpClient(AddressFamily.InterNetwork);
+        udpBlocker.ExclusiveAddressUse = true;
+        udpBlocker.Client.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var port = ((IPEndPoint)udpBlocker.Client.LocalEndPoint!).Port;
+        var key = RandomNumberGenerator.GetBytes(ChallengeProtocol.KeyLen);
+        var pcId = RandomNumberGenerator.GetBytes(ChallengeProtocol.PcIdLen);
+        using var host = new RemoteControlHost(IPAddress.Loopback, port, key, pcId,
+            _ => new RemoteStatusSnapshot("Present", false, "ble", -50, 0, true, null));
+
+        host.Start();
+        Assert.NotNull(host.DiscoveryError);
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, port, ct);
+
+        udpBlocker.Close();
+        host.Start();
+        Assert.Null(host.DiscoveryError);
+        using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var nonce = RandomNumberGenerator.GetBytes(P2pDiscovery.NonceLen);
+        var request = P2pDiscovery.BuildPcRequest(key, pcId, nonce, DateTimeOffset.UtcNow);
+        await udp.SendAsync(request, new IPEndPoint(IPAddress.Loopback, port), ct);
+        var reply = await udp.ReceiveAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.True(P2pDiscovery.TryParsePcResponse(reply.Buffer, key, pcId, nonce, out var replyPort));
+        Assert.Equal((ushort)port, replyPort);
+    }
+
+    [Fact]
     public void IpSyncProtocol_UnbindNotice_RoundTripsAndTruncatesLongName()
     {
         var pcId = RandomNumberGenerator.GetBytes(ChallengeProtocol.PcIdLen);

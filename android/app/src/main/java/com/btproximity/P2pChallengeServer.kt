@@ -208,8 +208,10 @@ class P2pChallengeServer(
                         candidate.receiveBufferSize = DISCOVERY_RECV_BUF_BYTES
                         candidate.bind(InetSocketAddress(actualPort))
                         candidate
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
                         closeQuietly(candidate)
+                        java.util.logging.Logger.getLogger(P2pChallengeServer::class.java.name)
+                            .warning("UDP discovery bind failed on port $actualPort: ${e.javaClass.simpleName}: ${e.message}")
                         null
                     }
                 }

@@ -61,6 +61,9 @@ public sealed class LocalSendFileMetaDto
 
     [JsonPropertyName("fileType")]
     public string? FileType { get; set; }
+
+    [JsonPropertyName("sha256")]
+    public string? Sha256 { get; set; }
 }
 
 public sealed record LocalSendPrepareUploadResponse(
@@ -90,6 +93,8 @@ public sealed class LocalSendReceiverServer : IDisposable
     {
         public string SessionId { get; }
         public string PeerAlias { get; }
+        public string? PrepareKey { get; init; }
+        public IPAddress? PeerAddress { get; init; }
         public ConcurrentDictionary<string, UploadFileEntry> Files { get; } = new();
         public long CreatedTickMs { get; } = Environment.TickCount64;
 
@@ -105,6 +110,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         public string FileId { get; init; } = "";
         public string FileName { get; init; } = "";
         public long ExpectedSize { get; init; }
+        public string? ExpectedSha256 { get; init; }
         public string Token { get; init; } = "";
         public string? PartPath { get; set; }
         public int State; // 0=pending, 1=uploading, 2=done, 3=canceled
@@ -206,11 +212,12 @@ public sealed class LocalSendReceiverServer : IDisposable
 
     void StartMulticastLocked(CancellationToken ct)
     {
+        UdpClient? udp = null;
         try
         {
-            var udp = new UdpClient();
+            udp = new UdpClient();
             udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            udp.Client.Bind(new IPEndPoint(IPAddress.Any, Port));
+            udp.Client.Bind(new IPEndPoint(IPAddress.Any, LocalSendConstants.DefaultPort));
             udp.JoinMulticastGroup(IPAddress.Parse(LocalSendConstants.MulticastIp));
             if (OperatingSystem.IsWindows())
             {
@@ -224,8 +231,8 @@ public sealed class LocalSendReceiverServer : IDisposable
         catch (Exception e)
         {
             // UDP 组播被占用时仍保留 HTTP 接收能力
-            _onLog?.Invoke($"LocalSend UDP 组播({LocalSendConstants.MulticastIp}:{Port})未启用: {e.Message}");
-            try { _udp?.Dispose(); } catch { }
+            _onLog?.Invoke($"LocalSend UDP 组播({LocalSendConstants.MulticastIp}:{LocalSendConstants.DefaultPort})未启用: {e.Message}");
+            try { udp?.Dispose(); } catch { }
             _udp = null;
         }
     }
@@ -254,7 +261,7 @@ public sealed class LocalSendReceiverServer : IDisposable
 
     async Task UdpAnnounceLoopAsync(UdpClient udp, CancellationToken ct)
     {
-        var ep = new IPEndPoint(IPAddress.Parse(LocalSendConstants.MulticastIp), Port);
+        var ep = new IPEndPoint(IPAddress.Parse(LocalSendConstants.MulticastIp), LocalSendConstants.DefaultPort);
         var pkt = BuildAnnouncementBytes(announce: true);
         while (!ct.IsCancellationRequested)
         {
@@ -275,7 +282,7 @@ public sealed class LocalSendReceiverServer : IDisposable
 
     async Task UdpReceiveLoopAsync(UdpClient udp, CancellationToken ct)
     {
-        var multicastEp = new IPEndPoint(IPAddress.Parse(LocalSendConstants.MulticastIp), Port);
+        var multicastEp = new IPEndPoint(IPAddress.Parse(LocalSendConstants.MulticastIp), LocalSendConstants.DefaultPort);
         while (!ct.IsCancellationRequested)
         {
             try
@@ -387,6 +394,7 @@ public sealed class LocalSendReceiverServer : IDisposable
                 }
 
                 var method = reqParts[0].ToUpperInvariant();
+                var peerAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 var rawTarget = reqParts[1];
                 var qIdx = rawTarget.IndexOf('?');
                 var path = qIdx >= 0 ? rawTarget[..qIdx] : rawTarget;
@@ -421,16 +429,18 @@ public sealed class LocalSendReceiverServer : IDisposable
                         break;
 
                     case ("POST", "/api/localsend/v2/prepare-upload"):
-                        await HandlePrepareUploadAsync(stream, headers, ct).ConfigureAwait(false);
+                        await HandlePrepareUploadAsync(stream, headers, peerAddress, ct).ConfigureAwait(false);
                         break;
 
                     case ("POST", "/api/localsend/v2/upload"):
-                        await HandleUploadAsync(stream, headers, query, ct).ConfigureAwait(false);
+                        await HandleUploadAsync(stream, headers, query, peerAddress, ct).ConfigureAwait(false);
                         break;
 
                     case ("POST", "/api/localsend/v2/cancel"):
                         await DrainSmallBodyAsync(stream, headers, ct).ConfigureAwait(false);
-                        if (query.TryGetValue("sessionId", out var cancelSid))
+                        if (query.TryGetValue("sessionId", out var cancelSid) &&
+                            _sessions.TryGetValue(cancelSid, out var cancelSession) &&
+                            Equals(cancelSession.PeerAddress, peerAddress))
                             CancelSession(cancelSid);
                         await WriteJsonResponseAsync(stream, 200, "OK", new { ok = true }, ct).ConfigureAwait(false);
                         break;
@@ -449,7 +459,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
     }
 
-    async Task HandlePrepareUploadAsync(NetworkStream stream, Dictionary<string, string> headers, CancellationToken ct)
+    async Task HandlePrepareUploadAsync(NetworkStream stream, Dictionary<string, string> headers, IPAddress? peerAddress, CancellationToken ct)
     {
         var bodyBytes = await ReadSmallBodyAsync(stream, headers, 512 * 1024, ct).ConfigureAwait(false);
         if (bodyBytes is null)
@@ -481,12 +491,29 @@ public sealed class LocalSendReceiverServer : IDisposable
         long totalSize = 0;
         foreach (var kv in req.Files)
         {
-            if (kv.Value.Size < 0 || kv.Value.Size > LocalSendConstants.MaxFileBytes)
+            if (kv.Value is null || kv.Value.Size < 0 || kv.Value.Size > LocalSendConstants.MaxFileBytes)
             {
                 await WriteJsonResponseAsync(stream, 403, "Forbidden", new { error = "file too large" }, ct).ConfigureAwait(false);
                 return;
             }
             totalSize += kv.Value.Size;
+        }
+
+        var fingerprint = req.Info?.Fingerprint;
+        var prepareKey = peerAddress is not null && !string.IsNullOrWhiteSpace(fingerprint)
+            ? JsonSerializer.Serialize(new
+            {
+                peerAddress = peerAddress.ToString(),
+                fingerprint,
+                files = req.Files.OrderBy(x => x.Key, StringComparer.Ordinal)
+                    .Select(x => new { x.Key, x.Value.Id, x.Value.FileName, x.Value.Size, x.Value.Sha256 })
+            })
+            : null;
+        var prior = FindRecentPrepare(prepareKey);
+        if (prior is not null)
+        {
+            await WritePrepareResponseAsync(stream, prior, ct).ConfigureAwait(false);
+            return;
         }
 
         if (_onPrepareUpload is not null)
@@ -504,8 +531,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
 
         var sessionId = Guid.NewGuid().ToString("N")[..16];
-        var session = new UploadSession(sessionId, peerAlias);
-        var tokens = new Dictionary<string, string>();
+        var session = new UploadSession(sessionId, peerAlias) { PrepareKey = prepareKey, PeerAddress = peerAddress };
         foreach (var kv in req.Files)
         {
             var fileId = string.IsNullOrWhiteSpace(kv.Key) ? (kv.Value.Id ?? Guid.NewGuid().ToString("N")[..8]) : kv.Key;
@@ -516,25 +542,41 @@ public sealed class LocalSendReceiverServer : IDisposable
                 FileId = fileId,
                 FileName = safeName,
                 ExpectedSize = kv.Value.Size,
+                ExpectedSha256 = kv.Value.Sha256,
                 Token = token
             };
-            tokens[fileId] = token;
         }
 
-        _sessions[sessionId] = session;
-        await WriteJsonResponseAsync(stream, 200, "OK", new LocalSendPrepareUploadResponse(sessionId, tokens), ct).ConfigureAwait(false);
+        lock (_gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            prior = FindRecentPrepare(prepareKey);
+            if (prior is null) _sessions[sessionId] = session;
+        }
+        await WritePrepareResponseAsync(stream, prior ?? session, ct).ConfigureAwait(false);
     }
+
+    UploadSession? FindRecentPrepare(string? key) =>
+        key is null ? null : _sessions.Values.FirstOrDefault(session =>
+            session.PrepareKey == key && Environment.TickCount64 - session.CreatedTickMs <= 60_000 &&
+            session.Files.Values.All(file => Volatile.Read(ref file.State) != 3));
+
+    static Task WritePrepareResponseAsync(NetworkStream stream, UploadSession session, CancellationToken ct) =>
+        WriteJsonResponseAsync(stream, 200, "OK", new LocalSendPrepareUploadResponse(
+            session.SessionId, session.Files.ToDictionary(x => x.Key, x => x.Value.Token)), ct);
 
     async Task HandleUploadAsync(
         NetworkStream stream,
         Dictionary<string, string> headers,
         Dictionary<string, string> query,
+        IPAddress? peerAddress,
         CancellationToken ct)
     {
         if (!query.TryGetValue("sessionId", out var sessionId) ||
             !query.TryGetValue("fileId", out var fileId) ||
             !query.TryGetValue("token", out var token) ||
             !_sessions.TryGetValue(sessionId, out var session) ||
+            !Equals(session.PeerAddress, peerAddress) ||
             !session.Files.TryGetValue(fileId, out var entry) ||
             !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(entry.Token), Encoding.UTF8.GetBytes(token)))
         {
@@ -542,7 +584,23 @@ public sealed class LocalSendReceiverServer : IDisposable
             return;
         }
 
-        if (Interlocked.CompareExchange(ref entry.State, 1, 0) != 0)
+        var previousState = Interlocked.CompareExchange(ref entry.State, 1, 0);
+        if (previousState == 2)
+        {
+            if (headers.TryGetValue("Transfer-Encoding", out var retryEncoding) &&
+                retryEncoding.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+            {
+                await StreamChunkedBodyToStreamAsync(stream, Stream.Null, LocalSendConstants.MaxFileBytes, ct).ConfigureAwait(false);
+            }
+            else if (headers.TryGetValue("Content-Length", out var retryLength) &&
+                     long.TryParse(retryLength, out var length) && length >= 0 && length <= LocalSendConstants.MaxFileBytes)
+            {
+                await StreamFixedBodyToStreamAsync(stream, Stream.Null, length, null, ct).ConfigureAwait(false);
+            }
+            await WriteJsonResponseAsync(stream, 200, "OK", new { ok = true }, ct).ConfigureAwait(false);
+            return;
+        }
+        if (previousState != 0)
         {
             await WriteJsonResponseAsync(stream, 409, "Conflict", new { error = "duplicate upload" }, ct).ConfigureAwait(false);
             return;
@@ -569,7 +627,7 @@ public sealed class LocalSendReceiverServer : IDisposable
                     contentLen >= 0 &&
                     contentLen <= LocalSendConstants.MaxFileBytes)
                 {
-                    bytesWritten = await StreamFixedBodyToFileAsync(stream, fs, contentLen, _onProgress, uploadCts.Token).ConfigureAwait(false);
+                    bytesWritten = await StreamFixedBodyToStreamAsync(stream, fs, contentLen, _onProgress, uploadCts.Token).ConfigureAwait(false);
                 }
                 else
                 {
@@ -581,6 +639,21 @@ public sealed class LocalSendReceiverServer : IDisposable
             if (entry.ExpectedSize >= 0 && bytesWritten != entry.ExpectedSize)
             {
                 throw new InvalidDataException($"Size mismatch: expected {entry.ExpectedSize}, got {bytesWritten}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(entry.ExpectedSha256))
+            {
+                await using var received = File.OpenRead(partPath);
+                var hash = await SHA256.HashDataAsync(received, uploadCts.Token).ConfigureAwait(false);
+                if (!string.Equals(Convert.ToHexString(hash), entry.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    received.Close();
+                    TryDeleteFile(partPath);
+                    entry.PartPath = null;
+                    Volatile.Write(ref entry.State, 3);
+                    await WriteJsonResponseAsync(stream, 422, "Unprocessable Content", new { error = "checksum mismatch" }, ct).ConfigureAwait(false);
+                    return;
+                }
             }
 
             if (Volatile.Read(ref entry.State) == 3 || ct.IsCancellationRequested || uploadCts.IsCancellationRequested)
@@ -599,6 +672,11 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
         catch (Exception e)
         {
+            if (Volatile.Read(ref entry.State) == 2)
+            {
+                _onLog?.Invoke($"LocalSend 文件已保存，但发送确认失败({entry.FileName}): {e.Message}");
+                return;
+            }
             TryDeleteFile(partPath);
             entry.PartPath = null;
             Volatile.Write(ref entry.State, 3);
@@ -668,7 +746,8 @@ public sealed class LocalSendReceiverServer : IDisposable
         var now = Environment.TickCount64;
         foreach (var kv in _sessions)
         {
-            if (now - kv.Value.CreatedTickMs > 30 * 60 * 1000L)
+            if (now - kv.Value.CreatedTickMs > 30 * 60 * 1000L &&
+                !kv.Value.Files.Values.Any(entry => Volatile.Read(ref entry.State) == 1))
                 CancelSession(kv.Key);
         }
     }
@@ -745,7 +824,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         _ = await ReadSmallBodyAsync(stream, headers, 64 * 1024, ct).ConfigureAwait(false);
     }
 
-    static async Task<long> StreamFixedBodyToFileAsync(NetworkStream stream, FileStream fs, long contentLen, Action<long, long>? onProgress, CancellationToken ct)
+    static async Task<long> StreamFixedBodyToStreamAsync(NetworkStream stream, Stream destination, long contentLen, Action<long, long>? onProgress, CancellationToken ct)
     {
         var buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
         long remaining = contentLen;
@@ -758,7 +837,7 @@ public sealed class LocalSendReceiverServer : IDisposable
                 int toRead = (int)Math.Min(buf.Length, remaining);
                 int n = await stream.ReadAsync(buf.AsMemory(0, toRead), ct).ConfigureAwait(false);
                 if (n == 0) throw new EndOfStreamException("上传连接提前断开");
-                await fs.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
+                await destination.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
                 remaining -= n;
                 total += n;
                 var now = Environment.TickCount64;

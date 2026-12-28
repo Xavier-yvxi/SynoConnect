@@ -1,13 +1,19 @@
 ﻿param(
     [switch]$BundleApk,
-    [switch]$AllowPrebuiltCp
+    [switch]$AllowPrebuiltCp,
+    [string]$ApkPath,
+    [string]$OutputDir
 )
 
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-$stage = Join-Path $env:TEMP "btp_msi_stage"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+if (-not $OutputDir) { $OutputDir = $root }
+New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
+$OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
+$stageTempRoot = (Resolve-Path -LiteralPath $env:TEMP).Path
+$stage = Join-Path $stageTempRoot ("btp_msi_stage_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $stage | Out-Null
 New-Item -ItemType Directory -Path "$stage\app", "$stage\cp" | Out-Null
 
 $commonPubArgs = @(
@@ -117,28 +123,31 @@ if (Test-Path "C:\Program Files\BtProximity\使用说明.md") {
     Copy-Item "$root\docs\xiaomi-keepalive.md" "$stage\使用说明.md" -Force
 }
 
-$anyApk = Get-ChildItem $root -Filter "SynoConnect-*.apk" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$anyApk = if ($ApkPath) { Get-Item -LiteralPath $ApkPath } else {
+    Get-ChildItem $root -Filter "SynoConnect-*.apk" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
+if ($BundleApk -and -not $anyApk) { throw "No Android APK found to bundle." }
 if ($anyApk) {
     $ver = $anyApk.BaseName -replace '^SynoConnect-', ''
     $verCode = $null
     $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk" } else { "" }
-    $aapt2 = Get-ChildItem "$sdkRoot\build-tools\*\aapt2.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+    $adb = Get-Command adb.exe -ErrorAction SilentlyContinue
+    $adbSdk = if ($adb -and (Split-Path (Split-Path $adb.Source) -Leaf) -eq "platform-tools") {
+        Split-Path (Split-Path $adb.Source)
+    }
+    $sdkCandidates = @($sdkRoot, $adbSdk) | Where-Object { $_ }
+    $aapt2 = $sdkCandidates | ForEach-Object {
+        Get-ChildItem (Join-Path $_ "build-tools\*\aapt2.exe") -ErrorAction SilentlyContinue
+    } | Sort-Object FullName -Descending | Select-Object -First 1
     if ($aapt2) {
         $badging = & $aapt2.FullName dump badging $anyApk.FullName 2>$null | Select-Object -First 1
         if ($badging -match "versionCode='(\d+)'") { $verCode = [int]$Matches[1] }
         if ($badging -match "versionName='([^']+)'") { $ver = $Matches[1] }
     }
-    if (-not $verCode) {
-        $gradlePath = Join-Path $root "android\app\build.gradle.kts"
-        if (Test-Path $gradlePath) {
-            $gradleText = Get-Content $gradlePath -Raw
-            if ($gradleText -match 'versionCode\s*=\s*(\d+)') { $verCode = [int]$Matches[1] }
-        }
-    }
     if (-not $verCode) { throw "Cannot determine versionCode for $($anyApk.Name)" }
     $apkSha256 = (Get-FileHash $anyApk.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $releaseManifestJson = '{"versionCode":' + $verCode + ',"versionName":"' + $ver + '","apkFile":"' + $anyApk.Name + '","sha256":"' + $apkSha256 + '"}'
-    [System.IO.File]::WriteAllText("$root\android-update.json", $releaseManifestJson, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText("$OutputDir\android-update.json", $releaseManifestJson, [System.Text.UTF8Encoding]::new($false))
     Write-Host "  Generated release android-update.json: $releaseManifestJson"
     if ($BundleApk) {
         New-Item -ItemType Directory -Force -Path "$stage\app\apk" | Out-Null
@@ -156,9 +165,10 @@ cmd /c "`"$vcvars`" && cl /nologo /utf-8 /LD /MT /O2 /EHsc /DUNICODE /D_UNICODE 
 if ($LASTEXITCODE -ne 0) { throw "cl InstallerAction.cpp failed" }
 
 Write-Host "5/5 Building single-language MSIs (zh-CN & en-US)..."
-$productCode = "{" + ([guid]::NewGuid().ToString().ToUpper()) + "}"
-$msiZh = "$root\SynoConnect-0.6.99-zh-CN.msi"
-$msiEn = "$root\SynoConnect-0.6.99-en-US.msi"
+$productCodeZh = "{" + ([guid]::NewGuid().ToString().ToUpper()) + "}"
+$productCodeEn = "{" + ([guid]::NewGuid().ToString().ToUpper()) + "}"
+$msiZh = Join-Path $OutputDir "SynoConnect-0.6.99-zh-CN.msi"
+$msiEn = Join-Path $OutputDir "SynoConnect-0.6.99-en-US.msi"
 
 wix build "$root\src\Installer\BtProximity.wxs" `
     -arch x64 `
@@ -168,7 +178,7 @@ wix build "$root\src\Installer\BtProximity.wxs" `
     -ext WixToolset.UI.wixext `
     -d "StageDir=$stage" `
     -d "InstallerDir=$root\src\Installer" `
-    -d "ProductCode=$productCode" `
+    -d "ProductCode=$productCodeZh" `
     -d "LangId=2052" `
     -d "Codepage=936" `
     -d "AppLang=zh-CN" `
@@ -183,16 +193,18 @@ wix build "$root\src\Installer\BtProximity.wxs" `
     -ext WixToolset.UI.wixext `
     -d "StageDir=$stage" `
     -d "InstallerDir=$root\src\Installer" `
-    -d "ProductCode=$productCode" `
+    -d "ProductCode=$productCodeEn" `
     -d "LangId=1033" `
     -d "Codepage=1252" `
     -d "AppLang=en-US" `
     -o $msiEn
 if ($LASTEXITCODE -ne 0) { throw "wix build en-US failed" }
 
-Remove-Item "$root\SynoConnect-*.wixpdb" -Force -ErrorAction SilentlyContinue
-Remove-Item "$root\SynoConnect-Setup-0.6.97.exe" -Force -ErrorAction SilentlyContinue
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue }
+$resolvedStage = (Resolve-Path -LiteralPath $stage).Path
+if ((Split-Path -Parent $resolvedStage) -eq $stageTempRoot -and
+    (Split-Path -Leaf $resolvedStage) -match '^btp_msi_stage_[0-9a-f]{32}$') {
+    Remove-Item -LiteralPath $resolvedStage -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 $fiZh = Get-Item $msiZh
 $fiEn = Get-Item $msiEn

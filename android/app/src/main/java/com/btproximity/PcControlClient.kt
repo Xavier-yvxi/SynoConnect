@@ -1,6 +1,7 @@
 package com.btproximity
 
 import android.content.Context
+import com.btproximity.KeyVault.manualPcIp
 import java.io.EOFException
 import java.io.InputStream
 import java.net.InetSocketAddress
@@ -249,7 +250,7 @@ object PcControlClient {
             ProximityService.updatePcLockState(first.locked)
             return first
         }
-        if (first.message != null &&
+        if (appCtx.manualPcIp == null && command == RemoteCommand.STATUS && first.message != null &&
             (first.message.contains("超时") || first.message.contains("连接") || first.message.contains("未配置"))
         ) {
             val discovered = KeyVault.discoverPcIpThrottled(appCtx)
@@ -264,11 +265,14 @@ object PcControlClient {
                 if (retried.ok) {
                     ProximityService.updatePcLockState(retried.locked)
                 }
-                return retried
+                return retried.withTarget(discovered, port)
             }
         }
-        return first
+        return first.withTarget(resolvedHost, port)
     }
+
+    private fun RemoteStatusSnapshot.withTarget(host: String, port: Int): RemoteStatusSnapshot =
+        if (ok || host.isBlank()) this else copy(message = "${message ?: "遥控失败"}（目标 $host:$port）")
 
     /** 纯 Kotlin 双向认证协议执行核心（支持 JVM 单测注入 auth）。 */
     fun execute(

@@ -743,7 +743,14 @@ public sealed class ProximityWorker : BackgroundService
             }
 
             if (_host is not null && _port == port && mtime == _pairingMtimeUtc)
+            {
+                if (_host.DiscoveryError is not null && Environment.TickCount64 >= _nextRetryTickMs)
+                {
+                    _host.Start();
+                    ReportDiscoveryStatus(_host, port);
+                }
                 return;
+            }
 
             var nowTick = Environment.TickCount64;
             if (_host is null && _port == port && mtime == _pairingMtimeUtc && nowTick < _nextRetryTickMs)
@@ -751,6 +758,9 @@ public sealed class ProximityWorker : BackgroundService
 
             if (!_store.TryLoad(out var pcId, out var key))
             {
+                const string error = "远程遥控服务未启动：无法读取或解密 pairing.bin";
+                if (_lastError != error) FileLog.Write(error);
+                _lastError = error;
                 StopHost();
                 _pairingMtimeUtc = mtime;
                 _port = port;
@@ -772,6 +782,7 @@ public sealed class ProximityWorker : BackgroundService
                 _nextRetryTickMs = 0;
                 _lastError = null;
                 FileLog.Write($"远程遥控服务已启动: tcp/{port}");
+                ReportDiscoveryStatus(_host, port);
             }
             catch (Exception e)
             {
@@ -790,6 +801,22 @@ public sealed class ProximityWorker : BackgroundService
             {
                 CryptographicOperations.ZeroMemory(key);
             }
+        }
+
+        void ReportDiscoveryStatus(RemoteControlHost host, int port)
+        {
+            var error = host.DiscoveryError;
+            if (error is null)
+            {
+                FileLog.Write($"电脑自动发现已启动: udp/{port}");
+                _nextRetryTickMs = 0;
+            }
+            else
+            {
+                if (_lastError != error) FileLog.Write($"电脑自动发现启动失败(udp/{port}): {error}");
+                _nextRetryTickMs = Environment.TickCount64 + RetryIntervalMs;
+            }
+            _lastError = error;
         }
 
         void StopHost()
