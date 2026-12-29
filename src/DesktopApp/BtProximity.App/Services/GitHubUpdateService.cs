@@ -19,16 +19,15 @@ public sealed record GitHubUpdateInfo(
     string? DownloadUrl,
     string? ExpectedSha256,
     string? HtmlUrl,
-    string? Error);
+    string? Error, bool Preview = false);
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.7.02.1";
+    public const string CurrentVersion = "0.7.02.2";
+    public const string DisplayVersion = "0.7.02 Beta 2";
     public const bool IsCurrentPreRelease = true;
-    const string GitHubLatestReleaseApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest";
-    const string GitHubReleasesApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases?per_page=10";
-    const string GiteeLatestReleaseApi = "https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases/latest";
-    const string GiteeReleasesApi = "https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases?page=1&per_page=10&direction=desc";
+    const string GitHubReleasesApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases?per_page=100";
+    const string GiteeReleasesApi = "https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases?page=1&per_page=100&direction=desc";
     const string GitHubDownloadPrefix = "https://github.com/Xavier-yvxi/SynoConnect/releases/download/";
     const string GiteeDownloadPrefix = "https://gitee.com/yzsnp/SynoConnect/releases/download/";
 
@@ -63,20 +62,40 @@ public static class GitHubUpdateService
     }
 
     public static Task<GitHubUpdateInfo> CheckForUpdateAsync(CancellationToken ct = default) =>
-        CheckForUpdateAsync(includeBeta: false, ct);
+        CheckForUpdateAsync(includeBeta: IsCurrentPreRelease, ct);
 
     public static async Task<GitHubUpdateInfo> CheckForUpdateAsync(bool includeBeta, CancellationToken ct = default)
     {
-        var preferGitee = IsChinaEnvironment();
-        var primary = preferGitee
-            ? await CheckGiteeAsync(includeBeta, ct).ConfigureAwait(false)
-            : await CheckGitHubAsync(includeBeta, ct).ConfigureAwait(false);
-        if (primary.Ok && primary.HasUpdate) return primary;
+        var gh = CheckGitHubAsync(includeBeta, ct);
+        var cn = CheckGiteeAsync(includeBeta, ct);
+        var results = await Task.WhenAll(IsChinaEnvironment() ? new[] { cn, gh } : new[] { gh, cn }).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        var candidates = results.Where(x => x.Ok && x.HasUpdate)
+            .OrderByDescending(x => ReleaseNotes.Rank(x.LatestVersion, x.Preview)).ToArray();
+        foreach (var x in candidates)
+        {
+            if (IsAllowedDownloadUrl(x.DownloadUrl) && x.ExpectedSha256 is { Length: 64 } sha && sha.All(Uri.IsHexDigit))
+                return x;
+        }
+        if (candidates.Length != 0)
+            return candidates[0] with { Ok = false, HasUpdate = false, Error = "未找到带有效 SHA-256 的安装包" };
+        return results.FirstOrDefault(x => x.Ok) ?? results[0];
+    }
 
-        var secondary = preferGitee
-            ? await CheckGitHubAsync(includeBeta, ct).ConfigureAwait(false)
-            : await CheckGiteeAsync(includeBeta, ct).ConfigureAwait(false);
-        return secondary.Ok && (!primary.Ok || secondary.HasUpdate) ? secondary : primary;
+    static JsonElement SelectRelease(JsonElement root, bool includeBeta)
+    {
+        var releases = root.ValueKind == JsonValueKind.Array ? root.EnumerateArray().ToArray() : new[] { root };
+        return releases.Where(x => x.ValueKind == JsonValueKind.Object &&
+                !(x.TryGetProperty("draft", out var draft) && draft.ValueKind == JsonValueKind.True) &&
+                x.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array &&
+                assets.EnumerateArray().Any(a => a.TryGetProperty("name", out var name) &&
+                    name.GetString() is string file && file.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
+                    file.EndsWith(".msi", StringComparison.OrdinalIgnoreCase)))
+            .Select(x => (Row: x, Rank: ReleaseNotes.Rank(
+                x.TryGetProperty("tag_name", out var tag) ? tag.GetString() : null,
+                x.TryGetProperty("prerelease", out var pre) && pre.ValueKind == JsonValueKind.True)))
+            .Where(x => x.Rank.HasValue && (includeBeta || x.Rank.Value.Stable == 1))
+            .OrderByDescending(x => x.Rank).Select(x => x.Row).First();
     }
 
     static async Task<GitHubUpdateInfo> CheckGiteeAsync(bool includeBeta, CancellationToken ct)
@@ -85,37 +104,14 @@ public static class GitHubUpdateService
         {
             using var giteeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             giteeCts.CancelAfter(TimeSpan.FromSeconds(8));
-            var apiUrl = includeBeta ? GiteeReleasesApi : GiteeLatestReleaseApi;
+            var apiUrl = GiteeReleasesApi;
             using var resp = await Http.GetAsync(apiUrl, giteeCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
                 return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, $"Gitee HTTP {(int)resp.StatusCode}");
 
             var json = await resp.Content.ReadAsStringAsync(giteeCts.Token).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
-            JsonElement root;
-            if (doc.RootElement.ValueKind == JsonValueKind.Array)
-            {
-                JsonElement? picked = null;
-                foreach (var item in doc.RootElement.EnumerateArray())
-                {
-                    if (!includeBeta && item.TryGetProperty("prerelease", out var preEl) && preEl.ValueKind == JsonValueKind.True)
-                        continue;
-                    picked = item;
-                    break;
-                }
-                if (picked is null)
-                    return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "Gitee 暂无匹配发行版");
-                root = picked.Value;
-            }
-            else if (doc.RootElement.ValueKind == JsonValueKind.Object)
-            {
-                root = doc.RootElement;
-            }
-            else
-            {
-                return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "Gitee 暂无正式发行版");
-            }
-
+            var root = SelectRelease(doc.RootElement, includeBeta);
             var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
             var cleanTag = tag.TrimStart('v', 'V');
             if (string.IsNullOrWhiteSpace(cleanTag))
@@ -135,7 +131,7 @@ public static class GitHubUpdateService
                 {
                     var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
                     var url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
-                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url)) continue;
+                    if (string.IsNullOrWhiteSpace(name) || !IsAllowedDownloadUrl(url)) continue;
 
                     if (string.Equals(name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) && IsAllowedDownloadUrl(url))
                     {
@@ -180,7 +176,7 @@ public static class GitHubUpdateService
                 return new GitHubUpdateInfo(false, false, CurrentVersion, cleanTag, null, assetName, null, null, htmlUrl, "Gitee 缺少 SHA-256 校验文件");
             if (hasUpdate && string.IsNullOrWhiteSpace(notes))
                 notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
-            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null);
+            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null, isPre);
         }
         catch (Exception ex)
         {
@@ -192,7 +188,7 @@ public static class GitHubUpdateService
     {
         try
         {
-            var apiUrl = includeBeta ? GitHubReleasesApi : GitHubLatestReleaseApi;
+            var apiUrl = GitHubReleasesApi;
             using var resp = await Http.GetAsync(apiUrl, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
@@ -207,28 +203,7 @@ public static class GitHubUpdateService
 
             var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
-            JsonElement root;
-            if (doc.RootElement.ValueKind == JsonValueKind.Array)
-            {
-                JsonElement? picked = null;
-                foreach (var item in doc.RootElement.EnumerateArray())
-                {
-                    if (item.TryGetProperty("draft", out var drEl) && drEl.ValueKind == JsonValueKind.True)
-                        continue;
-                    if (!includeBeta && item.TryGetProperty("prerelease", out var preEl) && preEl.ValueKind == JsonValueKind.True)
-                        continue;
-                    picked = item;
-                    break;
-                }
-                if (picked is null)
-                    return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "暂无可用发行版");
-                root = picked.Value;
-            }
-            else
-            {
-                root = doc.RootElement;
-            }
-
+            var root = SelectRelease(doc.RootElement, includeBeta);
             var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
             var cleanTag = tag.TrimStart('v', 'V');
             var isPre = root.TryGetProperty("prerelease", out var ghPreEl) && ghPreEl.ValueKind == JsonValueKind.True;
@@ -246,7 +221,7 @@ public static class GitHubUpdateService
                 {
                     var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
                     var url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
-                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url)) continue;
+                    if (string.IsNullOrWhiteSpace(name) || !IsAllowedDownloadUrl(url)) continue;
 
                     int rank = -1;
                     if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
@@ -278,7 +253,7 @@ public static class GitHubUpdateService
             bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion, isPre);
             if (hasUpdate && string.IsNullOrWhiteSpace(notes))
                 notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
-            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null);
+            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null, isPre);
         }
         catch (Exception ex)
         {
@@ -350,7 +325,7 @@ public static class GitHubUpdateService
             catch { }
             if (string.IsNullOrWhiteSpace(expectedSha))
                 return new GitHubUpdateInfo(false, false, CurrentVersion, cleanTag, null, msiName, null, null, loc, "无法获取安装包 SHA-256 校验摘要");
-            bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion);
+            bool hasUpdate = ReleaseNotes.Rank(cleanTag, false) is { Stable: 1 } && IsNewerVersion(cleanTag, CurrentVersion);
             var notes = hasUpdate ? await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false) : null;
             return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, msiName, dlUrl, expectedSha, loc, null);
         }

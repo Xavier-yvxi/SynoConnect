@@ -116,7 +116,10 @@ public sealed record DeviceStatusMeta(
     int BatteryPct,
     bool IsCharging,
     string? WifiSsid = null,
-    string? DeviceName = null);
+    string? DeviceName = null,
+    bool? Bluetooth6Supported = null,
+    bool? WifiAwareSupported = null,
+    string? BluetoothVersion = null);
 
 public sealed record ClipboardImageMeta(
     string? FileName = null,

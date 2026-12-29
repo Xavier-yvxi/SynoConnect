@@ -317,6 +317,7 @@
                                     <ComboBoxItem Content="BLE 挑战应答" Tag="ble" />
                                     <ComboBoxItem Content="Wi-Fi Direct / P2P + BLE 混合" Tag="hybrid" />
                                     <ComboBoxItem Content="仅 Wi-Fi Direct / P2P TCP" Tag="p2p" />
+                                    <ComboBoxItem Content="自动（BLE 在场认证，网络用于通信）" Tag="auto" />
                                     <ComboBoxItem Content="经典蓝牙连接状态" Tag="classic" />
                                 </ComboBox>
 

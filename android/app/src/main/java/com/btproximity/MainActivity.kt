@@ -843,7 +843,7 @@ private object KeystoreWorker {
     fun checkForUpdate(context: Context) {
         val appCtx = context.applicationContext
         if (snapshot.updateBusy) return
-        updateSnapshot { it.copy(updateBusy = true, updateStatusText = "正在检查更新（P2P / GitHub）…") }
+        updateSnapshot { it.copy(updateBusy = true, updateStatusText = "正在检查更新…") }
         runNet {
             val pi = appCtx.packageManager.getPackageInfo(appCtx.packageName, 0)
             val curCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode.toInt() else @Suppress("DEPRECATION") pi.versionCode
@@ -851,7 +851,9 @@ private object KeystoreWorker {
             val host = resolveOrDiscoverHost(appCtx)
             var p2pCandidate: InterconnectClient.AppUpdateCheckResult? = null
             var fallbackP2p: InterconnectClient.AppUpdateCheckResult? = null
-            if (!host.isNullOrBlank()) {
+            val includeBeta = appCtx.getSharedPreferences("updates", 0).getBoolean("beta", true)
+            // Legacy LAN manifests do not carry a trustworthy channel marker.
+            if (includeBeta && !host.isNullOrBlank()) {
                 updateSnapshot { it.copy(updateStatusText = "正在向配对电脑 ($host) 检查更新…") }
                 val p2pRes = InterconnectClient.checkAppUpdate(appCtx, host, curCode, curName)
                 if (p2pRes.ok) {
@@ -862,8 +864,8 @@ private object KeystoreWorker {
                     }
                 }
             }
-            updateSnapshot { it.copy(updateStatusText = "正在从 GitHub Release 检查更新…") }
-            val ghRes = InterconnectClient.checkGitHubAppUpdate(curName, curCode)
+            updateSnapshot { it.copy(updateStatusText = "正在检查 GitHub 和 Gitee 正式版更新…") }
+            val ghRes = InterconnectClient.checkGitHubAppUpdate(curName, curCode, includeBeta = false)
             val useGhOverP2p = ghRes.ok && ghRes.hasUpdate && (
                 p2pCandidate == null ||
                     InterconnectClient.compareVersionNames(ghRes.versionName, p2pCandidate.versionName) > 0 ||
@@ -871,11 +873,11 @@ private object KeystoreWorker {
                         ghRes.versionCode > p2pCandidate.versionCode)
                 )
             val (res, sourceLabel) = when {
-                useGhOverP2p -> ghRes to "来自 GitHub"
+                useGhOverP2p -> ghRes to "来自在线发布渠道"
                 p2pCandidate != null -> p2pCandidate to "来自 $host"
-                ghRes.ok -> ghRes to "来自 GitHub"
+                ghRes.ok -> ghRes to "来自在线发布渠道"
                 fallbackP2p != null -> fallbackP2p to "来自 $host"
-                else -> ghRes to "来自 GitHub"
+                else -> ghRes to "来自在线发布渠道"
             }
             if (!res.ok) {
                 val msg = res.message ?: "检查更新失败"
@@ -915,7 +917,7 @@ private object KeystoreWorker {
         updateSnapshot {
             it.copy(
                 updateBusy = true,
-                updateStatusText = if (fromGitHub) "正在从 GitHub 下载 v${info.versionName}…" else "正在通过 Wi-Fi Direct / P2P 下载 v${info.versionName}…"
+                updateStatusText = if (fromGitHub) "正在从发布渠道下载 v${info.versionName}…" else "正在通过 Wi-Fi Direct / P2P 下载 v${info.versionName}…"
             )
         }
         runNet {
@@ -1313,7 +1315,6 @@ class MainActivity : ComponentActivity() {
                     },
                     onDismissOnboarding = {
                         with(KeyVault) { onboardingCompleted = true }
-                        KeyVault.markPageGuideSeen(this, AppTab.Home.name)
                         uiStore.chrome.updateIfChanged { it.copy(showOnboarding = false) }
                     },
                     onToggleMirror = {
@@ -2089,7 +2090,9 @@ private fun BtProximityApp(
     var activePageGuide by rememberSaveable { mutableStateOf<AppTab?>(null) }
     var showCompleteGuide by rememberSaveable { mutableStateOf(false) }
     val showOnboarding = store.chrome.value.showOnboarding
-    LaunchedEffect(currentTab, showOnboarding, showCompleteGuide) {
+    LaunchedEffect(currentTab, showOnboarding, showCompleteGuide, pagerState.isScrollInProgress) {
+        if (pagerState.isScrollInProgress) return@LaunchedEffect
+        if (activePageGuide != currentTab) activePageGuide = null
         if (!showOnboarding && !showCompleteGuide && activePageGuide == null &&
             !KeyVault.isPageGuideSeen(ctx, currentTab.name)
         ) {
@@ -2260,12 +2263,12 @@ private fun BtProximityApp(
                             onShowCompleteGuide = { showCompleteGuide = true },
                         )
                     }
-                    Spacer(modifier = Modifier.navigationBarsPadding().height(if (guiding) 600.dp else 104.dp))
+                    Spacer(modifier = Modifier.navigationBarsPadding().height(if (guiding) androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp else 104.dp))
                 } }
             }
         }
 
-        FloatingDockBar(
+        if (tourTab == null) FloatingDockBar(
             currentTab = currentTab,
             onSelect = selectTab,
             modifier = Modifier
@@ -4276,7 +4279,25 @@ private fun SettingsScreen(
             ) {
                 Icon(Icons.Rounded.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("SynoConnect 3.31", fontWeight = FontWeight.Medium)
+                    val context = LocalContext.current
+                    val prefs = remember(context) { context.getSharedPreferences("updates", 0) }
+                    var beta by remember { mutableStateOf(prefs.getBoolean("beta", true)) }
+                    Text("SynoConnect " + remember(context) {
+                        context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+                    }, fontWeight = FontWeight.Medium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("接收 Beta 更新", Modifier.weight(1f))
+                        Switch(checked = beta, enabled = !state.updateBusy, onCheckedChange = {
+                            beta = it
+                            prefs.edit().putBoolean("beta", it).apply()
+                        })
+                    }
+                    Text(
+                        if (beta) "接收来自已配对电脑的 Beta 测试包；在线渠道仅检查正式版。"
+                        else "仅检查公开正式版，跳过电脑端测试包。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Text(
                         "更新服务器：配对电脑自动配置（${state.lastPcIp ?: "待发现"}）",
                         fontSize = 12.sp,
@@ -4295,7 +4316,7 @@ private fun SettingsScreen(
             ) {
                 Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(if (state.updateBusy) "正在检查 / 下载…" else "检查更新（P2P / GitHub）")
+                Text(if (state.updateBusy) "正在检查 / 下载…" else "检查更新")
             }
             OutlinedButton(
                 onClick = onShowOnboarding,

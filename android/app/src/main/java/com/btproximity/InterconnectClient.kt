@@ -772,25 +772,45 @@ object InterconnectClient {
         val downloadUrl: String? = null,
     )
 
-    fun checkGitHubAppUpdate(currentName: String, currentCode: Int = 0): AppUpdateCheckResult {
-        val preferGitee = isChinaEnvironment()
-        val primary = if (preferGitee) {
-            checkGiteeAppUpdateInternal(currentName, currentCode)
-        } else {
-            checkGitHubAppUpdateInternal(currentName, currentCode)
+    fun checkGitHubAppUpdate(currentName: String, currentCode: Int = 0, includeBeta: Boolean = false): AppUpdateCheckResult {
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val gh = pool.submit<AppUpdateCheckResult> { checkGitHubAppUpdateInternal(currentName, currentCode, includeBeta) }
+            val cn = pool.submit<AppUpdateCheckResult> { checkGiteeAppUpdateInternal(currentName, currentCode, includeBeta) }
+            val results = if (isChinaEnvironment()) listOf(cn.get(), gh.get()) else listOf(gh.get(), cn.get())
+            val valid = results.filter { it.ok && it.hasUpdate }
+            if (valid.isEmpty()) return results.firstOrNull { it.ok } ?: results.first()
+            return valid.maxBy { it.versionCode }
+        } finally {
+            pool.shutdownNow()
         }
-        if (primary.ok && primary.hasUpdate) return primary
-        val secondary = if (preferGitee) {
-            checkGitHubAppUpdateInternal(currentName, currentCode)
-        } else {
-            checkGiteeAppUpdateInternal(currentName, currentCode)
-        }
-        return if (secondary.ok && (!primary.ok || secondary.hasUpdate)) secondary else primary
     }
 
-    private fun checkGiteeAppUpdateInternal(currentName: String, currentCode: Int = 0): AppUpdateCheckResult {
+    private fun selectRelease(body: String, includeBeta: Boolean): JSONObject {
+        val rows = org.json.JSONArray(body)
+        var best: JSONObject? = null
+        var rank: List<Int>? = null
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            if (row.optBoolean("draft")) continue
+            val order = BetaRelease.rank(row.optString("tag_name"), row.optBoolean("prerelease"), includeBeta) ?: continue
+            val assets = row.optJSONArray("assets") ?: continue
+            if ((0 until assets.length()).none {
+                val asset = assets.optJSONObject(it)
+                asset != null && asset.optString("name").endsWith(".apk", true) &&
+                    isAllowedUpdateUrl(asset.optString("browser_download_url"))
+            }) continue
+            if (rank == null || BetaRelease.newer(order, rank)) {
+                rank = order
+                best = row
+            }
+        }
+        return best ?: error("没有匹配的 Android 发布包")
+    }
+
+    private fun checkGiteeAppUpdateInternal(currentName: String, currentCode: Int, includeBeta: Boolean): AppUpdateCheckResult {
         return try {
-            val conn = (java.net.URL("https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
+            val conn = (java.net.URL("https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases?per_page=100").openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 7000
                 readTimeout = 7000
@@ -801,7 +821,7 @@ object InterconnectClient {
                 return AppUpdateCheckResult(ok = false, message = "Gitee 检查更新失败 (HTTP $code)")
             }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val root = JSONObject(body)
+            val root = selectRelease(body, includeBeta)
             val releaseNotes = root.optString("body", "")
             val assets = root.optJSONArray("assets")
             var apkUrl: String? = null
@@ -843,7 +863,9 @@ object InterconnectClient {
             }
             val parsedCode = manifest?.versionCode ?: extractVersionCodeForApk(releaseNotes, apkName, apkVer)
             val cmp = compareDotVersion(apkVer, currentName)
-            val hasNew = cmp > 0 || (cmp == 0 && parsedCode > currentCode)
+            val hasNew = cmp >= 0 && parsedCode > currentCode
+            if (hasNew && !validUpdateHash(apkSha256))
+                return AppUpdateCheckResult(ok = false, message = "更新包缺少有效 SHA-256")
             AppUpdateCheckResult(
                 ok = true,
                 hasUpdate = hasNew,
@@ -858,9 +880,9 @@ object InterconnectClient {
         }
     }
 
-    private fun checkGitHubAppUpdateInternal(currentName: String, currentCode: Int = 0): AppUpdateCheckResult {
+    private fun checkGitHubAppUpdateInternal(currentName: String, currentCode: Int, includeBeta: Boolean): AppUpdateCheckResult {
         return try {
-            val conn = (java.net.URL("https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
+            val conn = (java.net.URL("https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases?per_page=100").openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8000
                 readTimeout = 8000
@@ -868,14 +890,14 @@ object InterconnectClient {
                 setRequestProperty("Accept", "application/vnd.github+json")
             }
             val code = conn.responseCode
-            if (code == 403 || code == 429) {
+            if (!includeBeta && (code == 403 || code == 429)) {
                 checkGitHubAppUpdateViaWeb(currentName, currentCode)?.let { return it }
             }
             if (code !in 200..299) {
                 return AppUpdateCheckResult(ok = false, message = "GitHub 检查更新失败 (HTTP $code)")
             }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val root = JSONObject(body)
+            val root = selectRelease(body, includeBeta)
             val releaseNotes = root.optString("body", "")
             val assets = root.optJSONArray("assets")
             var apkUrl: String? = null
@@ -905,7 +927,7 @@ object InterconnectClient {
             }
             if (asset != null) {
                 apkName = asset.optString("name")
-                apkUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
+                apkUrl = asset.optString("browser_download_url").takeIf { isAllowedUpdateUrl(it) }
                 apkSize = asset.optLong("size", 0L)
                 apkVer = apkName.removePrefix("SynoConnect-").removeSuffix(".apk")
                 val digest = asset.optString("digest").trim()
@@ -923,7 +945,9 @@ object InterconnectClient {
             }
             val parsedCode = manifest?.versionCode ?: extractVersionCodeForApk(releaseNotes, apkName, apkVer)
             val cmp = compareDotVersion(apkVer, currentName)
-            val hasNew = cmp > 0 || (cmp == 0 && parsedCode > currentCode)
+            val hasNew = cmp >= 0 && parsedCode > currentCode
+            if (hasNew && !validUpdateHash(apkSha256))
+                return AppUpdateCheckResult(ok = false, message = "更新包缺少有效 SHA-256")
             AppUpdateCheckResult(
                 ok = true,
                 hasUpdate = hasNew,
@@ -953,6 +977,7 @@ object InterconnectClient {
             val idx = loc.indexOf(marker, ignoreCase = true)
             if (idx < 0) return null
             val tag = loc.substring(idx + marker.length).trim().trim('/')
+            if (BetaRelease.rank(tag, false, false) == null) return null
             val assetsConn = (java.net.URL("https://github.com/Xavier-yvxi/SynoConnect/releases/expanded_assets/$tag").openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8000
@@ -997,7 +1022,9 @@ object InterconnectClient {
                 }
             }
             val cmp = compareDotVersion(apkVer, currentName)
-            val hasNew = cmp > 0 || (cmp == 0 && parsedCode > currentCode)
+            val hasNew = cmp >= 0 && parsedCode > currentCode
+            if (hasNew && !validUpdateHash(apkSha256))
+                return AppUpdateCheckResult(ok = false, message = "更新包缺少有效 SHA-256")
             AppUpdateCheckResult(
                 ok = true,
                 hasUpdate = hasNew,
@@ -1183,11 +1210,15 @@ object InterconnectClient {
         wifiSsid: String?,
         deviceName: String?,
     ): InterconnectResult {
+        val caps = TransportCapabilityDetector.detect(context)
         val meta = JSONObject().apply {
             put("batteryPct", batteryPct)
             put("isCharging", isCharging)
             if (!wifiSsid.isNullOrBlank()) put("wifiSsid", wifiSsid)
             put("deviceName", phoneDisplayName(context).ifBlank { deviceName.orEmpty() })
+            put("bluetooth6Supported", caps.bluetooth6Supported)
+            put("wifiAwareSupported", caps.wifiAwareSupported)
+            put("bluetoothVersion", caps.bluetoothLabel)
         }.toString()
         return execute(context, host, OP_DEVICE_STATUS, meta, null, timeoutMs = 4000)
     }

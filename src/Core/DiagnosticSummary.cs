@@ -13,6 +13,6 @@ public static class DiagnosticSummary
 
     public static string Source(string? value) => value?.Trim().ToLowerInvariant() switch
     {
-        "classic" => "classic", "ble" => "ble", "p2p" => "p2p", "hybrid" => "hybrid", _ => "unknown"
+        "classic" => "classic", "ble" => "ble", "p2p" => "p2p", "hybrid" => "hybrid", "auto" => "auto", _ => "unknown"
     };
 }

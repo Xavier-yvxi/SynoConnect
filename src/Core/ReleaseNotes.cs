@@ -51,19 +51,20 @@ public static class ReleaseNotes
         }
     }
 
-    public static bool ShouldOfferUpdate(
-        string candidateVersion,
-        bool candidateIsPreRelease,
-        string currentVersion,
-        bool currentIsPreRelease)
+    public static (Version Base, int Stable, int Build)? Rank(string? tag, bool preview)
     {
-        if (string.IsNullOrWhiteSpace(candidateVersion)) return false;
-        if (Version.TryParse(candidateVersion, out var vCand) && Version.TryParse(currentVersion, out var vCur))
-        {
-            if (vCand > vCur) return true;
-            if (vCand == vCur) return currentIsPreRelease && !candidateIsPreRelease;
-            return false;
-        }
-        return !string.Equals(candidateVersion, currentVersion, StringComparison.OrdinalIgnoreCase);
+        var m = Regex.Match(tag?.Trim() ?? "",
+            @"^[vV]?(\d+\.\d+\.\d+)(?:\.(\d+)|-beta(?:[.-]?(\d+))?)?$", RegexOptions.IgnoreCase);
+        if (!m.Success || !Version.TryParse(m.Groups[1].Value, out var version)) return null;
+        string number = m.Groups[2].Value + m.Groups[3].Value;
+        if (!int.TryParse(number.Length == 0 ? "0" : number, out int build)) return null;
+        return (version, preview || m.Value.Contains("-beta", StringComparison.OrdinalIgnoreCase) ? 0 : 1, build);
     }
+
+    public static bool ShouldOfferUpdate(string candidateVersion, bool candidateIsPreRelease,
+        string currentVersion, bool currentIsPreRelease) =>
+        Rank(candidateVersion, candidateIsPreRelease) is { } candidate &&
+        Rank(currentVersion, currentIsPreRelease) is { } current &&
+        candidate.CompareTo(current) > 0;
+
 }

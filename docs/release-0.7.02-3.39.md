@@ -15,6 +15,13 @@
 
 ### 本次更新内容
 
+### Beta 2 · Windows 内部构建 2 / Android Build 59
+
+- 测试版默认检查 Beta 更新。可在 Windows 更新通道或 Android 设置中关闭。双端比较 GitHub 和 Gitee 的候选构建，忽略草稿和不匹配的安装包。
+- Windows 新增「自动」检测源。自动模式通过 BLE 挑战应答判断在场，局域网连通不等于靠近。保留手动锁屏保护与原有双端验证。蓝牙能力仅供参考，未启用 Channel Sounding 或 Wi-Fi Aware。
+- 修复首次设置结束后遗漏总览教程的问题。高亮卡片按可用空间调整位置。未配对时提示先绑定电脑。
+- Windows 安装包包含正式签名的 Android Build 59，可通过已配对电脑提供手机端更新。
+
 - 手机重新靠近时，BLE 连续三次协议错误后自动重新扫描并订阅。固定 P2P 地址连续两次失败后尝试经认证发现新地址，仍须通过原有挑战验证，不改写设置。
 - Windows 分别显示 BLE、P2P 和自动解锁状态。Android 分开显示两条链路的最近应答时间。手动锁屏后，重连或拒绝认证本身不会触发自动解锁。
 
@@ -42,8 +49,8 @@
 
 ### 下载
 
-- `SynoConnect-0.7.02.1-zh-CN.msi` · Windows 简体中文版
-- `SynoConnect-0.7.02.1-en-US.msi` · Windows 英文版
-- `SynoConnect-3.39.apk` · Android 正式签名版（`versionCode 58`）
+- `SynoConnect-0.7.02-beta.2-zh-CN.msi` · Windows 简体中文版
+- `SynoConnect-0.7.02-beta.2-en-US.msi` · Windows 英文版
+- `SynoConnect-3.39.apk` · Android 正式签名版（`versionCode 59`）
 - `android-update.json` · Android 更新清单
 - `SHA256SUMS.txt` · 安装包完整性校验文件

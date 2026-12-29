@@ -499,6 +499,7 @@ public sealed partial class MainWindow : Window
         {
             "ble" => "BLE 挑战应答",
             "hybrid" => "P2P + BLE 混合",
+            "auto" => "自动（BLE 在场认证）",
             "p2p" => "Wi-Fi Direct / P2P",
             _ => "经典蓝牙"
         };
@@ -782,7 +783,8 @@ public sealed partial class MainWindow : Window
         {
             "hybrid" => 1,
             "p2p" => 2,
-            "classic" => 3,
+            "auto" => 3,
+            "classic" => 4,
             _ => 0
         };
         TxtP2pHost.Text = _config.P2pHost ?? string.Empty;
@@ -799,7 +801,15 @@ public sealed partial class MainWindow : Window
         SwPauseMediaOnLock.IsOn = _config.PauseMediaOnAwayLock;
         SwResumeMediaOnUnlock.IsOn = _config.ResumeMediaOnPresentUnlock;
         if (CmbUpdateChannel is not null)
+        {
+            try
+            {
+                if (Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\SynoConnect", "BetaUpdates", null) is int saved)
+                    _config.IncludeBetaUpdates = saved != 0;
+            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
             CmbUpdateChannel.SelectedIndex = _config.IncludeBetaUpdates ? 1 : 0;
+        }
         _rulesUiReady = true;
         TxtTrustedWifiSsids.Text = _config.TrustedWifiSsids ?? "";
         TxtOnPresentUnlockCmd.Text = _config.OnPresentUnlockCommand ?? "";
@@ -1972,12 +1982,13 @@ public sealed partial class MainWindow : Window
 
     void CmbUpdateChannel_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_rulesUiReady || _closed) return;
+        if (!_rulesUiReady || _closed || CmbUpdateChannel.SelectedIndex < 0) return;
         _config.IncludeBetaUpdates = CmbUpdateChannel.SelectedIndex == 1;
-        if (_isAdmin)
+        try
         {
-            try { SystemBridge.SaveConfig(_config); } catch { }
+            Microsoft.Win32.Registry.SetValue(@"HKEY_CURRENT_USER\Software\SynoConnect", "BetaUpdates", _config.IncludeBetaUpdates ? 1 : 0);
         }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
     }
 
     async void BtnCheckUpdate_Click(object sender, RoutedEventArgs e)
@@ -1989,7 +2000,7 @@ public sealed partial class MainWindow : Window
         ShowInfoBar(activeBar, true, AppLoc.T("正在检查最新版本…", "Checking for updates…"));
         try
         {
-            var info = await GitHubUpdateService.CheckForUpdateAsync(_config.IncludeBetaUpdates, _windowCts.Token);
+            var info = await GitHubUpdateService.CheckForUpdateAsync(CmbUpdateChannel.SelectedIndex == 1, _windowCts.Token);
             if (_closed) return;
             if (!info.Ok)
             {
@@ -2026,8 +2037,8 @@ public sealed partial class MainWindow : Window
                 var lblSummary = new TextBlock
                 {
                     Text = AppLoc.T(
-                        $"当前版本：v{info.CurrentVersion}    最新版本：v{info.LatestVersion}",
-                        $"Current: v{info.CurrentVersion}    Latest: v{info.LatestVersion}"),
+                        $"当前版本：v{GitHubUpdateService.DisplayVersion}    最新版本：v{info.LatestVersion}",
+                        $"Current: v{GitHubUpdateService.DisplayVersion}    Latest: v{info.LatestVersion}"),
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     TextWrapping = TextWrapping.Wrap
                 };

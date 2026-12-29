@@ -21,10 +21,11 @@ public sealed class ProximityWorker : BackgroundService
         "ble" => "ble",
         "p2p" => "p2p",
         "hybrid" => "hybrid",
+        // Network reachability never establishes proximity in automatic mode.
+        "auto" => TransportPriority.PresenceSource,
         _ => "classic"
     };
 
-    /// <summary>仅具备加密挑战应答的检测源(ble/p2p/hybrid)允许通过 IPC 广播 DeviceNear 解锁信号。</summary>
     static bool IsCryptoSource(string source) => source is "ble" or "p2p" or "hybrid";
 
     static double SanitizeSeconds(double value, double fallback, double min, double max) =>
@@ -75,7 +76,8 @@ public sealed class ProximityWorker : BackgroundService
                 !string.Equals(raw, "classic", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(raw, "ble", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(raw, "p2p", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(raw, "hybrid", StringComparison.OrdinalIgnoreCase))
+                !string.Equals(raw, "hybrid", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(raw, "auto", StringComparison.OrdinalIgnoreCase))
             {
                 FileLog.Write($"未知检测源 \"{c.Source}\",已回退为 classic");
             }

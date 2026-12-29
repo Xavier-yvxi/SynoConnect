@@ -30,6 +30,12 @@ public class ReleaseNotesTests
     [InlineData("0.7.02", true, "0.7.01", false, true)]   // Newer Beta from older Stable allowed
     [InlineData("0.7.02", false, "0.7.01", false, true)]  // Newer Stable from older Stable allowed
     [InlineData("0.7.01", false, "0.7.02", true, false)]  // Older Stable from newer Beta blocked
+    [InlineData("0.7.02-beta.2", true, "0.7.02-beta.3", true, false)]
+    [InlineData("0.7.02-beta.10", true, "0.7.02.2", true, true)]
+    [InlineData("0.7.02", false, "0.7.02.2", true, true)]
+    [InlineData("0.7.02.2", true, "0.7.02", false, false)]
+    [InlineData("invalid", false, "0.7.02", true, false)]
+    [InlineData("v0.7.02.2", true, "0.7.02-beta.2", true, false)]
     public void EvaluatesBetaAndStableUpgradeRules(
         string candidate, bool candidatePre, string current, bool currentPre, bool expected)
     {

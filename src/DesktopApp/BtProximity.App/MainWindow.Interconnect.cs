@@ -955,9 +955,17 @@ public sealed partial class MainWindow : Window
                         Directory.CreateDirectory(SystemBridge.DataDir);
                         var wifiPath = Path.Combine(SystemBridge.DataDir, "phone_wifi.txt");
                         File.WriteAllText(wifiPath, st.WifiSsid ?? "");
+                        // Capability data belongs to this status message, never to a shared device cache.
                     }
                     catch { }
 
+                    var pcCap = WindowsRadioCapability.DetectLocal();
+                    var phoneCap = new EndpointCapabilities(
+                        BluetoothLmpVersion: st.Bluetooth6Supported == true ? TransportPriority.LmpBluetooth6 : 0,
+                        Bluetooth6Supported: st.Bluetooth6Supported == true,
+                        WifiAwareSupported: st.WifiAwareSupported == true,
+                        BluetoothLabel: string.IsNullOrWhiteSpace(st.BluetoothVersion) ? "未确认" : st.BluetoothVersion);
+                    var transportSummary = TransportPriority.DescribeSelection(pcCap, phoneCap);
                     DispatcherQueue.TryEnqueue(() =>
                     {
                         if (_closed) return;
@@ -968,7 +976,7 @@ public sealed partial class MainWindow : Window
                         _latestPhoneCharging = st.IsCharging;
                         _latestPhoneStatusSummary = $"{dev} · 电量 {st.BatteryPct}% ({chg}) · Wi-Fi：{wifi}";
                         UpdateBottomPhoneStatusUi(connected: true);
-                        TxtPhoneBatteryWifi.Text = $"{dev}：电量 {st.BatteryPct}% ({chg}) · Wi-Fi：{wifi}";
+                        TxtPhoneBatteryWifi.Text = $"{dev}：电量 {st.BatteryPct}% ({chg}) · Wi-Fi：{wifi} · {transportSummary}";
                         if (st.BatteryPct is > 0 and < 15 && !st.IsCharging &&
                             (DateTimeOffset.UtcNow - _lastLowBatteryToastAt).TotalMinutes >= 15)
                         {

@@ -64,7 +64,7 @@ public sealed class AppServiceConfig
     public bool OnboardingCompleted { get; set; } = false;
     public List<string> SeenPageGuides { get; set; } = [];
     public string Language { get; set; } = "zh-CN";
-    public bool IncludeBetaUpdates { get; set; } = false;
+    public bool IncludeBetaUpdates { get; set; } = GitHubUpdateService.IsCurrentPreRelease;
 }
 
 public sealed record DiagnosticCheckItem(string Name, string Status, string Detail);
