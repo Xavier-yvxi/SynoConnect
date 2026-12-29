@@ -707,8 +707,21 @@ object InterconnectClient {
         )
     }
 
+    private const val GITHUB_DOWNLOAD_PREFIX = "https://github.com/Xavier-yvxi/SynoConnect/releases/download/"
+    private const val GITEE_DOWNLOAD_PREFIX = "https://gitee.com/yzsnp/SynoConnect/releases/download/"
+
+    private fun isAllowedUpdateUrl(url: String): Boolean =
+        url.startsWith(GITHUB_DOWNLOAD_PREFIX) || url.startsWith(GITEE_DOWNLOAD_PREFIX)
+
+    private fun isChinaEnvironment(): Boolean {
+        val country = java.util.Locale.getDefault().country
+        if (country.equals("CN", ignoreCase = true)) return true
+        val tz = java.util.TimeZone.getDefault().id
+        return tz in setOf("Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Urumqi")
+    }
+
     private fun fetchUpdateManifestFromUrl(url: String, currentName: String): AndroidUpdateManifest? {
-        if (!url.startsWith("https://github.com/Xavier-yvxi/SynoConnect/releases/download/")) return null
+        if (!isAllowedUpdateUrl(url)) return null
         return try {
             val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
                 instanceFollowRedirects = true
@@ -760,6 +773,92 @@ object InterconnectClient {
     )
 
     fun checkGitHubAppUpdate(currentName: String, currentCode: Int = 0): AppUpdateCheckResult {
+        val preferGitee = isChinaEnvironment()
+        val primary = if (preferGitee) {
+            checkGiteeAppUpdateInternal(currentName, currentCode)
+        } else {
+            checkGitHubAppUpdateInternal(currentName, currentCode)
+        }
+        if (primary.ok && primary.hasUpdate) return primary
+        val secondary = if (preferGitee) {
+            checkGitHubAppUpdateInternal(currentName, currentCode)
+        } else {
+            checkGiteeAppUpdateInternal(currentName, currentCode)
+        }
+        return if (secondary.ok && (!primary.ok || secondary.hasUpdate)) secondary else primary
+    }
+
+    private fun checkGiteeAppUpdateInternal(currentName: String, currentCode: Int = 0): AppUpdateCheckResult {
+        return try {
+            val conn = (java.net.URL("https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 7000
+                readTimeout = 7000
+                setRequestProperty("User-Agent", "SynoConnect-Android/$currentName")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                return AppUpdateCheckResult(ok = false, message = "Gitee 检查更新失败 (HTTP $code)")
+            }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val root = JSONObject(body)
+            val releaseNotes = root.optString("body", "")
+            val assets = root.optJSONArray("assets")
+            var apkUrl: String? = null
+            var apkName = ""
+            var apkVer = ""
+            var apkSha256 = ""
+            var manifestUrl: String? = null
+            val apkAssets = mutableListOf<JSONObject>()
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val name = a.optString("name", "")
+                    val dl = a.optString("browser_download_url", "").takeIf { isAllowedUpdateUrl(it) }
+                    if (name.equals("android-update.json", ignoreCase = true) || name.equals("update.json", ignoreCase = true)) {
+                        manifestUrl = dl
+                    } else if (name.startsWith("SynoConnect-", ignoreCase = true) && name.endsWith(".apk", ignoreCase = true) && dl != null) {
+                        apkAssets.add(a)
+                    }
+                }
+            }
+            val manifest = manifestUrl?.let { fetchUpdateManifestFromUrl(it, currentName) }
+            val asset = if (manifest != null) {
+                apkAssets.firstOrNull { it.optString("name") == manifest.apkFile }
+                    ?: return AppUpdateCheckResult(ok = false, message = "Gitee 更新清单指定的 APK 附件不存在")
+            } else {
+                apkAssets.firstOrNull()
+            }
+            if (asset != null) {
+                apkName = asset.optString("name")
+                apkUrl = asset.optString("browser_download_url").takeIf { isAllowedUpdateUrl(it) }
+                apkVer = apkName.removePrefix("SynoConnect-").removeSuffix(".apk")
+            }
+            if (apkUrl.isNullOrBlank()) {
+                return AppUpdateCheckResult(ok = false, message = "Gitee Release 未包含 APK 附件")
+            }
+            if (manifest != null) {
+                if (manifest.versionName.isNotBlank()) apkVer = manifest.versionName
+                if (manifest.sha256.isNotBlank()) apkSha256 = manifest.sha256
+            }
+            val parsedCode = manifest?.versionCode ?: extractVersionCodeForApk(releaseNotes, apkName, apkVer)
+            val cmp = compareDotVersion(apkVer, currentName)
+            val hasNew = cmp > 0 || (cmp == 0 && parsedCode > currentCode)
+            AppUpdateCheckResult(
+                ok = true,
+                hasUpdate = hasNew,
+                versionCode = parsedCode,
+                versionName = apkVer,
+                sha256 = apkSha256,
+                message = if (hasNew) "Gitee 发现新版本 v$apkVer" else "当前已是最新版本 ($currentName)",
+                downloadUrl = apkUrl
+            )
+        } catch (e: Exception) {
+            AppUpdateCheckResult(ok = false, message = "Gitee 检查更新异常: ${e.message}")
+        }
+    }
+
+    private fun checkGitHubAppUpdateInternal(currentName: String, currentCode: Int = 0): AppUpdateCheckResult {
         return try {
             val conn = (java.net.URL("https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -942,7 +1041,7 @@ object InterconnectClient {
 
     fun downloadGitHubApk(context: Context, downloadUrl: String, expectedSha256: String, expectedSize: Long): File? {
         if (!validUpdateHash(expectedSha256) ||
-            !downloadUrl.startsWith("https://github.com/Xavier-yvxi/SynoConnect/releases/download/")) return null
+            !isAllowedUpdateUrl(downloadUrl)) return null
         var connection: java.net.HttpURLConnection? = null
         var partial: File? = null
         return try {

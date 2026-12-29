@@ -22,4 +22,17 @@ public class ReleaseNotesTests
         Assert.Equal("离开  ·  15 秒", blocks[3].Text);
         Assert.Empty(ReleaseNotes.Blocks(null));
     }
+
+    [Theory]
+    [InlineData("0.7.02", false, "0.7.02", true, true)]   // Same-version Beta -> Stable allowed
+    [InlineData("0.7.02", true, "0.7.02", true, false)]   // Same-version Beta -> Beta skipped
+    [InlineData("0.7.02", true, "0.7.02", false, false)]  // Same-version Stable -> Beta blocked
+    [InlineData("0.7.02", true, "0.7.01", false, true)]   // Newer Beta from older Stable allowed
+    [InlineData("0.7.02", false, "0.7.01", false, true)]  // Newer Stable from older Stable allowed
+    [InlineData("0.7.01", false, "0.7.02", true, false)]  // Older Stable from newer Beta blocked
+    public void EvaluatesBetaAndStableUpgradeRules(
+        string candidate, bool candidatePre, string current, bool currentPre, bool expected)
+    {
+        Assert.Equal(expected, ReleaseNotes.ShouldOfferUpdate(candidate, candidatePre, current, currentPre));
+    }
 }

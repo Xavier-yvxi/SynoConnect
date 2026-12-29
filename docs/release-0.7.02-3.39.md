@@ -35,12 +35,15 @@
 - **UDP 自动发现提示**：Android 端 UDP 自动发现端口绑定失败时给出明确提示，TCP 服务保持可用。
 
 #### 更新与打包
+- **国内 Gitee 镜像自动选源**：Windows 与 Android 更新器自动识别国内环境（`CN` / 中国时区），国内优先走 Gitee Releases 镜像，海外优先走 GitHub，任一源不可用时自动互备回退。
+- **Beta 更新通道**：Windows「关于」页新增「更新通道」选择（正式版 / Beta）；支持同版本 Beta 升级至正式版，正式版仅能更新至更高版本的 Beta。
 - Windows 应用内更新弹窗按标题与列表展示更新日志，并提供 GitHub 原文入口；API 限流时自动回退读取对应版本的更新记录。
 - 发布目录自动生成 `SHA256SUMS.txt`，包含中/英文 MSI、正式签名 APK 及 `android-update.json` 的 SHA-256 校验值。
 
 ### 下载
 
-- `SynoConnect-0.7.02-zh-CN.msi` · Windows 简体中文版
-- `SynoConnect-0.7.02-en-US.msi` · Windows 英文版
-- `SynoConnect-3.39.apk` · Android 正式签名版（`versionCode 57`）
+- `SynoConnect-0.7.02.1-zh-CN.msi` · Windows 简体中文版
+- `SynoConnect-0.7.02.1-en-US.msi` · Windows 英文版
+- `SynoConnect-3.39.apk` · Android 正式签名版（`versionCode 58`）
 - `android-update.json` · Android 更新清单
+- `SHA256SUMS.txt` · 安装包完整性校验文件

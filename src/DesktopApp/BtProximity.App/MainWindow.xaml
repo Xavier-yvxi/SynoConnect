@@ -976,6 +976,13 @@
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="2" Spacing="8" VerticalAlignment="Center">
+                                    <ComboBox x:Name="CmbUpdateChannel" MinWidth="136"
+                                              Header="更新通道" local:AppLoc.EnHeader="Update Channel"
+                                              SelectedIndex="0"
+                                              SelectionChanged="CmbUpdateChannel_SelectionChanged">
+                                        <ComboBoxItem Content="正式版 (Stable)" local:AppLoc.En="Stable" Tag="stable" />
+                                        <ComboBoxItem Content="测试版 (Beta)" local:AppLoc.En="Beta" Tag="beta" />
+                                    </ComboBox>
                                     <Button x:Name="BtnAboutCheckUpdate" Content="检查更新" local:AppLoc.En="Check Updates"
                                             Style="{StaticResource AccentButtonStyle}" MinWidth="136"
                                             Click="BtnCheckUpdate_Click" />

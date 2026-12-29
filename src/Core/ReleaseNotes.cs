@@ -50,4 +50,20 @@ public static class ReleaseNotes
             if (line.Length > 0) yield return (heading, line);
         }
     }
+
+    public static bool ShouldOfferUpdate(
+        string candidateVersion,
+        bool candidateIsPreRelease,
+        string currentVersion,
+        bool currentIsPreRelease)
+    {
+        if (string.IsNullOrWhiteSpace(candidateVersion)) return false;
+        if (Version.TryParse(candidateVersion, out var vCand) && Version.TryParse(currentVersion, out var vCur))
+        {
+            if (vCand > vCur) return true;
+            if (vCand == vCur) return currentIsPreRelease && !candidateIsPreRelease;
+            return false;
+        }
+        return !string.Equals(candidateVersion, currentVersion, StringComparison.OrdinalIgnoreCase);
+    }
 }

@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using BtProximity.Core;
 
 namespace BtProximity.App;
@@ -21,10 +23,36 @@ public sealed record GitHubUpdateInfo(
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.7.02";
-    const string LatestReleaseApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest";
+    public const string CurrentVersion = "0.7.02.1";
+    public const bool IsCurrentPreRelease = true;
+    const string GitHubLatestReleaseApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest";
+    const string GitHubReleasesApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases?per_page=10";
+    const string GiteeLatestReleaseApi = "https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases/latest";
+    const string GiteeReleasesApi = "https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases?page=1&per_page=10&direction=desc";
+    const string GitHubDownloadPrefix = "https://github.com/Xavier-yvxi/SynoConnect/releases/download/";
+    const string GiteeDownloadPrefix = "https://gitee.com/yzsnp/SynoConnect/releases/download/";
 
     static readonly HttpClient Http = CreateClient();
+
+    static bool IsChinaEnvironment()
+    {
+        try
+        {
+            if (string.Equals(RegionInfo.CurrentRegion.TwoLetterISORegionName, "CN", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        catch { }
+        var tz = TimeZoneInfo.Local.Id;
+        if (string.Equals(tz, "China Standard Time", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(tz, "Asia/Shanghai", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return CultureInfo.CurrentCulture.Name.EndsWith("-CN", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool IsAllowedDownloadUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url) &&
+        (url.StartsWith(GitHubDownloadPrefix, StringComparison.Ordinal) ||
+         url.StartsWith(GiteeDownloadPrefix, StringComparison.Ordinal));
 
     static HttpClient CreateClient()
     {
@@ -34,15 +62,142 @@ public static class GitHubUpdateService
         return client;
     }
 
-    public static async Task<GitHubUpdateInfo> CheckForUpdateAsync(CancellationToken ct = default)
+    public static Task<GitHubUpdateInfo> CheckForUpdateAsync(CancellationToken ct = default) =>
+        CheckForUpdateAsync(includeBeta: false, ct);
+
+    public static async Task<GitHubUpdateInfo> CheckForUpdateAsync(bool includeBeta, CancellationToken ct = default)
+    {
+        var preferGitee = IsChinaEnvironment();
+        var primary = preferGitee
+            ? await CheckGiteeAsync(includeBeta, ct).ConfigureAwait(false)
+            : await CheckGitHubAsync(includeBeta, ct).ConfigureAwait(false);
+        if (primary.Ok && primary.HasUpdate) return primary;
+
+        var secondary = preferGitee
+            ? await CheckGitHubAsync(includeBeta, ct).ConfigureAwait(false)
+            : await CheckGiteeAsync(includeBeta, ct).ConfigureAwait(false);
+        return secondary.Ok && (!primary.Ok || secondary.HasUpdate) ? secondary : primary;
+    }
+
+    static async Task<GitHubUpdateInfo> CheckGiteeAsync(bool includeBeta, CancellationToken ct)
     {
         try
         {
-            using var resp = await Http.GetAsync(LatestReleaseApi, ct).ConfigureAwait(false);
+            using var giteeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            giteeCts.CancelAfter(TimeSpan.FromSeconds(8));
+            var apiUrl = includeBeta ? GiteeReleasesApi : GiteeLatestReleaseApi;
+            using var resp = await Http.GetAsync(apiUrl, giteeCts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, $"Gitee HTTP {(int)resp.StatusCode}");
+
+            var json = await resp.Content.ReadAsStringAsync(giteeCts.Token).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(json);
+            JsonElement root;
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                JsonElement? picked = null;
+                foreach (var item in doc.RootElement.EnumerateArray())
+                {
+                    if (!includeBeta && item.TryGetProperty("prerelease", out var preEl) && preEl.ValueKind == JsonValueKind.True)
+                        continue;
+                    picked = item;
+                    break;
+                }
+                if (picked is null)
+                    return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "Gitee 暂无匹配发行版");
+                root = picked.Value;
+            }
+            else if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                root = doc.RootElement;
+            }
+            else
+            {
+                return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "Gitee 暂无正式发行版");
+            }
+
+            var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
+            var cleanTag = tag.TrimStart('v', 'V');
+            if (string.IsNullOrWhiteSpace(cleanTag))
+                return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "Gitee 版本号无效");
+            var isPre = root.TryGetProperty("prerelease", out var giteePreEl) && giteePreEl.ValueKind == JsonValueKind.True;
+            var notes = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() : null;
+            var htmlUrl = $"https://gitee.com/yzsnp/SynoConnect/releases/tag/{Uri.EscapeDataString(tag)}";
+
+            string? assetName = null;
+            string? downloadUrl = null;
+            string? shaSumsUrl = null;
+            if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
+            {
+                var preferredSuffix = AppLoc.IsEnglish ? "-en-US.msi" : "-zh-CN.msi";
+                int bestRank = -1;
+                foreach (var a in assetsEl.EnumerateArray())
+                {
+                    var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                    var url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url)) continue;
+
+                    if (string.Equals(name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) && IsAllowedDownloadUrl(url))
+                    {
+                        shaSumsUrl = url;
+                        continue;
+                    }
+
+                    int rank = -1;
+                    if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
+                        name.EndsWith(preferredSuffix, StringComparison.OrdinalIgnoreCase))
+                        rank = 3;
+                    else if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
+                             name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+                        rank = 2;
+                    else if (name.StartsWith("SynoConnect-Setup-", StringComparison.OrdinalIgnoreCase) &&
+                             name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        rank = 1;
+
+                    if (rank > bestRank && IsAllowedDownloadUrl(url))
+                    {
+                        bestRank = rank;
+                        assetName = name;
+                        downloadUrl = url;
+                    }
+                }
+            }
+
+            string? expectedSha256 = null;
+            if (!string.IsNullOrWhiteSpace(assetName) && !string.IsNullOrWhiteSpace(shaSumsUrl))
+            {
+                try
+                {
+                    var sumsText = await Http.GetStringAsync(shaSumsUrl, giteeCts.Token).ConfigureAwait(false);
+                    var m = Regex.Match(sumsText, $@"([0-9a-fA-F]{{64}})\s+\*?{Regex.Escape(assetName)}\b");
+                    if (m.Success) expectedSha256 = m.Groups[1].Value.ToLowerInvariant();
+                }
+                catch { }
+            }
+
+            bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion, isPre);
+            if (hasUpdate && string.IsNullOrWhiteSpace(expectedSha256))
+                return new GitHubUpdateInfo(false, false, CurrentVersion, cleanTag, null, assetName, null, null, htmlUrl, "Gitee 缺少 SHA-256 校验文件");
+            if (hasUpdate && string.IsNullOrWhiteSpace(notes))
+                notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
+            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null);
+        }
+        catch (Exception ex)
+        {
+            return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, $"Gitee: {ex.Message}");
+        }
+    }
+
+    static async Task<GitHubUpdateInfo> CheckGitHubAsync(bool includeBeta, CancellationToken ct)
+    {
+        try
+        {
+            var apiUrl = includeBeta ? GitHubReleasesApi : GitHubLatestReleaseApi;
+            using var resp = await Http.GetAsync(apiUrl, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 // GitHub REST API 限流 (403/429) 时，通过网页 /releases/latest 跳转兜底读取最新版本号
-                if ((int)resp.StatusCode is 403 or 429)
+                if (!includeBeta && (int)resp.StatusCode is 403 or 429)
                 {
                     var fallback = await CheckViaWebRedirectAsync(ct).ConfigureAwait(false);
                     if (fallback is not null) return fallback;
@@ -52,10 +207,31 @@ public static class GitHubUpdateService
 
             var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
+            JsonElement root;
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                JsonElement? picked = null;
+                foreach (var item in doc.RootElement.EnumerateArray())
+                {
+                    if (item.TryGetProperty("draft", out var drEl) && drEl.ValueKind == JsonValueKind.True)
+                        continue;
+                    if (!includeBeta && item.TryGetProperty("prerelease", out var preEl) && preEl.ValueKind == JsonValueKind.True)
+                        continue;
+                    picked = item;
+                    break;
+                }
+                if (picked is null)
+                    return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "暂无可用发行版");
+                root = picked.Value;
+            }
+            else
+            {
+                root = doc.RootElement;
+            }
 
             var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
             var cleanTag = tag.TrimStart('v', 'V');
+            var isPre = root.TryGetProperty("prerelease", out var ghPreEl) && ghPreEl.ValueKind == JsonValueKind.True;
             var notes = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() : null;
             var htmlUrl = root.TryGetProperty("html_url", out var htmlEl) ? htmlEl.GetString() : null;
 
@@ -99,7 +275,7 @@ public static class GitHubUpdateService
                 }
             }
 
-            bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion);
+            bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion, isPre);
             if (hasUpdate && string.IsNullOrWhiteSpace(notes))
                 notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
             return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null);
@@ -112,16 +288,32 @@ public static class GitHubUpdateService
 
     static async Task<string?> ReadTaggedNotesAsync(string tag, string version, CancellationToken ct)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(4));
-        try
+        var urls = IsChinaEnvironment()
+            ? new[]
+            {
+                $"https://gitee.com/yzsnp/SynoConnect/raw/{Uri.EscapeDataString(tag)}/CHANGELOG.md",
+                $"https://raw.githubusercontent.com/Xavier-yvxi/SynoConnect/refs/tags/{Uri.EscapeDataString(tag)}/CHANGELOG.md",
+            }
+            : new[]
+            {
+                $"https://raw.githubusercontent.com/Xavier-yvxi/SynoConnect/refs/tags/{Uri.EscapeDataString(tag)}/CHANGELOG.md",
+                $"https://gitee.com/yzsnp/SynoConnect/raw/{Uri.EscapeDataString(tag)}/CHANGELOG.md",
+            };
+
+        foreach (var url in urls)
         {
-            var url = $"https://raw.githubusercontent.com/Xavier-yvxi/SynoConnect/refs/tags/{Uri.EscapeDataString(tag)}/CHANGELOG.md";
-            var markdown = await Http.GetStringAsync(url, timeout.Token).ConfigureAwait(false);
-            return ReleaseNotes.FromChangelog(markdown, version);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(4));
+            try
+            {
+                var markdown = await Http.GetStringAsync(url, timeout.Token).ConfigureAwait(false);
+                var parsed = ReleaseNotes.FromChangelog(markdown, version);
+                if (!string.IsNullOrWhiteSpace(parsed)) return parsed;
+            }
+            catch (HttpRequestException) { }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
         }
-        catch (HttpRequestException) { return null; }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        return null;
     }
 
     static async Task<GitHubUpdateInfo?> CheckViaWebRedirectAsync(CancellationToken ct)
@@ -178,7 +370,7 @@ public static class GitHubUpdateService
         var expected = expectedSha256?.Trim();
         if (expected is not { Length: 64 } || !expected.All(Uri.IsHexDigit))
             throw new InvalidDataException("Missing or invalid SHA-256 digest");
-        if (!url.StartsWith("https://github.com/Xavier-yvxi/SynoConnect/releases/download/", StringComparison.Ordinal))
+        if (!IsAllowedDownloadUrl(url))
             throw new InvalidDataException("Unexpected update source");
 
         var safeName = Path.GetFileName(fileName);
@@ -218,10 +410,6 @@ public static class GitHubUpdateService
         Process.Start(new ProcessStartInfo(exePath) { UseShellExecute = true });
     }
 
-    static bool IsNewerVersion(string candidate, string current)
-    {
-        if (Version.TryParse(candidate, out var vCand) && Version.TryParse(current, out var vCur))
-            return vCand > vCur;
-        return !string.IsNullOrWhiteSpace(candidate) && !string.Equals(candidate, current, StringComparison.OrdinalIgnoreCase);
-    }
+    static bool IsNewerVersion(string candidate, string current, bool candidateIsPreRelease = false) =>
+        ReleaseNotes.ShouldOfferUpdate(candidate, candidateIsPreRelease, current, IsCurrentPreRelease);
 }

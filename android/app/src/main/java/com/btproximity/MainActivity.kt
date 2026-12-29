@@ -2098,17 +2098,7 @@ private fun BtProximityApp(
     }
 
     if (!showOnboarding) {
-        activePageGuide?.let { tab ->
-            FeatureGuideDialog(
-                title = tab.label + "使用教程",
-                topics = pageGuideTopics.getValue(tab.name),
-                canSkip = true,
-                onClose = {
-                    KeyVault.markPageGuideSeen(ctx, tab.name)
-                    activePageGuide = null
-                },
-            )
-        }
+
         if (showCompleteGuide) {
             FeatureGuideDialog(
                 title = "完整功能教程",
@@ -2117,7 +2107,6 @@ private fun BtProximityApp(
             )
         }
     }
-
 
     ChromeDialogsHost(
         chromeState = store.chrome,
@@ -2137,12 +2126,13 @@ private fun BtProximityApp(
         onScanQr = onScanQr,
         onToggleService = onToggleService,
     )
-
+    val tourTab = activePageGuide?.takeIf { !showOnboarding && it == currentTab }
+    val tour = remember(tourTab) { GuideLayout() }
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
             topBar = {
-                LargeTopAppBar(
+                TopAppBar(
                     title = {
                         Crossfade(
                             targetState = currentTab,
@@ -2156,18 +2146,22 @@ private fun BtProximityApp(
                                     AppTab.Pair -> "配对电脑"
                                     AppTab.Settings -> "保活与设置"
                                 },
-                                fontWeight = FontWeight.SemiBold
+                                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold
                             )
                         }
                     },
                     actions = {
+                        TextButton(onClick = { activePageGuide = currentTab }) {
+                            Icon(Icons.Rounded.School, contentDescription = "查看本页教程", modifier = Modifier.size(19.dp))
+                            Text(" 教程")
+                        }
                         if (currentTab == AppTab.Home) {
                             IconButton(onClick = onRefresh) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = "刷新状态")
                             }
                         }
                     },
-                    colors = TopAppBarDefaults.largeTopAppBarColors(
+                    colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                         scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer
                     )
@@ -2188,21 +2182,26 @@ private fun BtProximityApp(
                     .imePadding()
             ) { page ->
                 val tab = AppTab.entries[page]
+                val pageScroll = rememberScrollState()
+                val guiding = tab == tourTab
+                var previousScroll by rememberSaveable { mutableIntStateOf(-1) }
+                LaunchedEffect(guiding) {
+                    if (guiding && previousScroll < 0) previousScroll = pageScroll.value
+                    if (!guiding && previousScroll >= 0) {
+                        pageScroll.scrollTo(previousScroll)
+                        previousScroll = -1
+                    }
+                }
+                val top = with(LocalDensity.current) { innerPadding.calculateTopPadding().toPx() }
+                CompositionLocalProvider(LocalGuidePage provides if (guiding) GuidePage(tour, pageScroll, top) else null) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(pageScroll)
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = { activePageGuide = tab },
-                        modifier = Modifier.align(Alignment.End),
-                    ) {
-                        Icon(Icons.Rounded.School, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("查看本页教程")
-                    }
+
                     when (tab) {
                         AppTab.Home -> HomeScreen(
                             stateHolder = store.home,
@@ -2261,8 +2260,8 @@ private fun BtProximityApp(
                             onShowCompleteGuide = { showCompleteGuide = true },
                         )
                     }
-                    Spacer(modifier = Modifier.navigationBarsPadding().height(104.dp))
-                }
+                    Spacer(modifier = Modifier.navigationBarsPadding().height(if (guiding) 600.dp else 104.dp))
+                } }
             }
         }
 
@@ -2274,6 +2273,12 @@ private fun BtProximityApp(
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 14.dp)
         )
+        if (tourTab != null) {
+            GuideSpotlight(tour, pageGuideTopics.getValue(tourTab.name).filterNot { it.anchor == "desktop" }) {
+                KeyVault.markPageGuideSeen(ctx, tourTab.name)
+                activePageGuide = null
+            }
+        }
     }
 }
 
@@ -2492,7 +2497,7 @@ private fun ChromeDialogsHost(
         AlertDialog(
             onDismissRequest = onDismissAppUpdate,
             icon = { Icon(Icons.Rounded.SystemUpdate, contentDescription = null) },
-            title = { Text("发现新版本 ${up.versionName}") },
+            title = { Text("发现新版本 ${up.versionName}" + if (up.versionCode > 0) " (Build ${up.versionCode})" else "") },
             text = {
                 Text(
                     "已从配对电脑检测到新版安装包（大小 ${"%.1f".format(up.fileSize / 1024.0 / 1024.0)} MB），将通过 Wi-Fi Direct / P2P 加密直传并安装。"
@@ -2887,7 +2892,7 @@ private fun HomeScreen(
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("service").fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(containerColor = cardColor, contentColor = contentColor)
     ) {
@@ -3023,7 +3028,7 @@ private fun HomeScreen(
 
     if (state.paired) {
         Card(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.guideAnchor("remote").fillMaxWidth(),
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
         ) {
@@ -3110,7 +3115,7 @@ private fun HomeScreen(
         }
 
         Card(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.guideAnchor("clip").fillMaxWidth(),
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
         ) {
@@ -3255,7 +3260,7 @@ private fun InterconnectScreen(
 
     SectionTitle("屏幕投屏与电脑反控")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("mirror").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -3287,7 +3292,7 @@ private fun InterconnectScreen(
 
     SectionTitle("跨设备文件与链接互传")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("file").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -3362,7 +3367,7 @@ private fun InterconnectScreen(
 
     SectionTitle("电脑媒体与音量控制")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("media").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -3396,7 +3401,7 @@ private fun InterconnectScreen(
 
     SectionTitle("通知镜像到电脑")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("notify").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -3549,7 +3554,7 @@ private fun PairScreen(
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("pair").fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (state.paired) MaterialTheme.colorScheme.primaryContainer
@@ -3618,7 +3623,7 @@ private fun PairScreen(
 
     SectionTitle("已绑定电脑管理（多台自动切换）")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("pcs").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -3743,7 +3748,7 @@ private fun PairScreen(
 
     if (state.paired) {
         Card(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.guideAnchor("key").fillMaxWidth(),
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
         ) {
@@ -4010,7 +4015,7 @@ private fun SettingsScreen(
     val state = stateHolder.value
     SectionTitle("外观")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("theme").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -4056,7 +4061,7 @@ private fun SettingsScreen(
 
     SectionTitle("安全与运行")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("security").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -4152,7 +4157,7 @@ private fun SettingsScreen(
 
     SectionTitle("权限与后台保活（小米 / HyperOS 必看）")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("permission").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -4193,7 +4198,7 @@ private fun SettingsScreen(
 
     SectionTitle("Root 专属增强")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("root").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -4257,7 +4262,7 @@ private fun SettingsScreen(
 
     SectionTitle("关于与 P2P 更新")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("about").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -4470,7 +4475,7 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
 
     SectionTitle("无线触控板 & 快捷宏")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("pad").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -4536,7 +4541,7 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
 
     SectionTitle("查找电脑 & 远程开机 (WoL)")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("wake").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -4602,7 +4607,7 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
 
     SectionTitle("自动协同规则")
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.guideAnchor("auto").fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {

@@ -798,6 +798,8 @@ public sealed partial class MainWindow : Window
         _rulesUiReady = false;
         SwPauseMediaOnLock.IsOn = _config.PauseMediaOnAwayLock;
         SwResumeMediaOnUnlock.IsOn = _config.ResumeMediaOnPresentUnlock;
+        if (CmbUpdateChannel is not null)
+            CmbUpdateChannel.SelectedIndex = _config.IncludeBetaUpdates ? 1 : 0;
         _rulesUiReady = true;
         TxtTrustedWifiSsids.Text = _config.TrustedWifiSsids ?? "";
         TxtOnPresentUnlockCmd.Text = _config.OnPresentUnlockCommand ?? "";
@@ -1968,16 +1970,26 @@ public sealed partial class MainWindow : Window
         catch { }
     }
 
+    void CmbUpdateChannel_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_rulesUiReady || _closed) return;
+        _config.IncludeBetaUpdates = CmbUpdateChannel.SelectedIndex == 1;
+        if (_isAdmin)
+        {
+            try { SystemBridge.SaveConfig(_config); } catch { }
+        }
+    }
+
     async void BtnCheckUpdate_Click(object sender, RoutedEventArgs e)
     {
         if (_dialogOpen || _closed) return;
         var activeBar = PageAbout.Visibility == Visibility.Visible ? AboutMessageBar : OverviewMessageBar;
         BtnCheckUpdate.IsEnabled = false;
         BtnAboutCheckUpdate.IsEnabled = false;
-        ShowInfoBar(activeBar, true, AppLoc.T("正在检查 GitHub 最新版本…", "Checking GitHub for updates…"));
+        ShowInfoBar(activeBar, true, AppLoc.T("正在检查最新版本…", "Checking for updates…"));
         try
         {
-            var info = await GitHubUpdateService.CheckForUpdateAsync(_windowCts.Token);
+            var info = await GitHubUpdateService.CheckForUpdateAsync(_config.IncludeBetaUpdates, _windowCts.Token);
             if (_closed) return;
             if (!info.Ok)
             {
