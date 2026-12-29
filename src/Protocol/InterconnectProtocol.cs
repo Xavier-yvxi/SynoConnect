@@ -28,6 +28,7 @@ public enum InterconnectOp : byte
     ClipboardImage = 16,
     RemoteInput = 17,
     AckPcFileSaved = 18,
+    PhoneUnbound = 19,
 }
 
 public enum InterconnectStatus : byte

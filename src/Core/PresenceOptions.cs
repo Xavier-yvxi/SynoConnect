@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 
 namespace BtProximity.Core;
 
@@ -6,8 +6,8 @@ public sealed class PresenceOptions
 {
     /// <summary>断开持续多少秒判定为离开(建议 10–30)。</summary>
     public double AwayAfterSeconds { get; set; } = 15;
-    /// <summary>连接持续多少秒判定为靠近(建议 2–5)。</summary>
-    public double PresentAfterSeconds { get; set; } = 3;
+    /// <summary>连接持续多少秒判定为靠近(默认 1)。</summary>
+    public double PresentAfterSeconds { get; set; } = 1;
 
     public void Validate()
     {

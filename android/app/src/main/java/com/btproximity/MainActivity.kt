@@ -25,6 +25,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.core.content.ContextCompat
@@ -77,6 +79,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -183,7 +186,7 @@ data class PairUiState(
 @Immutable
 data class SettingsUiState(
     val themeMode: String = "light",
-    val requireUnlocked: Boolean = true,
+    val requireUnlocked: Boolean = false,
     val autoStartOnBoot: Boolean = true,
     val p2pEnabled: Boolean = false,
     val lowBatteryGuardEnabled: Boolean = false,
@@ -430,16 +433,23 @@ private object KeystoreWorker {
     fun unpair(context: Context) {
         val appCtx = context.applicationContext
         runKs {
-            KeyVault.unpair(appCtx)
-            EcdsaKeyVault.deleteKey()
-            ProximityService.updateLastPeerIp(null)
+            val target = KeyVault.pcId(appCtx) ?: return@runKs
+            val targetId = android.util.Base64.encodeToString(target, android.util.Base64.NO_WRAP)
+            val binding = KeyVault.captureUnbindSnapshot(appCtx, null)
+            val pcNotified = binding != null && binding.pcIdB64 == targetId &&
+                InterconnectClient.notifyPcBeforeUnbinding(appCtx, binding)
+            synchronized(KeyVault) {
+                val wasActive = target.contentEquals(KeyVault.pcId(appCtx))
+                KeyVault.unbindSavedPc(appCtx, targetId)
+                if (wasActive) EcdsaKeyVault.deleteKey()
+            }
             if (!KeyVault.isPaired(appCtx)) {
                 try { appCtx.stopService(Intent(appCtx, ProximityService::class.java)) } catch (_: Exception) {}
             }
             refreshKeystoreFields(
                 appCtx,
                 v2Generating = false,
-                event = KeystoreEvent.ToastMessage("已取消配对"),
+                event = KeystoreEvent.ToastMessage(if (pcNotified) "已取消配对，电脑已收到通知" else "已取消配对，电脑未确认收到通知"),
                 clearRemoteStatus = true,
             )
         }
@@ -535,21 +545,13 @@ private object KeystoreWorker {
             ?: KeyVault.resolvePcIp(appCtx)
             ?: KeyVault.discoverPcIpThrottled(appCtx)
 
-    fun sendRemoteCommand(context: Context, command: RemoteCommand) {
+    fun sendRemoteCommand(context: Context, command: RemoteCommand, approval: UnlockApproval? = null) {
         val appCtx = context.applicationContext
         if (snapshot.remoteBusy) return
         updateSnapshot { it.copy(remoteBusy = true) }
         runNet {
-            val pcIp = resolveOrDiscoverHost(appCtx)
-            if (pcIp.isNullOrBlank()) {
-                val msg = "未获取到电脑 IP，请确认与电脑在同一 Wi-Fi 或点击右上角设置电脑 IP"
-                updateSnapshot(KeystoreEvent.ToastMessage(msg)) {
-                    it.copy(remoteBusy = false, remoteStatusText = msg)
-                }
-                return@runNet
-            }
             val snap = try {
-                PcControlClient.execute(appCtx, pcIp, command)
+                PcControlClient.execute(appCtx, KeyVault.resolvePcIp(appCtx).orEmpty(), command, approval = approval)
             } catch (e: Exception) {
                 RemoteStatusSnapshot.failure("${e.javaClass.simpleName}: ${e.message ?: "未知错误"}")
             }
@@ -565,8 +567,9 @@ private object KeystoreWorker {
                 }
                 else -> "状态：${snap.state}"
             }
-            updateSnapshot(KeystoreEvent.ToastMessage(label)) {
-                it.copy(remoteBusy = false, remoteStatusText = label)
+            val feedback = snap.transport?.let { "[$it] $label" } ?: label
+            updateSnapshot(KeystoreEvent.ToastMessage(feedback)) {
+                it.copy(remoteBusy = false, remoteStatusText = feedback)
             }
         }
     }
@@ -966,7 +969,34 @@ private object KeystoreWorker {
     }
 }
 
+class UnlockApproval internal constructor(val binding: KeyVault.BindingSnapshot, val deadline: Long)
+
 class MainActivity : ComponentActivity() {
+    private var pendingUnlock: KeyVault.BindingSnapshot? = null
+    private val confirmUnlock = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val target = pendingUnlock ?: return@registerForActivityResult
+        pendingUnlock = null
+        if (result.resultCode != android.app.Activity.RESULT_OK || !KeyVault.isBindingCurrent(this, target)) {
+            toast("验证已取消或配对已变化，未发送解锁指令")
+            return@registerForActivityResult
+        }
+        KeystoreWorker.sendRemoteCommand(this, RemoteCommand.UNLOCK_ONCE,
+            UnlockApproval(target, android.os.SystemClock.elapsedRealtime() + 30000))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestUnlock() {
+        if (pendingUnlock != null) return
+        val km = getSystemService(android.app.KeyguardManager::class.java)
+        val intent = km?.createConfirmDeviceCredentialIntent("确认解锁电脑", "验证手机身份后，仅向当前配对电脑发送一次解锁请求")
+        if (intent == null || !km.isDeviceSecure) {
+            toast("请先设置手机锁屏密码")
+            return
+        }
+        pendingUnlock = KeyVault.captureBindingSnapshot(this) ?: run { toast("请先配对电脑"); return }
+        try { confirmUnlock.launch(intent) }
+        catch (_: Exception) { pendingUnlock = null; toast("无法启动系统验证，已取消解锁") }
+    }
     private val uiStore = AppUiStore()
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -1064,14 +1094,14 @@ class MainActivity : ComponentActivity() {
                     onCopyV2PublicKey = ::copyV2PublicKey,
                     onRequestUnpair = { uiStore.chrome.updateIfChanged { it.copy(showUnpairDialog = true) } },
                     onConfirmUnpair = {
-                        ProximityService.updateLastPeerIp(null)
                         uiStore.chrome.updateIfChanged { it.copy(showUnpairDialog = false) }
                         KeystoreWorker.unpair(this)
                         refreshState(includeKeystore = false)
                         scheduleRefresh(300L)
                     },
                     onRemoteCommand = { cmd ->
-                        KeystoreWorker.sendRemoteCommand(this, cmd)
+                        if (cmd == RemoteCommand.UNLOCK_ONCE) requestUnlock()
+                        else KeystoreWorker.sendRemoteCommand(this, cmd)
                     },
                     onSyncClipboard = { push ->
                         triggerClipboardSync(pushFromPhone = push, silent = false)
@@ -1230,6 +1260,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onUnbindPcProfile = { profile ->
                         bgRefreshExecutor.execute {
+                            val pcNotified = KeyVault.captureUnbindSnapshot(applicationContext, profile)?.let { InterconnectClient.notifyPcBeforeUnbinding(applicationContext, it) } ?: false
                             KeyVault.unbindSavedPc(this, profile.pcIdB64)
                             val stillPaired = KeyVault.isPaired(this)
                             if (!stillPaired) {
@@ -1237,10 +1268,8 @@ class MainActivity : ComponentActivity() {
                             }
                             runOnUiThread {
                                 if (!isDestroyed && !isFinishing) {
-                                    toast(
-                                        if (stillPaired) "已解绑「${profile.name}」，其余已绑定电脑保持可用"
-                                        else "已解绑「${profile.name}」"
-                                    )
+                                    val notice = if (pcNotified) "对端已收到通知" else "对端未确认收到通知"
+                                    toast("已解绑「${profile.name}」，$notice")
                                     refreshState(includeKeystore = true)
                                 }
                             }
@@ -1251,6 +1280,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onDismissOnboarding = {
                         with(KeyVault) { onboardingCompleted = true }
+                        KeyVault.markPageGuideSeen(this, AppTab.Home.name)
                         uiStore.chrome.updateIfChanged { it.copy(showOnboarding = false) }
                     },
                     onToggleMirror = {
@@ -2029,54 +2059,38 @@ private fun BtProximityApp(
     }
 
     val ctx = LocalContext.current
-    var activePageGuide by remember { mutableStateOf<AppTab?>(null) }
+    var activePageGuide by rememberSaveable { mutableStateOf<AppTab?>(null) }
+    var showCompleteGuide by rememberSaveable { mutableStateOf(false) }
     val showOnboarding = store.chrome.value.showOnboarding
-    LaunchedEffect(currentTab, showOnboarding) {
-        if (!showOnboarding && (currentTab == AppTab.Interconnect || currentTab == AppTab.Settings)) {
-            if (!KeyVault.isPageGuideSeen(ctx, currentTab.name)) {
-                activePageGuide = currentTab
-            }
+    LaunchedEffect(currentTab, showOnboarding, showCompleteGuide) {
+        if (!showOnboarding && !showCompleteGuide && activePageGuide == null &&
+            !KeyVault.isPageGuideSeen(ctx, currentTab.name)
+        ) {
+            activePageGuide = currentTab
         }
     }
 
-    activePageGuide?.let { guideTab ->
-        val (icon, title, body) = when (guideTab) {
-            AppTab.Interconnect -> Triple(
-                Icons.Rounded.Devices,
-                "设备互联与多电脑管理指南",
-                "1. 多电脑自动切换：可同时扫码绑定家里与公司的多台电脑，走近哪台自动连哪台，无需手动切换。\n" +
-                    "2. 跨屏互传：支持加密发文件、发网址到电脑浏览器、手机通知镜像到桌面、媒体遥控与投屏反控。\n" +
-                    "3. 解绑提醒：若某台电脑解除了绑定，下次靠近时手机会自动弹窗提醒。",
-            )
-            else -> Triple(
-                Icons.Rounded.Tune,
-                "后台保活与进阶设置指南",
-                "1. 小米 / HyperOS 建议开启「自启动」并设为「无限制省电」，避免息屏断连。\n" +
-                    "2. 低电量防误锁：电量低于设定阈值时自动暂停离场锁屏，防止手机关机把电脑锁住。\n" +
-                    "3. P2P 局域网更新：电脑安装新版后，手机可在此一键局域网直传更新。",
+    if (!showOnboarding) {
+        activePageGuide?.let { tab ->
+            FeatureGuideDialog(
+                title = tab.label + "使用教程",
+                topics = pageGuideTopics.getValue(tab.name),
+                canSkip = true,
+                onClose = {
+                    KeyVault.markPageGuideSeen(ctx, tab.name)
+                    activePageGuide = null
+                },
             )
         }
-        AlertDialog(
-            onDismissRequest = {
-                KeyVault.markPageGuideSeen(ctx, guideTab.name)
-                activePageGuide = null
-            },
-            icon = { Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-            title = { Text(title, fontWeight = FontWeight.SemiBold) },
-            text = { Text(body, fontSize = 13.5.sp, lineHeight = 21.sp) },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        KeyVault.markPageGuideSeen(ctx, guideTab.name)
-                        activePageGuide = null
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text("我知道了")
-                }
-            },
-        )
+        if (showCompleteGuide) {
+            FeatureGuideDialog(
+                title = "完整功能教程",
+                topics = AppTab.entries.flatMap { pageGuideTopics.getValue(it.name) },
+                onClose = { showCompleteGuide = false },
+            )
+        }
     }
+
 
     ChromeDialogsHost(
         chromeState = store.chrome,
@@ -2154,6 +2168,14 @@ private fun BtProximityApp(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    OutlinedButton(
+                        onClick = { activePageGuide = tab },
+                        modifier = Modifier.align(Alignment.End),
+                    ) {
+                        Icon(Icons.Rounded.School, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("查看本页教程")
+                    }
                     when (tab) {
                         AppTab.Home -> HomeScreen(
                             stateHolder = store.home,
@@ -2209,6 +2231,7 @@ private fun BtProximityApp(
                             onRootGrantKeepAlive = onRootGrantKeepAlive,
                             onRootGrantClipboard = onRootGrantClipboard,
                             onShowOnboarding = onShowOnboarding,
+                            onShowCompleteGuide = { showCompleteGuide = true },
                         )
                     }
                     Spacer(modifier = Modifier.navigationBarsPadding().height(104.dp))
@@ -2544,17 +2567,17 @@ private fun OnboardingTutorialDialog(
             OnboardingStep(
                 icon = Icons.Rounded.VerifiedUser,
                 title = "第 1 步：授予蓝牙与保活权限",
-                body = "近场自动锁屏/解锁需要蓝牙广播权限与电池优化白名单，避免锁屏后系统暂停后台服务。",
+                body = "先授予蓝牙权限，再允许 SynoConnect 在后台运行。电池优化可能让手机息屏后断开；如果系统仍暂停服务，可到「设置」核对自启动和省电选项。",
             ),
             OnboardingStep(
                 icon = Icons.Rounded.QrCodeScanner,
                 title = "第 2 步：扫码绑定您的电脑",
-                body = "打开电脑端 SynoConnect「配对」页显示二维码，点击下方按钮扫码即可绑定。后续可继续扫码添加多台电脑，靠近自动切换。",
+                body = "在 Windows 的「配对」页显示二维码，再点击下方按钮扫码。随后让两端加入同一局域网；手机未发现电脑时，可在总览填写电脑的 WLAN IPv4。",
             ),
             OnboardingStep(
                 icon = Icons.Rounded.BluetoothConnected,
                 title = "第 3 步：启动后台近场服务",
-                body = "点击下方按钮启动服务后，离开自动锁屏、靠近自动解锁立即生效。其余互联功能（传文件、投屏、通知镜像等）在您首次切换对应页面时会自动给出简短引导。",
+                body = "启动服务后，先在电脑用演练模式测试离开检测，再开启自动锁屏。靠近解锁需要额外配置 Windows 解锁组件。其它功能可从各页教程或「关于」里的完整教程查看。",
             ),
         )
     }
@@ -3045,6 +3068,9 @@ private fun HomeScreen(
                         Spacer(Modifier.width(4.dp))
                         Text("保持15分", fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                     }
+                }
+                TextButton(onClick = { onRemoteCommand(RemoteCommand.STATUS) }, enabled = !state.remoteBusy) {
+                    Text(if (state.remoteBusy) "正在连接…" else "查询状态 · 局域网优先，蓝牙备用")
                 }
                 if (state.remoteStatusText != null) {
                     Text(
@@ -3945,6 +3971,7 @@ private fun SettingsScreen(
     onRootGrantKeepAlive: () -> Unit,
     onRootGrantClipboard: () -> Unit,
     onShowOnboarding: () -> Unit,
+    onShowCompleteGuide: () -> Unit,
 ) {
     val state = stateHolder.value
     SectionTitle("外观")
@@ -4263,7 +4290,10 @@ private fun SettingsScreen(
                     onDismissRequest = { showAboutDialog = false },
                     title = { Text("关于 SynoConnect", fontWeight = FontWeight.Bold) },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(
+                            modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text("版本：$verText · MITNC-1.1", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                             Text(
                                 "Windows ↔ Android 跨平台近场感知与设备互联套件：支持靠近自动解锁/锁屏、双向剪贴板、通知镜像、文件互传与投屏反控。",
@@ -4280,6 +4310,12 @@ private fun SettingsScreen(
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            OutlinedButton(onClick = {
+                                showAboutDialog = false
+                                onShowCompleteGuide()
+                            }) {
+                                Text("完整功能教程")
+                            }
                         }
                     },
                     confirmButton = {
@@ -4309,9 +4345,16 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
     var screenshotSync by remember { mutableStateOf(with(KeyVault) { ctx.autoSyncScreenshots }) }
     var callDucking by remember { mutableStateOf(with(KeyVault) { ctx.callDuckingEnabled }) }
     var statusTip by remember { mutableStateOf<String?>(null) }
-    var lastMoveSentMs by remember { mutableLongStateOf(0L) }
-    var pendingDx by remember { mutableFloatStateOf(0f) }
-    var pendingDy by remember { mutableFloatStateOf(0f) }
+    data class TouchpadInput(
+        val kind: String,
+        var dx: Float = 0f,
+        var dy: Float = 0f,
+        val delta: Int = 0,
+        val button: String? = null,
+        val action: String? = null,
+    )
+    val inputQueue = remember(pcHost) { ArrayDeque<TouchpadInput>() }
+    val inputReady = remember(pcHost) { Channel<Unit>(Channel.CONFLATED) }
     var permTick by remember { mutableIntStateOf(0) }
 
     val mediaPerm = if (Build.VERSION.SDK_INT >= 33) {
@@ -4341,15 +4384,54 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
         onDispose { lifecycle?.removeObserver(observer) }
     }
 
-    fun sendRemote(kind: String, dx: Int = 0, dy: Int = 0, delta: Int = 0, button: String? = null, action: String? = null) {
-        val host = pcHost ?: KeyVault.resolvePcIp(ctx)
-        if (host.isNullOrBlank()) {
-            statusTip = "未发现已配对电脑 IP"
+    LaunchedEffect(ctx, pcHost, inputReady) {
+        var remainderX = 0f
+        var remainderY = 0f
+        for (signal in inputReady) {
+            while (inputQueue.isNotEmpty()) {
+                val input = inputQueue.removeFirst()
+                val host = KeyVault.resolvePcIp(ctx) ?: pcHost
+                if (host.isNullOrBlank()) {
+                    statusTip = "未发现已配对电脑 IP"
+                    inputQueue.clear()
+                    break
+                }
+                val moving = input.kind == "move"
+                val dx = if (moving) (input.dx + remainderX).roundToInt() else 0
+                val dy = if (moving) (input.dy + remainderY).roundToInt() else 0
+                if (moving) {
+                    remainderX += input.dx - dx
+                    remainderY += input.dy - dy
+                }
+                if (input.kind != "move" || dx != 0 || dy != 0) {
+                    val res = withContext(Dispatchers.IO) {
+                        InterconnectClient.sendRemoteInput(ctx, host, input.kind, dx, dy, input.delta, input.button, input.action)
+                    }
+                    if (!res.ok) {
+                        statusTip = "触控板连接 $host 失败：${res.message ?: "电脑未响应"}"
+                        inputQueue.clear()
+                        remainderX = 0f
+                        remainderY = 0f
+                        break
+                    }
+                }
+                if (input.kind == "move") delay(16)
+            }
+        }
+    }
+
+    fun sendRemote(kind: String, dx: Float = 0f, dy: Float = 0f, delta: Int = 0, button: String? = null, action: String? = null) {
+        val tail = inputQueue.lastOrNull()
+        if (kind == "move" && tail?.kind == "move") {
+            tail.dx += dx
+            tail.dy += dy
+        } else if (inputQueue.size < 16) {
+            inputQueue.addLast(TouchpadInput(kind, dx, dy, delta, button, action))
+        } else {
+            statusTip = "触控板连接繁忙，请稍后重试"
             return
         }
-        scope.launch(Dispatchers.IO) {
-            InterconnectClient.sendRemoteInput(ctx, host, kind, dx, dy, delta, button, action)
-        }
+        inputReady.trySend(Unit)
     }
 
     SectionTitle("无线触控板 & 快捷宏")
@@ -4365,28 +4447,16 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
                     .height(148.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .pointerInput(pcHost) {
+                    .pointerInput(inputReady) {
                         detectTapGestures(
                             onTap = { sendRemote("click", button = "left") },
                             onLongPress = { sendRemote("click", button = "right") }
                         )
                     }
-                    .pointerInput(pcHost) {
+                    .pointerInput(inputReady) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
-                            pendingDx += dragAmount.x * 1.4f
-                            pendingDy += dragAmount.y * 1.4f
-                            val now = System.currentTimeMillis()
-                            if (now - lastMoveSentMs >= 28L) {
-                                val dx = pendingDx.roundToInt()
-                                val dy = pendingDy.roundToInt()
-                                if (dx != 0 || dy != 0) {
-                                    pendingDx = 0f
-                                    pendingDy = 0f
-                                    lastMoveSentMs = now
-                                    sendRemote("move", dx = dx, dy = dy)
-                                }
-                            }
+                            sendRemote("move", dx = dragAmount.x * 1.4f, dy = dragAmount.y * 1.4f)
                         }
                     },
                 contentAlignment = Alignment.Center

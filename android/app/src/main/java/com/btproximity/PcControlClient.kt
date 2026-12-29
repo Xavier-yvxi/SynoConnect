@@ -44,6 +44,7 @@ data class RemoteStatusSnapshot(
     val ok: Boolean,
     val message: String?,
     val lowBatteryPaused: Boolean = false,
+    val transport: String? = null,
 ) {
     fun toJson(): String {
         val sb = StringBuilder(160)
@@ -222,14 +223,28 @@ object PcControlClient {
         command: RemoteCommand,
         port: Int = DEFAULT_PORT,
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        allowBle: Boolean = true,
+        approval: UnlockApproval? = null,
     ): RemoteStatusSnapshot {
         val appCtx = context.applicationContext
+        val binding = approval?.binding ?: KeyVault.captureBindingSnapshot(appCtx)
+            ?: return RemoteStatusSnapshot.failure("请先配对电脑")
+        fun allowed(): Boolean {
+            if (!KeyVault.isBindingCurrent(appCtx, binding)) return false
+            if (command != RemoteCommand.UNLOCK_ONCE) return true
+            val km = appCtx.getSystemService(android.app.KeyguardManager::class.java)
+            return approval != null && android.os.SystemClock.elapsedRealtime() < approval.deadline &&
+                km != null && km.isDeviceSecure && !km.isDeviceLocked && !km.isKeyguardLocked
+        }
+        if (!allowed()) return RemoteStatusSnapshot.failure("身份验证已失效，请重新验证")
         val auth = object : HandshakeAuth {
             override fun verifyServerChallenge(challenge: ByteArray, serverMac: ByteArray): Boolean =
                 KeyVault.verifyServerChallenge(appCtx, challenge, serverMac)
 
             override fun signCommand(cmd: Byte, challenge: ByteArray): ByteArray? =
-                KeyVault.signRemoteCommand(appCtx, cmd, challenge)
+                synchronized(KeyVault) {
+                    if (allowed()) KeyVault.signRemoteCommand(appCtx, cmd, challenge) else null
+                }
 
             override fun verifyServerResponse(
                 challenge: ByteArray,
@@ -239,16 +254,24 @@ object PcControlClient {
             ): Boolean = KeyVault.verifyServerResponse(appCtx, challenge, cmd, jsonBytes, respMac)
         }
         val resolvedHost = host.trim().ifEmpty { KeyVault.discoverPcIpThrottled(appCtx).orEmpty() }
+        var connected = false
         val first = execute(
             host = resolvedHost,
             port = port,
             command = command,
             auth = auth,
             timeoutMs = timeoutMs,
+            onConnected = { connected = true },
         )
+        // Never retry a possibly dispatched command or an authentication rejection.
+        if (!connected && allowBle && allowed()) {
+            val ble = BleRemote.execute(appCtx, command, auth, ::allowed)
+            if (ble.ok) ProximityService.updatePcLockState(ble.locked)
+            return ble
+        }
         if (first.ok) {
             ProximityService.updatePcLockState(first.locked)
-            return first
+            return first.copy(transport = "局域网")
         }
         if (appCtx.manualPcIp == null && command == RemoteCommand.STATUS && first.message != null &&
             (first.message.contains("超时") || first.message.contains("连接") || first.message.contains("未配置"))
@@ -281,6 +304,7 @@ object PcControlClient {
         command: RemoteCommand,
         auth: HandshakeAuth,
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        onConnected: () -> Unit = {},
     ): RemoteStatusSnapshot {
         val cleanHost = host.trim()
         if (cleanHost.isEmpty()) return RemoteStatusSnapshot.failure("未配置电脑 IP")
@@ -293,6 +317,7 @@ object PcControlClient {
                 sock.tcpNoDelay = true
                 val connectMs = remainingTimeoutMs(deadlineNanos, timeoutMs)
                 sock.connect(InetSocketAddress(cleanHost, port), connectMs)
+                onConnected()
 
                 val input = sock.getInputStream()
                 val out = sock.getOutputStream()

@@ -975,6 +975,29 @@ public sealed partial class MainWindow : Window
                 });
                 return new InterconnectResponse(InterconnectStatus.Ok, null, null);
             }
+            case InterconnectOp.PhoneUnbound:
+            {
+                var name = "手机";
+                if (!string.IsNullOrWhiteSpace(req.RemoteIp))
+                {
+                    lock (_interconnectGate)
+                    {
+                        if (_onlinePhones.Remove(req.RemoteIp, out var device))
+                            name = device.DeviceName;
+                    }
+                }
+                var message = $"「{name}」已在手机端解除绑定。如需恢复，请在手机上重新扫码。";
+                AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {message}");
+                var queued = DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_closed) return;
+                    RefreshInterconnectTargets();
+                    if (PageDevices.Visibility == Visibility.Visible) RefreshDevicesPage();
+                    ShowInfoBar(InterconnectStatusBar, true, message);
+                    ShowWindowsToast("SynoConnect", "手机已解除绑定", message);
+                });
+                return new InterconnectResponse(queued ? InterconnectStatus.Ok : InterconnectStatus.Rejected, null, null);
+            }
             case InterconnectOp.RemoteInput:
             {
                 var ri = string.IsNullOrEmpty(req.JsonMeta)

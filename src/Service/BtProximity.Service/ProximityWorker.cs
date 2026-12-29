@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using BtProximity.Core;
 using BtProximity.Protocol;
 using Microsoft.Extensions.Options;
@@ -12,7 +12,7 @@ public sealed class ProximityWorker : BackgroundService
     int _lowBatteryLockPaused;
     int _latestState = (int)PresenceState.Unknown;
     int _latestRssiRaw = int.MinValue;
-    volatile string _latestSource = "ble";
+    volatile string _latestSource = "hybrid";
 
     public ProximityWorker(IOptionsMonitor<ServiceConfig> cfg) => _cfg = cfg;
 
@@ -68,7 +68,7 @@ public sealed class ProximityWorker : BackgroundService
         {
             // 仅在 ExecuteAsync 单线程内调用，避免与 PresenceStateMachine 读取并发竞争
             opts.AwayAfterSeconds = SanitizeSeconds(c.AwayAfterSeconds, 15, 0, 86400);
-            opts.PresentAfterSeconds = SanitizeSeconds(c.PresentAfterSeconds, 3, 0, 86400);
+            opts.PresentAfterSeconds = SanitizeSeconds(c.PresentAfterSeconds, 1, 0, 86400);
             var src = NormalizeSource(c.Source);
             var raw = c.Source?.Trim();
             if (!string.IsNullOrWhiteSpace(raw) &&
@@ -99,7 +99,7 @@ public sealed class ProximityWorker : BackgroundService
         using var reg = _cfg.OnChange(c => Interlocked.Exchange(ref pendingConfig, c));
 
         var machine = new PresenceStateMachine(opts);
-        using var ipc = new IpcBroadcaster();
+        using var ipc = new IpcBroadcaster(opts);
         using var remoteControl = new RemoteControlManager();
         using var statusPipe = new StatusPipeServer();
         statusPipe.Start();
@@ -254,14 +254,13 @@ public sealed class ProximityWorker : BackgroundService
                     lock (ipcSyncGate)
                     {
                         remoteLockEpoch++;
-                        suppressAutoUnlockAfterRemoteLock = false;
-                        SyncIpcStateLocked(latestMachineState, latestRealLink, IsKeepAliveActive());
                         triggered = ipc.TriggerUnlockOnce();
+                        if (triggered) suppressAutoUnlockAfterRemoteLock = false;
                     }
                     if (!triggered)
                     {
                         FileLog.Write("远程指令: UnlockOnce 拒绝(IPC 未就绪或当前为非加密源)");
-                        return BuildSnapshot(ok: false, message: "IPC 未就绪(请确认检测源为 ble/p2p/hybrid)");
+                        return BuildSnapshot(ok: false, message: "电脑未锁定或 IPC 未就绪，请确认锁屏状态和检测源");
                     }
                     FileLog.Write("远程指令: 已推送一次 DeviceNear 解锁脉冲");
                     return BuildSnapshot(ok: true, message: "已推送解锁信号");
@@ -361,6 +360,9 @@ public sealed class ProximityWorker : BackgroundService
             }
         }
 
+        using var unbindNoticeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var unbindNoticeTask = bleMonitor.RunUnbindNoticeLoopAsync(unbindNoticeCts.Token);
+        var bleRemoteTask = BtProximity.BleClient.BleRemote.RunAsync(() => remoteControl.CurrentHost, unbindNoticeCts.Token);
         try
         {
             while (!ct.IsCancellationRequested)
@@ -389,6 +391,7 @@ public sealed class ProximityWorker : BackgroundService
                             activeSource = src;
                             _latestSource = activeSource;
                             latestRealLink = LinkStatus.Unavailable;
+                            ipc.ObservePhysicalLink(DateTimeOffset.UtcNow, LinkStatus.Unavailable);
                             ipc.UpdateState(PresenceState.Unknown);
                         }
                         machine.OnLinkStatus(DateTimeOffset.UtcNow, LinkStatus.Unavailable);
@@ -581,6 +584,8 @@ public sealed class ProximityWorker : BackgroundService
                         latestMachineState = machine.State;
                         Volatile.Write(ref _latestState, (int)machine.State);
                         SyncIpcStateLocked(machine.State, st, IsKeepAliveActive());
+                        // A temporary keep-alive must never count as an authenticated return.
+                        ipc.ObservePhysicalLink(tickNow, IsCryptoSource(activeSource) ? st : LinkStatus.Unavailable);
                     }
 
                     statusPipe.Update(new ServiceStatusSnapshot(
@@ -611,7 +616,8 @@ public sealed class ProximityWorker : BackgroundService
         }
         finally
         {
-            await DrainInflightAsync();
+            unbindNoticeCts.Cancel();
+            await Task.WhenAll(DrainInflightAsync(), unbindNoticeTask, bleRemoteTask);
         }
         FileLog.Write("=== 服务停止 ===");
     }
@@ -696,7 +702,8 @@ public sealed class ProximityWorker : BackgroundService
         const long RetryIntervalMs = 10_000;
 
         readonly PairingStore _store = new();
-        RemoteControlHost? _host;
+        volatile RemoteControlHost? _host;
+        public RemoteControlHost? CurrentHost => _host;
         int _port;
         DateTime _pairingMtimeUtc = DateTime.MinValue;
         long _nextRetryTickMs;

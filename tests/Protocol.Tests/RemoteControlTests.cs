@@ -11,6 +11,31 @@ namespace Protocol.Tests;
 
 public class RemoteControlTests
 {
+    [Fact]
+    public async Task BleExchange_DispatchesOnceAndRejectsStaleOrCancelledRequests()
+    {
+        var (key, id) = NewPair();
+        var calls = 0;
+        using var host = new RemoteControlHost(IPAddress.Loopback, 0, key, id, command =>
+        {
+            calls++;
+            Assert.Equal(RemoteCommand.LockNow, command);
+            return new RemoteStatusSnapshot("Present", true, "ble", null, 0, true, "ok");
+        });
+        byte[] request = [];
+        var result = await host.ExchangeBleAsync(hello =>
+        {
+            request = RemoteControlProtocol.BuildCommandRequest(key, id, hello[..25], RemoteCommand.LockNow);
+            return Task.FromResult(request);
+        }, CancellationToken.None);
+        Assert.NotNull(result);
+        Assert.Null(await host.ExchangeBleAsync(_ => Task.FromResult(request), CancellationToken.None));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => host.ExchangeBleAsync(
+            hello => Task.FromResult(RemoteControlProtocol.BuildCommandRequest(key, id, hello[..25], RemoteCommand.LockNow)),
+            new CancellationToken(true)));
+        Assert.Equal(1, calls);
+    }
+
     static (byte[] Key, byte[] PcId) NewPair() =>
         (RandomNumberGenerator.GetBytes(ChallengeProtocol.KeyLen), RandomNumberGenerator.GetBytes(ChallengeProtocol.PcIdLen));
 

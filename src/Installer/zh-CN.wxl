@@ -2,6 +2,8 @@
 <WixLocalization Culture="zh-cn" Codepage="936" xmlns="http://wixtoolset.org/schemas/v4/wxl">
   <String Id="DowngradeError" Value="已安装更新版本的 [ProductName]。" />
   <String Id="LaunchAppCheckbox" Value="立即启动 SynoConnect" />
+  <String Id="UpgradeReadyTitle" Value="准备更新 [ProductName]" />
+  <String Id="UpgradeReadyButton" Value="更新(&amp;U)" />
   <String Id="ShortcutDesc" Value="SynoConnect 管理应用" />
   <String Id="ServiceDesc" Value="SynoConnect 蓝牙靠近自动锁屏、解锁与局域网剪贴板同步守护服务" />
 </WixLocalization>

@@ -1,4 +1,4 @@
-﻿import java.util.Properties
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -20,8 +20,8 @@ android {
         applicationId = "com.btproximity"
         minSdk = 26
         targetSdk = 35
-        versionCode = 55
-        versionName = "3.37"
+        versionCode = 56
+        versionName = "3.38"
     }
     signingConfigs {
         create("release") {

@@ -4,6 +4,8 @@
 #include <strsafe.h>
 #include <msi.h>
 #include <msiquery.h>
+#include <string>
+#include <vector>
 
 #pragma comment(lib, "msi.lib")
 #pragma comment(lib, "shell32.lib")
@@ -12,6 +14,26 @@
 
 namespace
 {
+    std::wstring ReadLicenseText(MSIHANDLE database)
+    {
+        PMSIHANDLE view;
+        if (MsiDatabaseOpenViewW(database,
+                L"SELECT `Text` FROM `Control` WHERE `Dialog_`='WelcomeEulaDlg' AND `Control`='LicenseText'",
+                &view) != ERROR_SUCCESS ||
+            MsiViewExecute(view, 0) != ERROR_SUCCESS)
+            return {};
+
+        PMSIHANDLE record;
+        if (MsiViewFetch(view, &record) != ERROR_SUCCESS) return {};
+        DWORD length = 0;
+        wchar_t empty = L'\0';
+        if (MsiRecordGetStringW(record, 1, &empty, &length) != ERROR_MORE_DATA) return {};
+        std::vector<wchar_t> buffer(length + 1);
+        DWORD capacity = static_cast<DWORD>(buffer.size());
+        if (MsiRecordGetStringW(record, 1, buffer.data(), &capacity) != ERROR_SUCCESS) return {};
+        return std::wstring(buffer.data(), capacity);
+    }
+
     bool IsTargetRunning() noexcept
     {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -88,6 +110,52 @@ namespace
             CloseHandle(sei.hProcess);
         }
     }
+}
+
+extern "C" __declspec(dllexport) UINT __stdcall CheckPreviousLicense(MSIHANDLE install)
+{
+    MsiSetPropertyW(install, L"SynoPreviousLicenseMatches", L"");
+    try
+    {
+        PMSIHANDLE database = MsiGetActiveDatabase(install);
+        const auto license = ReadLicenseText(database);
+        if (license.empty()) return ERROR_SUCCESS;
+
+        // FindRelatedProducts supplies installed products that this package can upgrade.
+        DWORD length = 0;
+        wchar_t empty = L'\0';
+        if (MsiGetPropertyW(install, L"WIX_UPGRADE_DETECTED", &empty, &length) != ERROR_MORE_DATA)
+            return ERROR_SUCCESS;
+        std::vector<wchar_t> products(length + 1);
+        DWORD capacity = static_cast<DWORD>(products.size());
+        if (MsiGetPropertyW(install, L"WIX_UPGRADE_DETECTED", products.data(), &capacity) != ERROR_SUCCESS)
+            return ERROR_SUCCESS;
+
+        const std::wstring related(products.data(), capacity);
+        for (size_t offset = 0; offset < related.size();)
+        {
+            const auto end = related.find(L';', offset);
+            const auto product = related.substr(offset, end - offset);
+            if (MsiQueryProductStateW(product.c_str()) == INSTALLSTATE_DEFAULT)
+            {
+                wchar_t cachedPackage[MAX_PATH]{};
+                DWORD pathLength = _countof(cachedPackage);
+                PMSIHANDLE previous;
+                if (MsiGetProductInfoW(product.c_str(), INSTALLPROPERTY_LOCALPACKAGE,
+                        cachedPackage, &pathLength) == ERROR_SUCCESS &&
+                    MsiOpenDatabaseW(cachedPackage, MSIDBOPEN_READONLY, &previous) == ERROR_SUCCESS &&
+                    ReadLicenseText(previous) == license)
+                {
+                    MsiSetPropertyW(install, L"SynoPreviousLicenseMatches", L"1");
+                    break;
+                }
+            }
+            if (end == std::wstring::npos) break;
+            offset = end + 1;
+        }
+    }
+    catch (...) {} // On any error, show the agreement normally.
+    return ERROR_SUCCESS;
 }
 
 extern "C" __declspec(dllexport) UINT __stdcall CheckAndClose(MSIHANDLE hInstall)

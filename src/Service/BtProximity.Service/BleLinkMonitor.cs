@@ -25,7 +25,6 @@ public sealed class BleLinkMonitor : IDisposable
     byte[]? _v1IpSyncKey;
     long _nextRadioTick;
     long _nextPollTick;
-    long _nextUnbindBeaconTick;
     bool _radioOn = true;
     LinkStatus _lastStatus = LinkStatus.Unavailable;
     int _lastRssiRaw = int.MinValue;
@@ -90,7 +89,6 @@ public sealed class BleLinkMonitor : IDisposable
         {
             ResetState();
             LogIssueOnce("no-pairing", $"BLE: 未找到有效配对数据({_v2Store.Path} 或 {_v1Store.Path}),请先完成配对");
-            await TryNotifyUnboundPhonesAsync(ct);
             return LinkStatus.Unavailable;
         }
 
@@ -379,14 +377,24 @@ public sealed class BleLinkMonitor : IDisposable
         _session.Reset(asyncDispose: false);
     }
 
-    async Task TryNotifyUnboundPhonesAsync(CancellationToken ct)
+    public async Task RunUnbindNoticeLoopAsync(CancellationToken ct)
     {
-        var nowTick = Environment.TickCount64;
-        if (nowTick < _nextUnbindBeaconTick) return;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await TryNotifyUnboundPhonesAsync(ct);
+                await Task.Delay(TimeSpan.FromSeconds(12), ct);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    static async Task TryNotifyUnboundPhonesAsync(CancellationToken ct)
+    {
         var revoked = RevokedPcIdStore.LoadRecent();
         if (revoked.Count == 0) return;
 
-        _nextUnbindBeaconTick = nowTick + 12_000;
         var list = new List<(byte[] PcId, string MachineName)>();
         foreach (var r in revoked)
         {

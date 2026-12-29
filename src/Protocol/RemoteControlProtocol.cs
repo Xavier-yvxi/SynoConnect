@@ -573,6 +573,32 @@ public sealed class RemoteControlHost : IDisposable
         }
     }
 
+    // A transport exchanges a single hello/request pair. Only authenticated commands reach the handler.
+    public async Task<byte[]?> ExchangeBleAsync(Func<byte[], Task<byte[]>> exchange, CancellationToken ct)
+    {
+        if (!TryIssueServerHello(DateTimeOffset.UtcNow, out var challenge, out var hello) ||
+            challenge is null || hello is null) return null;
+        try
+        {
+            var req = await exchange(hello).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (!TryVerifyRequest(challenge, req, DateTimeOffset.UtcNow, out var cmd)) return null;
+            return ExecuteSigned(challenge, cmd);
+        }
+        finally
+        {
+            lock (_gate) _outstanding.Remove(Convert.ToHexString(challenge.Nonce));
+        }
+    }
+
+    byte[]? ExecuteSigned(Challenge challenge, RemoteCommand cmd)
+    {
+        RemoteStatusSnapshot snapshot;
+        try { snapshot = _handler(cmd); }
+        catch { snapshot = new RemoteStatusSnapshot("Unknown", false, "", null, 0, Ok: false, Message: "执行远程指令失败"); }
+        return TryBuildSignedResponse(challenge, cmd, SerializeBounded(snapshot), out var frame) ? frame : null;
+    }
+
     async Task HandleClientAsync(TcpClient client)
     {
         try
@@ -600,19 +626,8 @@ public sealed class RemoteControlHost : IDisposable
 
                     NotifyPeerIp((client.Client.RemoteEndPoint as IPEndPoint)?.Address);
 
-                    RemoteStatusSnapshot snapshot;
-                    try
-                    {
-                        snapshot = _handler(cmd);
-                    }
-                    catch
-                    {
-                        snapshot = new RemoteStatusSnapshot("Unknown", false, "", null, 0, Ok: false, Message: "执行远程指令失败");
-                    }
-
-                    var payload = SerializeBounded(snapshot);
-                    if (!TryBuildSignedResponse(challenge, cmd, payload, out var frame) || frame is null)
-                        return;
+                    var frame = ExecuteSigned(challenge, cmd);
+                    if (frame is null) return;
 
                     await stream.WriteAsync(frame, perConn.Token).ConfigureAwait(false);
                     await stream.FlushAsync(perConn.Token).ConfigureAwait(false);

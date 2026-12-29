@@ -1467,7 +1467,7 @@ class ProximityService : Service() {
     }
 
     private fun sendBatteryCommandToPc(cmd: RemoteCommand) {
-        val host = KeyVault.resolvePcIp(this) ?: return
+        val host = KeyVault.resolvePcIp(this).orEmpty()
         if (!KeyVault.isPaired(this)) return
         val appCtx = applicationContext
         batteryExecutor.execute {
@@ -1683,6 +1683,9 @@ class ProximityService : Service() {
             )
         )
         try {
+            svc.addCharacteristic(BluetoothGattCharacteristic(BleRemote.uuid,
+                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE,
+                BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE))
             server.addService(svc)
         } catch (e: SecurityException) {
             Log.e(TAG, "addService 缺少权限: ${e.message}")
@@ -1912,6 +1915,10 @@ class ProximityService : Service() {
             characteristic: BluetoothGattCharacteristic,
         ) {
             when (characteristic.uuid) {
+                BleRemote.uuid -> {
+                    val bytes = runCatching { BleRemote.read(device.address, offset) }.getOrNull()
+                    safeSendResponse(device, requestId, if (bytes != null) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, offset, bytes)
+                }
                 BtpProtocol.RESPONSE_UUID -> {
                     if (offset == 0) {
                         safeSendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, ByteArray(0))
@@ -2006,6 +2013,12 @@ class ProximityService : Service() {
             value: ByteArray?,
         ) {
             val data = value ?: ByteArray(0)
+            if (c.uuid == BleRemote.uuid) {
+                val ok = needsResponse && !prepared && offset == 0 &&
+                    runCatching { BleRemote.write(device.address, data) }.getOrDefault(false)
+                if (needsResponse) safeSendResponse(device, requestId, if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null)
+                return
+            }
             if (c.uuid != BtpProtocol.CHALLENGE_UUID && c.uuid != BtpProtocol.IP_SYNC_UUID) {
                 if (needsResponse) {
                     safeSendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
@@ -2091,7 +2104,7 @@ class ProximityService : Service() {
             return
         }
         val snap = try {
-            PcControlClient.execute(applicationContext, pollHost, RemoteCommand.STATUS)
+            PcControlClient.execute(applicationContext, pollHost, RemoteCommand.STATUS, allowBle = false)
         } catch (_: Exception) {
             null
         }
@@ -2116,7 +2129,7 @@ class ProximityService : Service() {
                     showPcUnboundNotification(matchedName)
                 }
                 Log.w(TAG, "收到电脑「$matchedName」解绑通知，已标记并提醒用户重新配对")
-                notifyStateChanged()
+                recordError("电脑「$matchedName」已解除绑定，请重新扫码配对")
             }
             return true
         }

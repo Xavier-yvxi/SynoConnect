@@ -67,9 +67,18 @@ object InterconnectClient {
     const val OP_ACK_PC_FILE_SAVED: Byte = 18
     const val OP_CLIPBOARD_IMAGE: Byte = 16
     const val OP_REMOTE_INPUT: Byte = 17
+    const val OP_PHONE_UNBOUND: Byte = 19
 
     const val STATUS_OK: Byte = 0
     const val STATUS_NO_DATA: Byte = 1
+
+    fun notifyPcBeforeUnbinding(context: Context, binding: KeyVault.BindingSnapshot): Boolean {
+        val result = execute(
+            context, binding.host, OP_PHONE_UNBOUND, null, null,
+            timeoutMs = 1200, binding = binding, retryDiscovery = false,
+        )
+        return result.ok && result.status == STATUS_OK
+    }
 
     const val MEDIA_PLAY_PAUSE: Byte = 1
     const val MEDIA_NEXT: Byte = 2
@@ -136,6 +145,7 @@ object InterconnectClient {
         port: Int = DEFAULT_PORT,
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
         binding: KeyVault.BindingSnapshot? = null,
+        retryDiscovery: Boolean = true,
     ): InterconnectResult {
         val snap = binding ?: KeyVault.captureBindingSnapshot(context, host)
             ?: return InterconnectResult(ok = false, message = "尚未配对")
@@ -149,7 +159,7 @@ object InterconnectClient {
         if (!KeyVault.isBindingCurrent(context, snap)) {
             return InterconnectResult(ok = false, message = "配对状态已变更")
         }
-        if (context.manualPcIp == null && !first.ok && first.message != null &&
+        if (retryDiscovery && context.manualPcIp == null && !first.ok && first.message != null &&
             (first.message.contains("超时") || first.message.contains("失败") || first.message.contains("未发现"))
         ) {
             val discovered = KeyVault.discoverPcIpThrottledForBinding(context, snap)
@@ -1071,7 +1081,7 @@ object InterconnectClient {
             if (!button.isNullOrBlank()) put("button", button)
             if (!action.isNullOrBlank()) put("action", action)
         }.toString()
-        return execute(context, host, OP_REMOTE_INPUT, meta, null, timeoutMs = 2500)
+        return execute(context, host, OP_REMOTE_INPUT, meta, null, timeoutMs = 800, retryDiscovery = false)
     }
 
     /** 发送局域网 Wake-on-LAN Magic Packet (UDP 端口 9)。 */

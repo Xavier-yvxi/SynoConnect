@@ -17,13 +17,14 @@ namespace BtProximity.App;
 
 public sealed class AppServiceConfig
 {
+    public AppServiceConfig CopyForEdit() => (AppServiceConfig)MemberwiseClone();
     public string? DeviceName { get; set; }
     public string? DeviceAddress { get; set; }
     public double AwayAfterSeconds { get; set; } = 15;
     public double PresentAfterSeconds { get; set; } = 1;
     public bool LockEnabled { get; set; } = true;
     public bool DryRun { get; set; } = false;
-    public string Source { get; set; } = "ble";
+    public string Source { get; set; } = "hybrid";
     public string? P2pHost { get; set; }
     public int P2pPort { get; set; } = 47821;
     public double P2pPollSeconds { get; set; } = 1.5;
@@ -200,7 +201,7 @@ public static partial class SystemBridge
         {
             var jsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(cfg, JsonOpts));
             ProtectedFileStorage.WriteAllBytes(ConfigPath, jsonBytes, restrictAcl: false);
-            return (true, "已保存并热加载生效");
+            return (true, "配置已保存，运行中的服务将自动加载");
         }
         catch (Exception e)
         {

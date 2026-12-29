@@ -86,7 +86,10 @@
             </NavigationView.MenuItems>
 
             <ScrollViewer Padding="32,20,32,32">
-                <Grid HorizontalAlignment="Stretch">
+                <Grid RowDefinitions="Auto,*" RowSpacing="12" HorizontalAlignment="Stretch">
+                    <Button Content="查看本页教程" local:AppLoc.En="View page guide"
+                            HorizontalAlignment="Right" Click="BtnReplayPageGuide_Click" />
+                    <Grid Grid.Row="1">
 
                     <!-- Page 1: 总览 -->
                     <StackPanel x:Name="PageOverview" Spacing="16" Visibility="Visible">
@@ -125,7 +128,7 @@
                                     <Button x:Name="BtnToggleService" Content="启动" Background="#16A34A" Foreground="White" BorderThickness="0" Click="BtnToggleService_Click" />
                                     <Button x:Name="BtnRestartService" Content="重启" local:AppLoc.En="Restart" Click="BtnRestartService_Click" />
                                     <Button x:Name="BtnRunDiagnostics" Content="连接诊断" local:AppLoc.En="Diagnostics" Click="BtnRunDiagnostics_Click" />
-                                    <Button x:Name="BtnShowOnboarding" Content="新手教程" local:AppLoc.En="Guide" Click="BtnShowOnboarding_Click" />
+                                    <Button x:Name="BtnShowOnboarding" Content="初次设置" local:AppLoc.En="First-time setup" Click="BtnShowOnboarding_Click" />
                                     <Button x:Name="BtnCheckUpdate" Content="检查更新" local:AppLoc.En="Check Update" Click="BtnCheckUpdate_Click" />
                                 </StackPanel>
                             </Grid>
@@ -300,6 +303,7 @@
                                    local:AppLoc.En="Click Save after editing; the background service reloads config.json automatically."
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
 
+                        <Button Content="保存规则" local:AppLoc.En="Save rules" Click="BtnSaveRules_Click" Style="{StaticResource AccentButtonStyle}" />
                         <InfoBar x:Name="RulesStatusBar" IsOpen="False" IsClosable="True" />
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
@@ -310,8 +314,8 @@
                                     <ComboBoxItem Content="简体中文" Tag="zh-CN" />
                                     <ComboBoxItem Content="English" Tag="en-US" />
                                 </ComboBox>
-                                <ComboBox x:Name="CmbSource" Header="检测源" local:AppLoc.EnHeader="Detection Source" SelectedIndex="0" Width="320">
-                                    <ComboBoxItem Content="BLE 挑战应答（推荐）" Tag="ble" />
+                                <ComboBox x:Name="CmbSource" Header="检测源" local:AppLoc.EnHeader="Detection Source" SelectedIndex="1" Width="320">
+                                    <ComboBoxItem Content="BLE 挑战应答" Tag="ble" />
                                     <ComboBoxItem Content="Wi-Fi Direct / P2P + BLE 混合" Tag="hybrid" />
                                     <ComboBoxItem Content="仅 Wi-Fi Direct / P2P TCP" Tag="p2p" />
                                     <ComboBoxItem Content="经典蓝牙连接状态" Tag="classic" />
@@ -328,11 +332,11 @@
                                     </Grid.RowDefinitions>
 
                                     <NumberBox x:Name="NumAwaySeconds" Grid.Row="0" Grid.Column="0"
-                                               Header="离开多久后锁屏（秒）" Value="5" Minimum="1" Maximum="300" SpinButtonPlacementMode="Compact" />
+                                               Header="离开多久后锁屏（秒）" Value="15" Minimum="1" Maximum="300" SpinButtonPlacementMode="Compact" />
                                     <NumberBox x:Name="NumPresentSeconds" Grid.Row="0" Grid.Column="1"
-                                               Header="靠近多久后判定在场（秒）" Value="0" Minimum="0" Maximum="60" SpinButtonPlacementMode="Compact" />
+                                               Header="靠近多久后判定在场（秒）" Value="1" Minimum="0" Maximum="60" SpinButtonPlacementMode="Compact" />
                                     <NumberBox x:Name="NumBlePoll" Grid.Row="1" Grid.Column="0"
-                                               Header="BLE 轮询间隔（秒）" Value="2" Minimum="1" Maximum="60" SpinButtonPlacementMode="Compact" />
+                                               Header="BLE 轮询间隔（秒）" Value="5" Minimum="1" Maximum="60" SpinButtonPlacementMode="Compact" />
                                     <NumberBox x:Name="NumBleTimeout" Grid.Row="1" Grid.Column="1"
                                                Header="BLE 扫描超时（秒）" Value="4" Minimum="2" Maximum="30" SpinButtonPlacementMode="Compact" />
                                 </Grid>
@@ -449,7 +453,7 @@
                                            TextWrapping="Wrap" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Text="第 2 步：在下方「解锁组件状态」中点击「一键注册解锁组件」，将 BtProximityCP.dll 注册为系统 Credential Provider。"
                                            TextWrapping="Wrap" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Text="第 3 步：确保下方「IPC 广播开关」已开启并保存，随后按 Win+L 锁屏，携带已配对手机靠近电脑即可测试自动解锁。"
+                                <TextBlock Text="第 3 步：确保下方「IPC 广播开关」已开启并保存，按 Win+L 后，手机一直在附近不会自动解锁。请带手机离开，等系统确认离开后再靠近，或在手机上验证身份并发送解锁指令。"
                                            TextWrapping="Wrap" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Text="救援提示：若登录界面异常，可点击登录界面其他登录方式（PIN/密码）正常进入，或在安全模式执行：reg delete &quot;HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{B7D1A0C2-5E3F-4A6B-9C8D-1F2E3A4B5C6D}&quot; /f"
                                            TextWrapping="Wrap" FontSize="11.5" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
@@ -924,6 +928,7 @@
                     <!-- Page 9: 关于与版本信息 -->
                     <StackPanel x:Name="PageAbout" Spacing="16" Visibility="Collapsed">
                         <TextBlock Text="关于 SynoConnect" local:AppLoc.En="About SynoConnect" Style="{StaticResource TitleTextBlockStyle}" />
+                        <Button Content="完整功能教程" local:AppLoc.En="Complete feature guide" Click="BtnFullGuide_Click" />
 
                         <InfoBar x:Name="AboutMessageBar" IsOpen="False" IsClosable="True" />
 
@@ -942,7 +947,7 @@
                                     <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                         <TextBlock Text="SynoConnect (BtProximity)" FontSize="20" FontWeight="SemiBold" />
                                         <Border Background="#204CC2FF" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
-                                            <TextBlock x:Name="TxtAboutVersion" Text="v0.7.00" FontSize="12" FontWeight="SemiBold" Foreground="#4CC2FF" />
+                                            <TextBlock x:Name="TxtAboutVersion" Text="v0.7.01" FontSize="12" FontWeight="SemiBold" Foreground="#4CC2FF" />
                                         </Border>
                                         <Border Background="#2022C55E" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
                                             <TextBlock Text="MITNC-1.1" FontSize="12" FontWeight="SemiBold" Foreground="#22C55E" />
@@ -973,8 +978,8 @@
                                 <TextBlock Text="• 作者与主要维护者：Xavier-yvxi" local:AppLoc.En="• Author &amp; Maintainer: Xavier-yvxi" TextWrapping="Wrap" />
                                 <TextBlock Text="• 开源贡献者：感谢所有提交 Issue、改进建议与代码贡献的社区开发者。" local:AppLoc.En="• Contributors: Thanks to all community contributors and testers." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Text="• 开源仓库：https://github.com/Xavier-yvxi/SynoConnect" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
-                                <TextBlock Text="• 配套协议与版本：桌面端 v0.7.00 · Android 端 v3.37（BTP1 HMAC-SHA256 / BTP2 硬件 ECDSA P-256）"
-                                           local:AppLoc.En="• Companion Versions: Desktop v0.7.00 · Android v3.37 (BTP1 HMAC-SHA256 / BTP2 Hardware ECDSA P-256)"
+                                <TextBlock Text="• 配套协议与版本：桌面端 v0.7.01 · Android 端 v3.38（BTP1 HMAC-SHA256 / BTP2 硬件 ECDSA P-256）"
+                                           local:AppLoc.En="• Companion Versions: Desktop v0.7.01 · Android v3.38 (BTP1 HMAC-SHA256 / BTP2 Hardware ECDSA P-256)"
                                            TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             </StackPanel>
                         </Border>
@@ -995,6 +1000,7 @@
                         </Border>
                     </StackPanel>
 
+                </Grid>
                 </Grid>
             </ScrollViewer>
         </NavigationView>
@@ -1096,12 +1102,15 @@
                         </StackPanel>
                     </StackPanel>
 
-                    <TextBlock x:Name="TxtPageGuideBody" Text="" FontSize="13.5" LineHeight="22" TextWrapping="Wrap"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-
-                    <Button x:Name="BtnPageGuideClose" Content="我知道了"
-                            HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}"
-                            Click="BtnPageGuideClose_Click" />
+                    <ScrollViewer x:Name="PageGuideScroll" MaxHeight="355" HorizontalScrollMode="Disabled">
+                        <TextBlock x:Name="TxtPageGuideBody" FontSize="13.5" LineHeight="22" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </ScrollViewer>
+                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                        <Button Content="跳过教程" local:AppLoc.En="Skip guide" Click="BtnPageGuideClose_Click" />
+                        <Button x:Name="BtnPageGuideClose" Content="完成" local:AppLoc.En="Done"
+                                Style="{StaticResource AccentButtonStyle}" Click="BtnPageGuideClose_Click" />
+                    </StackPanel>
                 </StackPanel>
             </Border>
         </Grid>

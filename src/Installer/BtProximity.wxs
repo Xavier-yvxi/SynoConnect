@@ -2,7 +2,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="SynoConnect"
            Manufacturer="SynoConnect"
-           Version="0.7.00.0"
+           Version="0.7.01.0"
            ProductCode="$(var.ProductCode)"
            UpgradeCode="{8C9E5E8A-4D2B-4A31-9B1F-6D4C2A7E1B20}"
            Scope="perMachine"
@@ -27,6 +27,23 @@
 
     <UI>
       <ui:WixUI Id="WixUI_Minimal" />
+      <Dialog Id="UpgradeReadyDlg" Width="370" Height="270" Title="[ProductName]">
+        <Control Id="Banner" Type="Bitmap" X="0" Y="0" Width="370" Height="44" Text="WixUI_Bmp_Banner" />
+        <Control Id="Heading" Type="Text" X="20" Y="15" Width="320" Height="22"
+                 Transparent="yes" Text="{\WixUI_Font_Title}!(loc.UpgradeReadyTitle)" />
+        <Control Id="Update" Type="PushButton" X="212" Y="243" Width="80" Height="17"
+                 Default="yes" ElevationShield="yes" Text="!(loc.UpgradeReadyButton)">
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Event="SpawnDialog" Value="OutOfRbDiskDlg" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND (PROMPTROLLBACKCOST=&quot;P&quot; OR NOT PROMPTROLLBACKCOST)" />
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
+          <Publish Event="EnableRollback" Value="False" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Condition="OutOfDiskSpace = 1 AND (OutOfNoRbDiskSpace = 1 OR PROMPTROLLBACKCOST=&quot;F&quot;)" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17"
+                 Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
       <Publish Dialog="ExitDialog"
                Control="Finish"
                Event="DoAction"
@@ -36,6 +53,12 @@
     </UI>
 
     <Binary Id="InstallerActionDll" SourceFile="$(var.StageDir)\InstallerAction.dll" />
+
+    <CustomAction Id="CheckPreviousLicense"
+                  BinaryRef="InstallerActionDll"
+                  DllEntry="CheckPreviousLicense"
+                  Execute="immediate"
+                  Return="check" />
 
     <CustomAction Id="CheckAndCloseRunningApp"
                   BinaryRef="InstallerActionDll"
@@ -89,7 +112,10 @@
                   Return="ignore" />
 
     <InstallUISequence>
+      <Custom Action="CheckPreviousLicense" After="FindRelatedProducts" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
       <Custom Action="CheckAndCloseRunningApp" Before="ExecuteAction" Condition="NOT Installed OR UPGRADINGPRODUCTCODE OR REINSTALL OR REMOVE" />
+      <Show Dialog="UpgradeReadyDlg" Before="WelcomeEulaDlg" Condition="NOT Installed AND SynoPreviousLicenseMatches" />
+      <Show Dialog="override WelcomeEulaDlg" Before="ProgressDlg" Condition="NOT Installed AND NOT SynoPreviousLicenseMatches" />
     </InstallUISequence>
 
     <InstallExecuteSequence>

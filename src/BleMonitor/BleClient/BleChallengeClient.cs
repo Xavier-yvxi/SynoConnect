@@ -594,11 +594,12 @@ public static class BleChallengeClient
         TimeSpan timeout,
         CancellationToken ct,
         ulong? requiredAddress = null,
-        IReadOnlyCollection<ulong>? excludedAddresses = null)
+        IReadOnlyCollection<ulong>? excludedAddresses = null,
+        Guid? advertisedService = null)
     {
         var tcs = new TaskCompletionSource<(ulong, BluetoothAddressType, int)>(TaskCreationOptions.RunContinuationsAsynchronously);
         var w = new BluetoothLEAdvertisementWatcher { ScanningMode = BluetoothLEScanningMode.Active };
-        w.AdvertisementFilter.Advertisement.ServiceUuids.Add(ServiceUuid);
+        w.AdvertisementFilter.Advertisement.ServiceUuids.Add(advertisedService ?? ServiceUuid);
         Windows.Foundation.TypedEventHandler<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementReceivedEventArgs> onReceived =
             (_, a) =>
             {

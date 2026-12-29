@@ -1,6 +1,6 @@
-﻿#Requires -RunAsAdministrator
+#Requires -RunAsAdministrator
 # 以管理员身份运行。安装 BtProximity 服务(SYSTEM,开机自启,崩溃自动重启)。
-# 首次安装会生成 DryRun=true 的配置:只记日志,不真正锁屏。
+# 首次安装使用混合检测并启用自动锁屏，已有配置保留。
 $ErrorActionPreference = 'Stop'
 
 $src = Join-Path $PSScriptRoot 'service'
@@ -86,7 +86,7 @@ Copy-Item -Path "$src\*" -Destination $dst -Recurse -Force
 $cfg = Join-Path $cfgDir 'config.json'
 Assert-NotReparsePoint $cfg
 if (-not (Test-Path -LiteralPath $cfg)) {
-    $json = '{ "DeviceName": null, "DeviceAddress": null, "AwayAfterSeconds": 15, "PresentAfterSeconds": 3, "LockEnabled": true, "DryRun": true }'
+    $json = '{ "DeviceName": null, "DeviceAddress": null, "AwayAfterSeconds": 15, "PresentAfterSeconds": 1, "Source": "hybrid", "BlePollSeconds": 5, "BleScanTimeoutSeconds": 4, "BleRequireUnlocked": false, "LockEnabled": true, "DryRun": false, "Language": "zh-CN" }'
     Set-Content -LiteralPath $cfg -Value $json -Encoding UTF8
 }
 Protect-AdminPath $cfg $false

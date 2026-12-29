@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Security.Cryptography;
@@ -138,6 +138,9 @@ public sealed partial class MainWindow : Window
         {
             ShowOnboarding(0);
         }
+        _pageGuidesReady = true;
+        if (!App.LaunchedMinimized && OnboardingOverlay.Visibility != Visibility.Visible)
+            TryShowPageGuideOnce("overview");
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _timer.Tick += (_, _) =>
@@ -470,10 +473,31 @@ public sealed partial class MainWindow : Window
         if (tag == "interconnect") { RefreshSavedDevicesUi(); RefreshInterconnectTargets(); RefreshToastDiagStatus(); }
         if (tag == "devices") RefreshDevicesPage();
 
-        if (OnboardingOverlay.Visibility != Visibility.Visible)
+        if (_pageGuidesReady && OnboardingOverlay.Visibility != Visibility.Visible)
         {
             TryShowPageGuideOnce(tag);
         }
+    }
+
+    string _lastPolicyAuth = "暂无";
+
+    void RenderPolicy()
+    {
+        var source = _config.Source;
+        var dryRun = _config.DryRun;
+        var lockEnabled = _config.LockEnabled;
+        var awaySec = _config.AwayAfterSeconds;
+        var presentSec = _config.PresentAfterSeconds;
+        var modeText = source.ToLowerInvariant() switch
+        {
+            "ble" => "BLE 挑战应答",
+            "hybrid" => "P2P + BLE 混合",
+            "p2p" => "Wi-Fi Direct / P2P",
+            _ => "经典蓝牙"
+        };
+        var dryText = dryRun ? "演练模式（不锁屏）" : (lockEnabled ? "自动锁屏已开启" : "自动锁屏已关闭");
+        OverviewSummaryText.Text =
+            $"检测源：{modeText}\n离开锁屏：断开 {awaySec:0.###} 秒后触发\n靠近判定：{presentSec:0.###} 秒\n锁屏模式：{dryText}\n最近认证：{_lastPolicyAuth}";
     }
 
     void RefreshStatusAndLogs(bool forceLogRead = false)
@@ -481,11 +505,6 @@ public sealed partial class MainWindow : Window
         if (_closed) return;
         if (Interlocked.CompareExchange(ref _refreshingStatus, 1, 0) != 0) return;
 
-        var source = _config.Source;
-        var dryRun = _config.DryRun;
-        var lockEnabled = _config.LockEnabled;
-        var awaySec = _config.AwayAfterSeconds;
-        var presentSec = _config.PresentAfterSeconds;
         var ipcEnabled = _config.IpcEnabled;
         var isAdmin = _isAdmin;
         var overviewVisible = PageOverview.Visibility == Visibility.Visible;
@@ -628,16 +647,8 @@ public sealed partial class MainWindow : Window
                         P2pHostMismatchBar.IsOpen = false;
                     }
 
-                    var modeText = source.ToLowerInvariant() switch
-                    {
-                        "ble" => "BLE 挑战应答",
-                        "hybrid" => "P2P + BLE 混合",
-                        "p2p" => "Wi-Fi Direct / P2P",
-                        _ => "经典蓝牙"
-                    };
-                    var dryText = dryRun ? "演练模式（不锁屏）" : (lockEnabled ? "自动锁屏已开启" : "自动锁屏已关闭");
-                    OverviewSummaryText.Text =
-                        $"检测源：{modeText}\n离开锁屏：断开 {awaySec:0.#} 秒后触发\n靠近判定：{presentSec:0.#} 秒\n锁屏模式：{dryText}\n最近认证：{summary.LastAuthText}";
+                    _lastPolicyAuth = summary.LastAuthText;
+                    RenderPolicy();
 
                     var pairStatus = (hasV1, hasV2) switch
                     {
@@ -750,6 +761,7 @@ public sealed partial class MainWindow : Window
     void LoadConfigIntoUi()
     {
         _config = SystemBridge.LoadConfig();
+        RenderPolicy();
 
         CmbSource.SelectedIndex = _config.Source.ToLowerInvariant() switch
         {
@@ -988,7 +1000,7 @@ public sealed partial class MainWindow : Window
 
     void BtnSaveRules_Click(object sender, RoutedEventArgs e)
     {
-        var selectedTag = (CmbSource.SelectedItem as ComboBoxItem)?.Tag as string ?? "ble";
+        var selectedTag = (CmbSource.SelectedItem as ComboBoxItem)?.Tag as string ?? "hybrid";
         if (double.IsNaN(NumAwaySeconds.Value) || double.IsNaN(NumPresentSeconds.Value) ||
             double.IsNaN(NumBlePoll.Value) || double.IsNaN(NumBleTimeout.Value) ||
             double.IsNaN(NumP2pPort.Value) || double.IsNaN(NumP2pTimeout.Value) ||
@@ -1003,28 +1015,35 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _config.Source = selectedTag;
-        _config.P2pHost = string.IsNullOrWhiteSpace(TxtP2pHost.Text) ? null : TxtP2pHost.Text.Trim();
-        _config.P2pPort = (int)Math.Round(NumP2pPort.Value);
-        _config.P2pTimeoutSeconds = NumP2pTimeout.Value;
-        _config.AwayAfterSeconds = NumAwaySeconds.Value;
-        _config.PresentAfterSeconds = NumPresentSeconds.Value;
-        _config.BlePollSeconds = NumBlePoll.Value;
-        _config.BleScanTimeoutSeconds = NumBleTimeout.Value;
-        _config.LockEnabled = SwLockEnabled.IsOn;
-        _config.DryRun = SwDryRun.IsOn;
-        _config.BleRequireUnlocked = SwRequireUnlocked.IsOn;
-        _config.PauseMediaOnAwayLock = SwPauseMediaOnLock.IsOn;
-        _config.ResumeMediaOnPresentUnlock = SwResumeMediaOnUnlock.IsOn;
-        _config.TrustedWifiSsids = string.IsNullOrWhiteSpace(TxtTrustedWifiSsids.Text) ? null : TxtTrustedWifiSsids.Text.Trim();
-        _config.OnPresentUnlockCommand = string.IsNullOrWhiteSpace(TxtOnPresentUnlockCmd.Text) ? null : TxtOnPresentUnlockCmd.Text.Trim();
-        _config.HybridRequireNearBle = SwHybridRequireNearBle.IsOn;
-        _config.UseRssiFilter = SwRssiFilter.IsOn;
-        _config.RssiAlpha = NumRssiAlpha.Value;
-        _config.RssiNearThreshold = NumRssiNear.Value;
-        _config.RssiFarThreshold = NumRssiFar.Value;
+        var draft = _config.CopyForEdit();
+        draft.Source = selectedTag;
+        draft.P2pHost = string.IsNullOrWhiteSpace(TxtP2pHost.Text) ? null : TxtP2pHost.Text.Trim();
+        draft.P2pPort = (int)Math.Round(NumP2pPort.Value);
+        draft.P2pTimeoutSeconds = NumP2pTimeout.Value;
+        draft.AwayAfterSeconds = NumAwaySeconds.Value;
+        draft.PresentAfterSeconds = NumPresentSeconds.Value;
+        draft.BlePollSeconds = NumBlePoll.Value;
+        draft.BleScanTimeoutSeconds = NumBleTimeout.Value;
+        draft.LockEnabled = SwLockEnabled.IsOn;
+        draft.DryRun = SwDryRun.IsOn;
+        draft.BleRequireUnlocked = SwRequireUnlocked.IsOn;
+        draft.PauseMediaOnAwayLock = SwPauseMediaOnLock.IsOn;
+        draft.ResumeMediaOnPresentUnlock = SwResumeMediaOnUnlock.IsOn;
+        draft.TrustedWifiSsids = string.IsNullOrWhiteSpace(TxtTrustedWifiSsids.Text) ? null : TxtTrustedWifiSsids.Text.Trim();
+        draft.OnPresentUnlockCommand = string.IsNullOrWhiteSpace(TxtOnPresentUnlockCmd.Text) ? null : TxtOnPresentUnlockCmd.Text.Trim();
+        draft.HybridRequireNearBle = SwHybridRequireNearBle.IsOn;
+        draft.UseRssiFilter = SwRssiFilter.IsOn;
+        draft.RssiAlpha = NumRssiAlpha.Value;
+        draft.RssiNearThreshold = NumRssiNear.Value;
+        draft.RssiFarThreshold = NumRssiFar.Value;
 
-        var (ok, msg) = SystemBridge.SaveConfig(_config);
+        var (ok, msg) = SystemBridge.SaveConfig(draft);
+        if (ok)
+        {
+            _config = draft;
+            RenderPolicy();
+            msg = $"规则已保存，离开 {_config.AwayAfterSeconds:0.###} 秒，靠近 {_config.PresentAfterSeconds:0.###} 秒。运行中的服务将自动加载。";
+        }
         ShowInfoBar(RulesStatusBar, ok, msg);
         RefreshStatusAndLogs();
     }
@@ -1547,43 +1566,22 @@ public sealed partial class MainWindow : Window
     static readonly (string Glyph, string Title, string Body)[] OnboardingSteps =
     {
         ("\uE702", "第 1 步：确认后台服务已启动",
-            "SynoConnect 后台服务负责检测手机靠近与离开，从而实现自动解锁与自动锁屏。先确认服务处于运行状态，再继续下一步。"),
+            "后台服务负责近场检测与遥控。确认本页显示后台服务正在运行；若没启动，可点击下方按钮。桌面程序打开后，还可以接收文件、剪贴板和手机通知。"),
         ("\uED14", "第 2 步：手机扫码绑定这台电脑",
-            "打开手机端 SynoConnect，点击「配对电脑 → 扫描二维码」扫描下方二维码即可完成绑定。同一台手机可同时绑定家里和公司的多台电脑，靠近自动无感切换。"),
+            "打开手机端「配对」扫描下方二维码，再确认两端连同一 Wi-Fi。手机找不到电脑时，可从 Windows 总览的连接诊断找到 WLAN IP。重新生成二维码会替换旧密钥。"),
         ("\uE72E", "第 3 步：启用靠近自动解锁（推荐）",
-            "完成扫码后「离开自动锁屏」已自动生效。如需「走近自动输入密码解锁 Windows」，可点击下方按钮前往「安全与解锁」开启并保存登录凭据。其他进阶功能（剪贴板、文件互传、投屏等）在您首次点进对应页面时会自动弹出简短教程。"),
-    };
-
-    static readonly Dictionary<string, (string Glyph, string Title, string Body)> PageGuideDefinitions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["rules"] = ("\uE713", "规则与防误锁指南",
-            "1. 离开超时：决定手机离开后等待多少秒再锁屏，建议 15~30 秒避免起身倒水误锁。\n" +
-            "2. RSSI 距离滤波：开启后可按蓝牙信号强度精准区分靠近/离开距离。\n" +
-            "3. 受信任 Wi-Fi：填写家里的 Wi-Fi 名称后，连着该 Wi-Fi 时不会自动锁屏。"),
-        ["security"] = ("\uE72E", "Windows 自动解锁配置指南",
-            "1. 点击「启用凭据提供程序」注册系统解锁组件。\n" +
-            "2. 输入一次您的 Windows 账户密码并保存（使用本机 DPAPI 加密，不上传云端）。\n" +
-            "3. 之后手机靠近电脑时即可自动唤醒并安全解锁桌面。"),
-        ["clipboard"] = ("\uE8C8", "双向剪贴板同步指南",
-            "1. 电脑与手机在同一局域网下，复制文字会自动双向同步。\n" +
-            "2. 手机端在「保活与设置」开启「手机截屏自动推送」后，手机截屏也会自动进电脑剪贴板。\n" +
-            "3. 含配对密钥的敏感文本会被自动拦截，不会误同步。"),
-        ["interconnect"] = ("\uE8AB", "设备互联与文件互传指南",
-            "1. 拖入文件：长按拖动文件时右下角会自动弹出悬浮投送区，松手即发往手机。\n" +
-            "2. 右键菜单：任意文件/文件夹右键选择「发送到手机」即可加密高速直传。\n" +
-            "3. 手机投屏：支持电脑大屏查看并鼠标反控手机（横屏自动旋转）。"),
-        ["devices"] = ("\uE8EA", "多设备管理与解绑提醒",
-            "1. 支持保存多台手机档案并指定 1 台为主设备（负责近场锁屏/解锁）。\n" +
-            "2. 点击「解除当前绑定」后，旧手机下次靠近本电脑时会自动收到「已被电脑解绑」弹窗提醒，防止误以为还在保护中。"),
+            "在「规则」先用演练模式测试离开检测。要使用靠近解锁，先到「安全与解锁」注册组件并保存 Windows 凭据，再手动锁屏验证。其他功能可以在「关于」打开完整教程。"),
     };
 
     int _onboardingStep;
+    bool _pageGuidesReady;
     string? _activePageGuideTag;
     Microsoft.UI.Xaml.Media.Animation.Storyboard? _onboardingAnim;
 
     void ShowOnboarding(int step = 0)
     {
         PageGuideOverlay.Visibility = Visibility.Collapsed;
+        _activePageGuideTag = null;
         _onboardingStep = Math.Clamp(step, 0, OnboardingSteps.Length - 1);
         RenderOnboardingStep(direction: 0);
         OnboardingOverlay.Opacity = 0;
@@ -1762,18 +1760,25 @@ public sealed partial class MainWindow : Window
 
     void TryShowPageGuideOnce(string tag)
     {
-        if (string.IsNullOrWhiteSpace(tag) || !PageGuideDefinitions.TryGetValue(tag, out var guide))
+        if (!PageGuideDefinitions.ContainsKey(tag))
             return;
         _config.SeenPageGuides ??= [];
         if (_config.SeenPageGuides.Contains(tag, StringComparer.OrdinalIgnoreCase))
             return;
 
+        ShowPageGuide(tag);
+    }
+
+    void ShowPageGuide(string tag)
+    {
+        if (!PageGuideDefinitions.TryGetValue(tag, out var guide)) return;
         _activePageGuideTag = tag;
         PageGuideIcon.Glyph = guide.Glyph;
         TxtPageGuideTitle.Text = guide.Title;
         TxtPageGuideBody.Text = guide.Body;
-        PageGuideOverlay.Opacity = 0;
+        PageGuideOverlay.Opacity = 1;
         PageGuideOverlay.Visibility = Visibility.Visible;
+        PageGuideScroll.ChangeView(null, 0, null, disableAnimation: true);
 
         try
         {

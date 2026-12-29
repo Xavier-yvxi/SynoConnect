@@ -87,6 +87,7 @@ object KeyVault {
         val pcIdB64: String,
         val epoch: Long,
         val host: String,
+        val savedProfileOnly: Boolean = false,
     )
 
     private fun nextPairingEpochLocked(prefs: android.content.SharedPreferences): Long =
@@ -109,11 +110,33 @@ object KeyVault {
     }
 
     @Synchronized
+    fun captureUnbindSnapshot(ctx: Context, profile: SavedPcProfile?): BindingSnapshot? {
+        if (profile == null || pcId(ctx)?.let { b64(it) == profile.pcIdB64 } == true)
+            return captureBindingSnapshot(ctx, resolvePcIp(ctx) ?: profile?.ip)
+        val saved = listSavedPcs(ctx).firstOrNull { it.pcIdB64 == profile.pcIdB64 && !it.unboundByPc }
+            ?: return null
+        val host = saved.ip?.takeIf { it.isNotBlank() } ?: return null
+        if (!hasKeyForPc(ctx, saved.pcIdB64)) return null
+        val id = try {
+            android.util.Base64.decode(saved.pcIdB64, android.util.Base64.NO_WRAP)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (id.size != 16) return null
+        val epoch = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("pairingEpoch", 1L)
+        return BindingSnapshot(id, saved.pcIdB64, epoch, host, savedProfileOnly = true)
+    }
+
+    @Synchronized
     fun isBindingCurrent(ctx: Context, snapshot: BindingSnapshot): Boolean {
-        val cur = pcId(ctx) ?: return false
-        if (!MessageDigest.isEqual(cur, snapshot.pcId)) return false
         val ep = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("pairingEpoch", 1L)
-        return ep == snapshot.epoch
+        if (ep != snapshot.epoch) return false
+        if (snapshot.savedProfileOnly) {
+            return listSavedPcs(ctx).any { it.pcIdB64 == snapshot.pcIdB64 && !it.unboundByPc } &&
+                hasKeyForPc(ctx, snapshot.pcIdB64)
+        }
+        val cur = pcId(ctx) ?: return false
+        return MessageDigest.isEqual(cur, snapshot.pcId)
     }
 
     @Synchronized
@@ -415,7 +438,7 @@ object KeyVault {
     }
 
     var Context.requireUnlocked: Boolean
-        get() = getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("requireUnlocked", true)
+        get() = getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("requireUnlocked", false)
         set(v) { getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("requireUnlocked", v).apply() }
 
     var Context.autoStartOnBoot: Boolean
@@ -494,6 +517,7 @@ object KeyVault {
         val list = listSavedPcs(ctx).toMutableList()
         val idx = list.indexOfFirst { it.pcIdB64 == revokedB64 }
         if (!isActive && idx < 0) return null
+        if (list.getOrNull(idx)?.unboundByPc == true) return null
 
         val displayName = when {
             idx >= 0 && list[idx].name.isNotBlank() -> list[idx].name

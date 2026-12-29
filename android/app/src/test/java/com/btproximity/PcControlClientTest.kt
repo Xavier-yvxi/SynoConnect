@@ -15,6 +15,39 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 class PcControlClientTest {
+    @Test fun bleRequiresVerifiedPeerCurrentApprovalAndSignedReceipt() {
+        val key = ByteArray(32) { it.toByte() }
+        val id = ByteArray(16)
+        val nonce = ByteArray(25).also { it[0] = BtpProtocol.VERSION }
+        val cmd = RemoteCommand.UNLOCK_ONCE
+        var approved = false
+        val session = BleCommandSession(cmd, PcControlClient.hmacAuth(id) { hmac(key, it) }) { approved }
+        fun send(kind: Int, bytes: ByteArray): Boolean {
+            for (i in bytes.indices step 17) {
+                val end = minOf(i + 17, bytes.size)
+                val tag = kind + if (end == bytes.size) 128 else 0
+                if (!session.write("pc", byteArrayOf(tag.toByte(), (i shr 8).toByte(), i.toByte()) +
+                        bytes.copyOfRange(i, end))) return false
+            }
+            return true
+        }
+        val hello = buildServerHello(key, id, nonce)
+        assertFalse(send(1, hello))
+        approved = true
+        assertFalse(send(1, buildServerHello(ByteArray(32), id, nonce)))
+        assertNull(session.read("pc", 0))
+        assertTrue(send(1, hello))
+        assertNull(session.read("other", 0))
+        assertEquals(33, session.read("pc", 0)!!.size)
+        approved = false
+        assertNull(session.read("pc", 0))
+        approved = true
+        val json = """{"ok":true,"locked":false,"state":"Present","source":"ble","keepAliveSeconds":0}""".toByteArray()
+        assertFalse(send(2, buildSignedResponseFrame(ByteArray(32), id, nonce, cmd.code, json)))
+        assertTrue(send(2, buildSignedResponseFrame(key, id, nonce, cmd.code, json)))
+        assertTrue(session.result.get().ok)
+        assertNull(session.read("pc", 0))
+    }
     private fun hmac(key: ByteArray, msg: ByteArray): ByteArray =
         Mac.getInstance("HmacSHA256").run {
             init(SecretKeySpec(key, "HmacSHA256"))

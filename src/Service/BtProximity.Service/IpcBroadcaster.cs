@@ -14,8 +14,14 @@ public sealed class IpcBroadcaster : IDisposable
     // 仅串行化 Configure/Dispose 生命周期变更；RunLoopAsync 与 UpdateState 绝不获取此锁，杜绝死锁。
     readonly object _lifecycleGate = new();
     int _lastState = (int)PresenceState.Unknown;
-    int _unlockOncePending;
-    long _unlockPulseUntilTickMs;
+    readonly UnlockGate _grants;
+    public IpcBroadcaster(PresenceOptions options) => _grants = new(options);
+
+    public void ObservePhysicalLink(DateTimeOffset now, LinkStatus link)
+    {
+        lock (_grants)
+            _grants.Observe(now, link, SessionState.QueryConsole() == ConsoleSessionState.Locked, Environment.TickCount64);
+    }
     CancellationTokenSource? _cts;
     Task? _loop;
     Task? _stoppingLoop;
@@ -151,16 +157,18 @@ public sealed class IpcBroadcaster : IDisposable
         if (!_enabled) return false;
         var dur = pulseDuration ?? TimeSpan.FromSeconds(10);
         if (dur < TimeSpan.FromSeconds(1)) dur = TimeSpan.FromSeconds(1);
-        Volatile.Write(ref _unlockPulseUntilTickMs, Environment.TickCount64 + (long)dur.TotalMilliseconds);
-        Volatile.Write(ref _unlockOncePending, 1);
+        lock (_grants)
+        {
+            if (SessionState.QueryConsole() != ConsoleSessionState.Locked) return false;
+            _grants.RequestPhone(Environment.TickCount64, (long)dur.TotalMilliseconds);
+        }
         return true;
     }
 
     /// <summary>取消尚未结束的远程解锁脉冲(例如收到立即锁屏指令时)。</summary>
     public void CancelUnlockPulse()
     {
-        Volatile.Write(ref _unlockPulseUntilTickMs, 0);
-        Volatile.Write(ref _unlockOncePending, 0);
+        lock (_grants) _grants.Cancel();
     }
 
     DateTime TryGetKeyMtimeUtc()
@@ -223,17 +231,24 @@ public sealed class IpcBroadcaster : IDisposable
                     continue;
                 }
 
-                // 将 PresenceState 映射为 CP 所需的靠近布尔态：Present=true，Away/Unknown=false
-                // 从而确保 Present -> Unknown(如禁用蓝牙/撤销配对/BLE异常)立即发送 DeviceAway
+                // 每条新连接都从未授权状态开始，只有一次性授权才可发送 DeviceNear。
+                // 短暂保持仅限本次管道连接，避免登录组件尚未提交就收到 DeviceAway。
                 bool? sentNear = null;
+                long holdUntil = 0;
                 long nextHeartbeatTickMs = 0;
                 while (server.IsConnected && !ct.IsCancellationRequested)
                 {
                     var nowTick = Environment.TickCount64;
-                    var pulseActive = nowTick < Volatile.Read(ref _unlockPulseUntilTickMs);
-                    var forceNear = Interlocked.Exchange(ref _unlockOncePending, 0) == 1;
-                    var cur = (PresenceState)Volatile.Read(ref _lastState);
-                    var isNear = cur == PresenceState.Present || pulseActive || forceNear;
+                    // A new LogonUI connection must never inherit a previous unlock.
+                    bool forceNear, locked;
+                    lock (_grants)
+                    {
+                        locked = SessionState.QueryConsole() == ConsoleSessionState.Locked;
+                        var cur = (PresenceState)Volatile.Read(ref _lastState);
+                        forceNear = _grants.TryConsume(locked, cur == PresenceState.Present, nowTick);
+                    }
+                    if (forceNear) holdUntil = nowTick + 2000;
+                    var isNear = forceNear || (locked && sentNear == true && nowTick < holdUntil);
 
                     try
                     {
