@@ -79,17 +79,31 @@ public sealed partial class PhoneMirrorWindow : Window
     int _streamOrigW;
     int _streamOrigH;
     bool? _lastIsLandscape;
+    int _lastFitFrameW;
+    int _lastFitFrameH;
+    bool _hoveringToolbar;
+    bool _resizingAspect;
+    readonly DispatcherTimer _toolbarHideTimer = new() { Interval = TimeSpan.FromMilliseconds(750) };
 
     public PhoneMirrorWindow(Action onStopRequested)
     {
         _onStopRequested = onStopRequested;
         InitializeComponent();
-        AppWindow.Resize(new SizeInt32(470, 900));
+        AppWindow.Resize(new SizeInt32(430, 880));
+        InitControls();
         var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
         if (File.Exists(icoPath)) AppWindow.SetIcon(icoPath);
+        _toolbarHideTimer.Tick += (_, _) =>
+        {
+            _toolbarHideTimer.Stop();
+            if (!_hoveringToolbar && TxtPhoneInput.FocusState == FocusState.Unfocused)
+                SetToolbarsVisible(showTop: false, showBottom: false);
+        };
+        SizeChanged += OnMirrorWindowSizeChanged;
         Closed += (_, _) =>
         {
             _closed = true;
+            _toolbarHideTimer.Stop();
             _ = StopAndCancelSessionAsync();
             lock (_blitGate)
             {
@@ -100,6 +114,66 @@ public sealed partial class PhoneMirrorWindow : Window
             _wb = null;
             _onStopRequested();
         };
+    }
+
+    void SetToolbarsVisible(bool showTop, bool showBottom)
+    {
+        TopToolbar.Opacity = showTop ? 1 : 0;
+        TopToolbar.IsHitTestVisible = showTop;
+        BottomToolbar.Opacity = showBottom ? 1 : 0;
+        BottomToolbar.IsHitTestVisible = showBottom;
+    }
+
+    void RootMirrorGrid_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        var h = RootMirrorGrid.ActualHeight;
+        if (h <= 0) return;
+        var y = e.GetCurrentPoint(RootMirrorGrid).Position.Y;
+        var edgePx = Math.Max(56, TopToolbar.ActualHeight);
+        bool nearTop = y <= edgePx;
+        bool nearBottom = y >= h - Math.Max(72, BottomToolbar.ActualHeight) || TxtPhoneInput.FocusState != FocusState.Unfocused;
+        if (nearTop || nearBottom || _hoveringToolbar)
+        {
+            _toolbarHideTimer.Stop();
+            SetToolbarsVisible(
+                showTop: nearTop || (_hoveringToolbar && TopToolbar.Opacity > 0.5),
+                showBottom: nearBottom || (_hoveringToolbar && BottomToolbar.Opacity > 0.5));
+        }
+        else if (TopToolbar.Opacity > 0 || BottomToolbar.Opacity > 0)
+        {
+            if (!_toolbarHideTimer.IsEnabled) _toolbarHideTimer.Start();
+        }
+    }
+
+    void RootMirrorGrid_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_hoveringToolbar && TxtPhoneInput.FocusState == FocusState.Unfocused)
+            _toolbarHideTimer.Start();
+    }
+
+    void Toolbar_PointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _hoveringToolbar = true;
+        _toolbarHideTimer.Stop();
+    }
+
+    void Toolbar_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _hoveringToolbar = false;
+        if (TxtPhoneInput.FocusState == FocusState.Unfocused)
+            _toolbarHideTimer.Start();
+    }
+
+    void TxtPhoneInput_GotFocus(object sender, RoutedEventArgs e)
+    {
+        _toolbarHideTimer.Stop();
+        SetToolbarsVisible(showTop: TopToolbar.Opacity > 0.5, showBottom: true);
+    }
+
+    void TxtPhoneInput_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (!_hoveringToolbar)
+            _toolbarHideTimer.Start();
     }
 
     async Task StopAndCancelSessionAsync()
@@ -159,6 +233,11 @@ public sealed partial class PhoneMirrorWindow : Window
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_closed) return;
+            if (!ReferenceEquals(_activeSession, mySession)) return;
+            _rtt = -1;
+            _lastPing = 0;
+            BtnDark.IsChecked = false;
+            _userFocused = false;
             TxtMirrorStatus.Text = "已连接 · 等待首帧画面…";
         });
 
@@ -207,11 +286,28 @@ public sealed partial class PhoneMirrorWindow : Window
                 else if (pktType == PktStatus)
                 {
                     var msg = System.Text.Encoding.UTF8.GetString(plainBuf, 0, plainLen);
+                    var receivedAt = Environment.TickCount64;
                     DispatcherQueue.TryEnqueue(() =>
                     {
+                        if (_closed || !ReferenceEquals(_activeSession, mySession)) return;
+                        if (msg.StartsWith("RTT:", StringComparison.Ordinal) && long.TryParse(msg.AsSpan(4), out var sent))
+                        {
+                            if (sent == _lastPing && sent > 0)
+                            {
+                                _rtt = Math.Max(0, receivedAt - sent);
+                                _lastPing = 0;
+                            }
+                            return;
+                        }
                         if (!_closed)
                         {
+                            if (msg == "设备不支持熄屏投屏") BtnDark.IsChecked = false;
                             TxtMirrorHint.Text = msg;
+                            if (msg.Contains("失败") || msg.Contains("不支持") || msg.Contains("无法"))
+                            {
+                                SetToolbarsVisible(true, false);
+                                _toolbarHideTimer.Start();
+                            }
                             if (TxtWaitingOverlay.Visibility == Visibility.Visible)
                                 TxtMirrorStatus.Text = msg;
                         }
@@ -224,7 +320,11 @@ public sealed partial class PhoneMirrorWindow : Window
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (!_closed) TxtMirrorStatus.Text = "投屏连接已断开";
+                if (!_closed && (_activeSession == null || ReferenceEquals(_activeSession, mySession)))
+                {
+                    BtnDark.IsChecked = false;
+                    TxtMirrorStatus.Text = "投屏连接已断开";
+                }
             });
         }
         finally
@@ -369,7 +469,7 @@ public sealed partial class PhoneMirrorWindow : Window
                 if (now - _fpsTickBase >= 1000)
                 {
                     var fps = _frameCount * 1000.0 / (now - _fpsTickBase);
-                    TxtMirrorStatus.Text = $"H.264 硬解 · {ow}×{oh} · {fps:0.0} FPS";
+                    TxtMirrorStatus.Text = $"H.264 硬解 · {ow}×{oh} · {fps:0.0} FPS · {RttText}";
                     _frameCount = 0;
                     _fpsTickBase = now;
                 }
@@ -394,30 +494,94 @@ public sealed partial class PhoneMirrorWindow : Window
     {
         if (_closed || frameW <= 0 || frameH <= 0) return;
         bool isLandscape = frameW > frameH;
-        if (_lastIsLandscape == isLandscape) return;
+        if (_lastIsLandscape == isLandscape && _lastFitFrameW == frameW && _lastFitFrameH == frameH) return;
         _lastIsLandscape = isLandscape;
+        _lastFitFrameW = frameW;
+        _lastFitFrameH = frameH;
+        if (!IsNormal || RestoreBounds(frameW, frameH)) return;
         try
         {
             var area = Microsoft.UI.Windowing.DisplayArea
                 .GetFromWindowId(AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary)
                 .WorkArea;
-            int targetW, targetH;
+            int chromeW = Math.Max(0, AppWindow.Size.Width - AppWindow.ClientSize.Width);
+            int chromeH = Math.Max(0, AppWindow.Size.Height - AppWindow.ClientSize.Height);
+            if (chromeH == 0) chromeH = 38;
+            if (chromeW == 0) chromeW = 16;
+
+            int maxClientW = Math.Max(320, area.Width - chromeW - 24);
+            int maxClientH = Math.Max(420, (int)(area.Height * 0.90) - chromeH);
+            int clientW, clientH;
             if (isLandscape)
             {
-                targetW = Math.Min(1080, Math.Max(640, area.Width - 60));
-                int chromeH = 120;
-                int contentH = (int)Math.Round(targetW * (double)frameH / frameW);
-                targetH = Math.Min(area.Height - 40, contentH + chromeH);
+                clientW = Math.Min(1080, maxClientW);
+                clientH = (int)Math.Round(clientW * (double)frameH / frameW);
+                if (clientH > maxClientH)
+                {
+                    clientH = maxClientH;
+                    clientW = (int)Math.Round(clientH * (double)frameW / frameH);
+                }
             }
             else
             {
-                targetH = Math.Min(900, Math.Max(600, area.Height - 40));
-                targetW = Math.Min(500, Math.Max(380, (int)Math.Round((targetH - 120) * (double)frameW / frameH) + 32));
+                clientH = Math.Min(920, maxClientH);
+                clientW = (int)Math.Round(clientH * (double)frameW / frameH);
+                if (clientW > maxClientW)
+                {
+                    clientW = maxClientW;
+                    clientH = (int)Math.Round(clientW * (double)frameH / frameW);
+                }
             }
-            AppWindow.Resize(new SizeInt32(targetW, targetH));
+
+            int targetW = clientW + chromeW;
+            int targetH = clientH + chromeH;
+            _resizingAspect = true;
+            try
+            {
+                AppWindow.Resize(new SizeInt32(targetW, targetH));
+            }
+            finally
+            {
+                _resizingAspect = false;
+            }
             int x = area.X + Math.Max(0, (area.Width - targetW) / 2);
             int y = area.Y + Math.Max(0, (area.Height - targetH) / 2);
             AppWindow.Move(new Windows.Graphics.PointInt32(x, y));
+        }
+        catch { }
+    }
+
+    void OnMirrorWindowSizeChanged(object sender, WindowSizeChangedEventArgs args)
+    {
+        if (_closed) return;
+        var previous = _previousClient;
+        _previousClient = AppWindow.ClientSize;
+        if (_resizingAspect || !IsNormal || _lastFitFrameW <= 0 || _lastFitFrameH <= 0) return;
+        try
+        {
+            int chromeW = Math.Max(0, AppWindow.Size.Width - AppWindow.ClientSize.Width);
+            int chromeH = Math.Max(0, AppWindow.Size.Height - AppWindow.ClientSize.Height);
+            var area = Microsoft.UI.Windowing.DisplayArea
+                .GetFromWindowId(AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary).WorkArea;
+            double ratio = (double)_lastFitFrameW / _lastFitFrameH;
+            var size = AppWindow.ClientSize;
+            bool widthDrives = previous.Width > 0 &&
+                Math.Abs(size.Width - previous.Width) > Math.Abs(size.Height - previous.Height) * ratio;
+            double maxH = Math.Min(area.Height - chromeH, (area.Width - chromeW) / ratio);
+            double minH = Math.Max(180, 240 / ratio);
+            if (maxH <= 0) return;
+            int clientH = (int)Math.Clamp(widthDrives ? size.Width / ratio : size.Height, Math.Min(minH, maxH), maxH);
+            int expectedClientW = (int)Math.Round(clientH * ratio);
+            if (Math.Abs(size.Width - expectedClientW) <= 2 && Math.Abs(size.Height - clientH) <= 2) return;
+            _resizingAspect = true;
+            try
+            {
+                AppWindow.Resize(new SizeInt32(expectedClientW + chromeW, clientH + chromeH));
+            }
+            finally
+            {
+                _resizingAspect = false;
+            }
         }
         catch { }
     }
@@ -447,7 +611,7 @@ public sealed partial class PhoneMirrorWindow : Window
                 if (now - _fpsTickBase >= 1000)
                 {
                     var fps = _frameCount * 1000.0 / (now - _fpsTickBase);
-                    TxtMirrorStatus.Text = $"已连接 · {origW}×{origH} · {fps:0.0} FPS";
+                    TxtMirrorStatus.Text = $"已连接 · {origW}×{origH} · {fps:0.0} FPS · {RttText}";
                     _frameCount = 0;
                     _fpsTickBase = now;
                 }
@@ -468,10 +632,14 @@ public sealed partial class PhoneMirrorWindow : Window
     {
         if (_closed && !forceSend) return;
 
-        await _sendLock.WaitAsync(sendCt).ConfigureAwait(false);
+        var intended = _activeSession;
+        if (intended is null) return;
+        try { await _sendLock.WaitAsync(sendCt).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }
         try
         {
             var session = _activeSession;
+            if (!ReferenceEquals(session, intended)) return;
             if (session is null || session.Disposed || (_closed && !forceSend)) return;
             var iv = new byte[InterconnectProtocol.IvLen];
             RandomNumberGenerator.Fill(iv);
@@ -481,8 +649,14 @@ public sealed partial class PhoneMirrorWindow : Window
             BinaryPrimitives.WriteInt32BigEndian(pkt.AsSpan(1, 4), cipherAndTag.Length);
             iv.CopyTo(pkt, 5);
             cipherAndTag.CopyTo(pkt, 5 + InterconnectProtocol.IvLen);
-            await session.Stream.WriteAsync(pkt, sendCt).ConfigureAwait(false);
-            await session.Stream.FlushAsync(sendCt).ConfigureAwait(false);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(sendCt, session.Cts.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            try
+            {
+                await session.Stream.WriteAsync(pkt, timeout.Token).ConfigureAwait(false);
+                await session.Stream.FlushAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch { session.Cts.Cancel(); }
         }
         catch { }
         finally
@@ -501,8 +675,18 @@ public sealed partial class PhoneMirrorWindow : Window
             return false;
         }
         var pt = e.GetCurrentPoint(MirrorImage).Position;
-        nx = (float)Math.Clamp(pt.X / w, 0.0, 1.0);
-        ny = (float)Math.Clamp(pt.Y / h, 0.0, 1.0);
+        double x = pt.X, y = pt.Y;
+        if (_lastFitFrameW > 0 && _lastFitFrameH > 0)
+        {
+            var scale = Math.Min(w / _lastFitFrameW, h / _lastFitFrameH);
+            x -= (w - _lastFitFrameW * scale) / 2;
+            y -= (h - _lastFitFrameH * scale) / 2;
+            w = _lastFitFrameW * scale;
+            h = _lastFitFrameH * scale;
+            if (!_isPressed && (x < 0 || y < 0 || x > w || y > h)) { nx = ny = 0; return false; }
+        }
+        nx = (float)Math.Clamp(x / w, 0.0, 1.0);
+        ny = (float)Math.Clamp(y / h, 0.0, 1.0);
         return true;
     }
 
@@ -517,7 +701,14 @@ public sealed partial class PhoneMirrorWindow : Window
 
     void MirrorImage_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
+        FocusStage();
         var ptr = e.GetCurrentPoint(MirrorImage);
+        if (ptr.Properties.IsRightButtonPressed || ptr.Properties.IsMiddleButtonPressed)
+        {
+            e.Handled = true;
+            SendAndroidKeyCode(ptr.Properties.IsRightButtonPressed ? 4 : 3);
+            return;
+        }
         if (!ptr.Properties.IsLeftButtonPressed) return;
         if (!TryGetNormalizedPoint(e, out var nx, out var ny)) return;
         _isPressed = true;
@@ -538,23 +729,19 @@ public sealed partial class PhoneMirrorWindow : Window
     void MirrorImage_PointerReleased(object sender, PointerRoutedEventArgs e)
     {
         if (!_isPressed) return;
+        var mapped = TryGetNormalizedPoint(e, out var nx, out var ny);
         _isPressed = false;
         try { MirrorImage.ReleasePointerCapture(e.Pointer); } catch { }
-        if (TryGetNormalizedPoint(e, out var nx, out var ny))
-        {
-            SendTouch(2, nx, ny);
-        }
+        SendTouch(2, mapped ? nx : 0, mapped ? ny : 0);
     }
 
     void MirrorImage_PointerCanceled(object sender, PointerRoutedEventArgs e)
     {
         if (!_isPressed) return;
+        var mapped = TryGetNormalizedPoint(e, out var nx, out var ny);
         _isPressed = false;
         try { MirrorImage.ReleasePointerCapture(e.Pointer); } catch { }
-        if (TryGetNormalizedPoint(e, out var nx, out var ny))
-        {
-            SendTouch(2, nx, ny);
-        }
+        SendTouch(2, mapped ? nx : 0, mapped ? ny : 0);
     }
 
     void MirrorImage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
@@ -576,12 +763,19 @@ public sealed partial class PhoneMirrorWindow : Window
         _ = SendPacketAsync(PktKey, buf);
     }
 
-    void SendTextToPhone(string? text)
+    bool SendTextToPhone(string? text)
     {
-        if (string.IsNullOrEmpty(text)) return;
+        if (string.IsNullOrEmpty(text) || _activeSession == null) return false;
         var utf8 = System.Text.Encoding.UTF8.GetBytes(text);
-        if (utf8.Length == 0 || utf8.Length > 64 * 1024) return;
+        if (utf8.Length > 64 * 1024)
+        {
+            TxtMirrorStatus.Text = "文本超过 64 KiB，请分段发送";
+            TxtMirrorHint.Text = "内容未发送，请缩短后重试。";
+            SetToolbarsVisible(true, true);
+            return false;
+        }
         _ = SendPacketAsync(PktText, utf8);
+        return true;
     }
 
     void BtnNavKey_Click(object sender, RoutedEventArgs e)
@@ -596,8 +790,7 @@ public sealed partial class PhoneMirrorWindow : Window
     {
         var txt = TxtPhoneInput.Text;
         if (string.IsNullOrEmpty(txt)) return;
-        SendTextToPhone(txt);
-        TxtPhoneInput.Text = "";
+        if (SendTextToPhone(txt)) TxtPhoneInput.Text = "";
     }
 
     void TxtPhoneInput_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -608,8 +801,7 @@ public sealed partial class PhoneMirrorWindow : Window
             var txt = TxtPhoneInput.Text;
             if (!string.IsNullOrEmpty(txt))
             {
-                SendTextToPhone(txt);
-                TxtPhoneInput.Text = "";
+                if (SendTextToPhone(txt)) TxtPhoneInput.Text = "";
             }
             else
             {
@@ -620,14 +812,14 @@ public sealed partial class PhoneMirrorWindow : Window
 
     void MirrorStage_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        if (sender is UIElement el) el.Focus(FocusState.Pointer);
+        FocusStage();
     }
 
     async void RootMirrorGrid_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (TxtPhoneInput.FocusState != FocusState.Unfocused)
-            return;
+        if (!CanForward) return;
 
+        if (e.Key == Windows.System.VirtualKey.F11 || (e.Key == Windows.System.VirtualKey.Escape && IsFull)) return;
         var ctrlDown = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
             & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
         if (ctrlDown && e.Key == Windows.System.VirtualKey.V)
@@ -635,11 +827,12 @@ public sealed partial class PhoneMirrorWindow : Window
             e.Handled = true;
             try
             {
+                var target = _activeSession;
                 var view = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
                 if (view.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text))
                 {
                     var clipText = await view.GetTextAsync();
-                    if (!string.IsNullOrEmpty(clipText))
+                    if (CanForward && ReferenceEquals(target, _activeSession) && !string.IsNullOrEmpty(clipText))
                         SendTextToPhone(clipText);
                 }
             }
@@ -658,6 +851,10 @@ public sealed partial class PhoneMirrorWindow : Window
             Windows.System.VirtualKey.Down => 20,
             Windows.System.VirtualKey.Left => 21,
             Windows.System.VirtualKey.Right => 22,
+            Windows.System.VirtualKey.Home => 122,      // KEYCODE_MOVE_HOME
+            Windows.System.VirtualKey.End => 123,       // KEYCODE_MOVE_END
+            Windows.System.VirtualKey.PageUp => 92,     // KEYCODE_PAGE_UP
+            Windows.System.VirtualKey.PageDown => 93,   // KEYCODE_PAGE_DOWN
             Windows.System.VirtualKey.Space => 62,
             _ => null
         };
@@ -665,6 +862,21 @@ public sealed partial class PhoneMirrorWindow : Window
         {
             e.Handled = true;
             SendAndroidKeyCode(kc);
+        }
+    }
+
+    void RootMirrorGrid_CharacterReceived(UIElement sender, CharacterReceivedRoutedEventArgs args)
+    {
+        if (!CanForward) return;
+        var ch = args.Character;
+        if (char.IsControl(ch) || ch == ' ')
+            return;
+        args.Handled = true;
+        if (ch is >= '!' and <= '~') _ = SendPacketAsync(PktCharacter, [(byte)ch]);
+        else
+        {
+            TxtMirrorHint.Text = "中文和其他非英文字符请在下方输入框提交";
+            SetToolbarsVisible(true, true);
         }
     }
 

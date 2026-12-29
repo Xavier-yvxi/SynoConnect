@@ -54,7 +54,8 @@ public sealed record PhoneNotificationItem(
     string Title,
     string Text,
     long TimestampMs,
-    string? NotifKey = null);
+    string? NotifKey = null,
+    string? DeviceName = null);
 
 public sealed record PcInboxItem(
     long Seq,
@@ -93,7 +94,8 @@ public sealed record AckPcFileSavedMeta(
     string FileId,
     bool Ok,
     string? SavedName = null,
-    string? Error = null);
+    string? Error = null,
+    string? DeviceName = null);
 
 public sealed record DownloadFileChunkMeta(
     string FileId,

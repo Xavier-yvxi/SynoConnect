@@ -80,7 +80,14 @@ object RootMirrorClient {
         isMirroring = false
         try { currentSocket?.close() } catch (_: Exception) {}
         currentSocket = null
-        try { currentDaemon?.destroyForcibly() } catch (_: Exception) {}
+        currentDaemon?.let { child ->
+            kotlin.concurrent.thread(isDaemon = true) {
+                try { child.outputStream.close() } catch (_: Exception) {}
+                try {
+                    if (!child.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) child.destroyForcibly()
+                } catch (_: Exception) {}
+            }
+        }
         currentDaemon = null
         notifyStateChanged()
     }
@@ -132,6 +139,7 @@ object RootMirrorClient {
                 socket.tcpNoDelay = true
                 try { socket.sendBufferSize = SOCKET_SEND_BUFFER_BYTES } catch (_: Exception) {}
                 socket.soTimeout = 10_000
+                DirectWifi.bind(socket, trimmed)
                 socket.connect(InetSocketAddress(trimmed, InterconnectClient.DEFAULT_PORT), 3500)
 
                 val input = socket.getInputStream()
@@ -261,22 +269,46 @@ object RootMirrorClient {
                                         sendDaemonCommand("K $code")
                                     }
                                 }
+                                0x14.toByte() -> {
+                                    val code = plain.singleOrNull()?.toInt() ?: continue
+                                    if (code in 32..126) sendDaemonCommand("C $code")
+                                }
+                                0x15.toByte() -> {
+                                    if (plain.size != 8) continue
+                                    val now = SystemClock.elapsedRealtime()
+                                    val echo = ("RTT:" + ByteBuffer.wrap(plain).long).toByteArray()
+                                    queue.offer(MirrorFrameQueue.Frame(MirrorKinds.STATUS, 1, 1, echo, echo.size, now), now)
+                                }
+                                0x16.toByte() -> {
+                                    val mode = plain.singleOrNull()?.toInt() ?: continue
+                                    if (mode in 0..1) sendDaemonCommand("D $mode")
+                                }
                                 PKT_TEXT -> {
+                                    if (plain.isEmpty() || plain.size > 65536) continue
                                     val txt = String(plain, Charsets.UTF_8)
-                                    if (txt.isNotEmpty()) {
-                                        val mainLatch = java.util.concurrent.CountDownLatch(1)
-                                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                            try {
-                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("syno_input", txt))
-                                            } catch (_: Exception) {
-                                            } finally {
-                                                mainLatch.countDown()
-                                            }
-                                        }
-                                        try { mainLatch.await(300, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Exception) {}
-                                        // KeyEvent.KEYCODE_PASTE = 279
+                                    val done = java.util.concurrent.CountDownLatch(1)
+                                    val ok = java.util.concurrent.atomic.AtomicBoolean()
+                                    val deadline = SystemClock.elapsedRealtime() + 750
+                                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                        try {
+                                            if (currentDaemon !== proc || !active.get() || SystemClock.elapsedRealtime() >= deadline) return@post
+                                            val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                                            val clip = android.content.ClipData.newPlainText("syno_input", txt)
+                                            if (android.os.Build.VERSION.SDK_INT >= 33)
+                                                clip.description.extras = android.os.PersistableBundle().apply {
+                                                    putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                                }
+                                            cm.setPrimaryClip(clip)
+                                            ok.set(true)
+                                        } catch (_: Exception) {
+                                        } finally { done.countDown() }
+                                    }
+                                    if (done.await(800, java.util.concurrent.TimeUnit.MILLISECONDS) && ok.get())
                                         sendDaemonCommand("K 279")
+                                    else {
+                                        val now = SystemClock.elapsedRealtime()
+                                        val error = "手机无法写入剪贴板，已取消粘贴".toByteArray()
+                                        queue.offer(MirrorFrameQueue.Frame(MirrorKinds.STATUS, 1, 1, error, error.size, now), now)
                                     }
                                 }
                                 PKT_STOP -> {
@@ -289,6 +321,7 @@ object RootMirrorClient {
                     } finally {
                         active.set(false)
                         queue.close()
+                        sendDaemonCommand("D 0")
                         sendDaemonCommand("Q")
                     }
                 }, "syno-mirror-rx").apply {
@@ -328,8 +361,10 @@ object RootMirrorClient {
                         val origH = daemonOut.readInt()
                         val dataLen = daemonOut.readInt()
                         if (origW <= 0 || origH <= 0 || dataLen <= 0 || dataLen > 8 * 1024 * 1024) break
-                        curW.set(origW)
-                        curH.set(origH)
+                        if (kind != MirrorKinds.STATUS) {
+                            curW.set(origW)
+                            curH.set(origH)
+                        }
                         val payload = ByteArray(dataLen)
                         daemonOut.readFully(payload)
 

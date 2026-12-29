@@ -15,6 +15,37 @@ import java.util.concurrent.TimeUnit
 
 /** 覆盖本轮审计修复中可在 JVM 上验证的纯逻辑。 */
 class AuditFixesTest {
+    @Test fun separateChallengeTimesDoNotMaskAStalledLink() {
+        val history = ChallengeHistory()
+        history.record("已应答(锁定)", false, 10)
+        history.record("已应答(已解锁)", true, 30)
+        assertEquals("BLE · 10 · 已应答(锁定)\nP2P · 30 · 已应答(已解锁)", history.summary { it.toString() })
+        history.record("未订阅", false, 50)
+        assertEquals(30L, history.p2p?.at)
+        assertEquals("未订阅", history.ble?.result)
+    }
+    @Test fun adaptiveJpegQualityIsBounded() {
+        assertEquals(40, MirrorQuality.jpeg(0))
+        assertEquals(60, MirrorQuality.jpeg(6_000_000))
+        assertEquals(80, MirrorQuality.jpeg(20_000_000))
+    }
+    @Test fun directQrRequiresExactNetworkAndPasswordFormat() {
+        val code = "SCW1:DIRECT-A3-Syno-01234567:" + "B".repeat(32)
+        assertTrue(DirectWifi.accepts(code))
+        assertFalse(DirectWifi.accepts(code.dropLast(1)))
+        assertFalse(DirectWifi.accepts(code.replace("DIRECT-A3", "other")))
+        assertFalse(DirectWifi.accepts("$code:extra"))
+    }
+    @Test fun streamingUpdateRequiresDigestAndChecksKnownSize() {
+        val digest = MessageDigest.getInstance("SHA-256").digest("apk".toByteArray())
+        val hash = InterconnectClient.toHexLower(digest)
+        for (bad in listOf("", "  ", "null", hash.drop(1), "g".repeat(64), "0".repeat(64))) {
+            assertFalse(InterconnectClient.verifyUpdateDigest(digest, bad, 3, 3))
+        }
+        assertFalse(InterconnectClient.verifyUpdateDigest(digest, hash, 3, 4))
+        assertTrue(InterconnectClient.verifyUpdateDigest(digest, hash.uppercase(), 3, 0))
+        assertTrue(InterconnectClient.verifyUpdateDigest(digest, hash, 3, 3))
+    }
 
     @Test
     fun pairingKeyAliasIsStablePerPcAndDistinctAcrossPcs() {

@@ -55,7 +55,8 @@ object RootMirrorDaemon {
     private const val H264_BITRATE = 10_000_000
     private const val H264_I_FRAME_INTERVAL_S = 3
     private const val JPEG_MAX_WIDTH = 540
-    private const val JPEG_QUALITY = 65
+    @Volatile private var jpegQuality = 65
+    @Volatile private var targetBps = H264_BITRATE
 
     @Volatile
     private var running = true
@@ -85,28 +86,36 @@ object RootMirrorDaemon {
         }
 
         initInputInjector()
+        kotlin.concurrent.thread(isDaemon = true, name = "mirror-panel-restore") {
+            while (running) {
+                Thread.sleep(1000)
+                if (panelDeadline != 0L && SystemClock.elapsedRealtime() >= panelDeadline) setPanel(false)
+            }
+        }
 
+        val out = DataOutputStream(BufferedOutputStream(System.out, 262144))
         val cmdThread = Thread({
             try {
                 val reader = BufferedReader(InputStreamReader(System.`in`, Charsets.UTF_8))
                 while (running) {
                     val line = reader.readLine() ?: break
-                    handleCommand(line.trim())
+                    handleCommand(line.trim(), out)
                 }
             } catch (_: Exception) {
             } finally {
                 running = false
+                setPanel(false)
             }
         }, "root-mirror-cmd")
         cmdThread.isDaemon = true
         cmdThread.start()
 
-        val out = DataOutputStream(BufferedOutputStream(System.out, 262144))
         try {
             runCaptureChain(out)
         } finally {
             // MediaCodec / Looper 等非守护线程可能让 root 进程在会话结束后继续存活，显式退出
             running = false
+            setPanel(false)
             try { out.flush() } catch (_: Throwable) {}
             Runtime.getRuntime().halt(0)
         }
@@ -457,7 +466,7 @@ object RootMirrorDaemon {
             try {
                 val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, H264_BITRATE)
+                    setInteger(MediaFormat.KEY_BIT_RATE, targetBps)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                     // 1s 一个 IDR 会造成每秒一次的码率尖峰（Wi-Fi 下表现为周期性微卡顿）；拥塞丢帧时客户端会按需请求关键帧
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, H264_I_FRAME_INTERVAL_S)
@@ -736,7 +745,7 @@ object RootMirrorDaemon {
                     val cropped = if (bmpW == sw) reuseBmp else Bitmap.createBitmap(reuseBmp, 0, 0, sw, sh)
 
                     jpegBuf.reset()
-                    cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegBuf)
+                    cropped.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpegBuf)
                     if (cropped !== reuseBmp) cropped.recycle()
 
                     val bytes = jpegBuf.toByteArray()
@@ -789,7 +798,7 @@ object RootMirrorDaemon {
                         lastFrameSig = sig
                         val bmp = Bitmap.createBitmap(cap.pixels, cap.scaledW, cap.scaledH, Bitmap.Config.ARGB_8888)
                         jpegBuf.reset()
-                        bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegBuf)
+                        bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpegBuf)
                         bmp.recycle()
                         val bytes = jpegBuf.toByteArray()
 
@@ -896,10 +905,42 @@ object RootMirrorDaemon {
         }
     }
 
-    private fun handleCommand(cmd: String) {
+    @Volatile private var panelDeadline = 0L
+    private var displayToken: IBinder? = null
+    private var powerMethod: java.lang.reflect.Method? = null
+
+    // Only change physical display power. Never change lock settings or dismiss the keyguard.
+    @Synchronized private fun setPanel(dark: Boolean) {
+        if (dark && !running) return
+        if (dark && panelDeadline != 0L) {
+            panelDeadline = SystemClock.elapsedRealtime() + 15000
+            return
+        }
+        if (!dark && panelDeadline == 0L) return
+        try {
+            if (displayToken == null) {
+                val sc = Class.forName("android.view.SurfaceControl")
+                val dc = runCatching { Class.forName("com.android.server.display.DisplayControl") }.getOrNull()
+                val provider = listOfNotNull(sc, dc).firstOrNull { cls ->
+                    cls.methods.any { it.name == "getPhysicalDisplayIds" }
+                }
+                val token = if (provider != null) {
+                    val ids = provider.getMethod("getPhysicalDisplayIds").invoke(null) as LongArray
+                    provider.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType).invoke(null, ids.first())
+                } else sc.getMethod("getInternalDisplayToken").invoke(null)
+                powerMethod = sc.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
+                displayToken = token as IBinder
+            }
+            if (powerMethod!!.invoke(null, displayToken, if (dark) 0 else 2) == false) return
+            panelDeadline = if (dark) SystemClock.elapsedRealtime() + 15000 else 0L
+        } catch (_: Throwable) { }
+    }
+
+    private fun handleCommand(cmd: String, out: DataOutputStream) {
         if (cmd.isEmpty()) return
         if (cmd == "Q") {
             running = false
+            setPanel(false)
             return
         }
         val parts = cmd.split(' ')
@@ -918,6 +959,25 @@ object RootMirrorDaemon {
                 val dy = parts[3].toFloatOrNull() ?: return
                 injectScrollSwipe(x, y, dy)
             }
+            "C" -> {
+                val code = parts.getOrNull(1)?.toIntOrNull() ?: return
+                if (code !in 32..126) return
+                val map = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+                val events = map.getEvents(charArrayOf(code.toChar())) ?: return
+                try {
+                    for (ev in events) injectMethod?.invoke(inputMgrObj, ev, 0)
+                } catch (_: Exception) { }
+            }
+            "D" -> {
+                val dark = parts.getOrNull(1) == "1"
+                val wasDark = panelDeadline != 0L
+                setPanel(dark)
+                if (dark != (panelDeadline != 0L)) {
+                    sendStatus(out, if (dark) "设备不支持熄屏投屏" else "恢复屏幕失败，请按手机电源键")
+                } else if (wasDark != dark) {
+                    sendStatus(out, if (dark) "手机面板已关闭，手机仍处于原锁定状态" else "手机面板已恢复")
+                }
+            }
             "K" -> {
                 if (parts.size < 2) return
                 val code = parts[1].toIntOrNull() ?: return
@@ -933,6 +993,8 @@ object RootMirrorDaemon {
             "B" -> {
                 if (parts.size < 2) return
                 val bps = parts[1].toIntOrNull()?.coerceIn(500_000, H264_BITRATE) ?: return
+                targetBps = bps
+                jpegQuality = MirrorQuality.jpeg(bps)
                 val c = activeCodec ?: return
                 try {
                     c.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })

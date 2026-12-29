@@ -24,6 +24,10 @@ public sealed class UnlockGate
         }
     }
 
+    public bool DepartureConfirmed => _away;
+    public bool PendingAutomatic(long tick) => tick < _automaticUntil;
+    public bool PendingPhone(long tick) => tick < _phoneUntil;
+
     public void RequestPhone(long tick, long durationMs)
     {
         _automaticUntil = null;

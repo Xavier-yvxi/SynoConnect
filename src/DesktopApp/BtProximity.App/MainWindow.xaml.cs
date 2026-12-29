@@ -191,6 +191,7 @@ public sealed partial class MainWindow : Window
             _trayIcon = null;
             StopClipboardServer();
             StopInterconnectServer();
+            StopDirect();
             StopLocalSendServer();
             CloseAllIncomingStreams();
             try { _windowCts.Cancel(); } catch { }
@@ -250,10 +251,11 @@ public sealed partial class MainWindow : Window
         string text,
         bool isTest = false,
         string? overrideIconPath = null,
-        string? launchArgs = null)
+        string? launchArgs = null,
+        string? sourceDeviceName = null)
     {
         (bool Ok, string Channel, string Detail) result = _toastService is not null
-            ? _toastService.ShowToast(appLabel, title, text, _trayIcon, isTest, overrideIconPath, launchArgs)
+            ? _toastService.ShowToast(appLabel, title, text, _trayIcon, isTest, overrideIconPath, launchArgs, sourceDeviceName)
             : (false, "未初始化", "桌面通知服务未初始化");
         RefreshToastDiagStatus();
         if (!result.Ok)
@@ -273,7 +275,7 @@ public sealed partial class MainWindow : Window
             var aboutIconPath = File.Exists(pngIconPath) ? pngIconPath : icoPath;
             if (File.Exists(aboutIconPath))
             {
-                try { ImgAboutAppIcon.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(aboutIconPath)); } catch { }
+                try { TitleAppIcon.Source = ImgAboutAppIcon.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(aboutIconPath)); } catch { }
             }
             _trayFlyout = new TrayFlyoutWindow(
                 onOpenMain: () => DispatcherQueue.TryEnqueue(() =>
@@ -454,6 +456,11 @@ public sealed partial class MainWindow : Window
     void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (args.SelectedItemContainer?.Tag is not string tag) return;
+        if (_activePageGuideTag != null)
+        {
+            if (tag == _activePageGuideTag) return;
+            LeaveGuide(GuideExit.Paused);
+        }
 
         PageOverview.Visibility = tag == "overview" ? Visibility.Visible : Visibility.Collapsed;
         PagePair.Visibility = tag == "pair" ? Visibility.Visible : Visibility.Collapsed;
@@ -554,7 +561,8 @@ public sealed partial class MainWindow : Window
                     }
                     else
                     {
-                        summary = SystemBridge.ParseSummary(lines);
+                        var historical = SystemBridge.ParseSummary(lines);
+                        summary = historical with { RssiText = "—", LastAuthText = $"历史记录：{historical.LastAuthText}（实时状态不可用）" };
                         _lastLiveSummary = summary;
                     }
 
@@ -586,6 +594,8 @@ public sealed partial class MainWindow : Window
                     }
                 }
 
+                if (!running)
+                    summary = new LogSummary("未连接", "未知", "守护服务未运行", "—", "—");
                 var pairingFile = Path.Combine(SystemBridge.DataDir, "pairing.bin");
                 var hasV1 = File.Exists(pairingFile);
                 var hasV2 = SystemBridge.HasV2PublicKey();
@@ -620,6 +630,11 @@ public sealed partial class MainWindow : Window
                         _latestObservedRssi = parsedRssi;
                         TxtLiveRssiHint.Text = $"当前实时 RSSI：{parsedRssi} dBm（建议靠近 {Math.Clamp(parsedRssi - 8, -90, -30)} / 离开 {Math.Clamp(parsedRssi - 22, -100, -45)} dBm）";
                     }
+                    else
+                    {
+                        _latestObservedRssi = null;
+                        TxtLiveRssiHint.Text = "暂无新鲜 RSSI 读数，请等待下一次蓝牙扫描";
+                    }
                     MetricLatency.Text = summary.LatencyText;
 
                     var manualHost = _config.P2pHost?.Trim();
@@ -634,7 +649,7 @@ public sealed partial class MainWindow : Window
                         }
                         if (activeIps.Count > 0 && !activeIps.Contains(manualHost, StringComparer.OrdinalIgnoreCase))
                         {
-                            P2pHostMismatchBar.Message = $"当前手动填入了 {manualHost}，但在线手机 IP 为 {string.Join(" / ", activeIps)}，可能导致 P2P 超时并增加误锁风险。";
+                            P2pHostMismatchBar.Message = $"当前手动填入了 {manualHost}，但在线手机 IP 为 {string.Join(" / ", activeIps)}，固定地址连续失败后将尝试认证发现，留空可直接自动发现。";
                             P2pHostMismatchBar.IsOpen = true;
                         }
                         else
@@ -892,7 +907,28 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    void BtnToggleService_Click(object sender, RoutedEventArgs e) => RunServiceAction(_serviceRunning ? "stop" : "start");
+    async void BtnToggleService_Click(object sender, RoutedEventArgs e)
+    {
+        if (_closed || _dialogOpen) return;
+        if (!_serviceRunning) { RunServiceAction("start"); return; }
+        _dialogOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Content.XamlRoot,
+                Title = AppLoc.T("停止守护服务？", "Stop the background service?"),
+                Content = AppLoc.T("停止后，靠近检测、自动锁屏和手机遥控将暂停，直到重新启动服务。",
+                    "Proximity detection, automatic locking and phone remote control will pause until you restart the service."),
+                PrimaryButtonText = AppLoc.T("停止服务", "Stop service"),
+                CloseButtonText = AppLoc.T("取消", "Cancel"),
+                DefaultButton = ContentDialogButton.Close
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && !_closed && _serviceRunning)
+                RunServiceAction("stop");
+        }
+        finally { _dialogOpen = false; }
+    }
     void BtnRestartService_Click(object sender, RoutedEventArgs e) => RunServiceAction("restart");
 
     async void BtnLoadPair_Click(object sender, RoutedEventArgs e)
@@ -916,11 +952,34 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    async Task<bool> ConfirmPairReplacementAsync()
+    {
+        if (_closed || _dialogOpen) return false;
+        if (!File.Exists(Path.Combine(SystemBridge.DataDir, "pairing.bin")) && !SystemBridge.HasV2PublicKey()) return true;
+        _dialogOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Content.XamlRoot,
+                Title = AppLoc.T("替换当前配对密钥？", "Replace the current pairing key?"),
+                Content = AppLoc.T("当前绑定将失效，手机需要重新扫码。只想查看二维码时，请取消并选择「读取当前二维码」。",
+                    "Existing phones will need to pair again. To reuse the current QR code, cancel and load it instead."),
+                PrimaryButtonText = AppLoc.T("替换密钥", "Replace key"),
+                CloseButtonText = AppLoc.T("取消", "Cancel"),
+                DefaultButton = ContentDialogButton.Close
+            };
+            return await dialog.ShowAsync() == ContentDialogResult.Primary && !_closed;
+        }
+        finally { _dialogOpen = false; }
+    }
+
     async void BtnNewPair_Click(object sender, RoutedEventArgs e)
     {
         if (_closed) return;
         try
         {
+            if (!await ConfirmPairReplacementAsync()) return;
             var (ok, code, msg) = SystemBridge.GenerateNewPairing();
             if (ok)
             {
@@ -1115,7 +1174,7 @@ public sealed partial class MainWindow : Window
                 Content = "即将注册 BtProximityCP.dll 到 Windows Credential Providers（不会禁用您原有的 PIN / 密码登录方式）。\n\n建议同时配置好下方解锁凭据并开启 IPC 广播。确认继续吗？",
                 PrimaryButtonText = "确认注册",
                 CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Primary,
+                DefaultButton = ContentDialogButton.Close,
                 XamlRoot = Content.XamlRoot
             };
             if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
@@ -1210,17 +1269,17 @@ public sealed partial class MainWindow : Window
 
     void BtnCopyDiagLogs_Click(object sender, RoutedEventArgs e)
     {
-        var diagHeader = new System.Text.StringBuilder()
-            .AppendLine($"=== SynoConnect 诊断摘要 ({DateTime.Now:yyyy-MM-dd HH:mm:ss}) ===")
-            .AppendLine($"Source={_config.Source}, P2pHost={_config.P2pHost ?? "(auto)"}, Port={_config.P2pPort}, Timeout={_config.P2pTimeoutSeconds}s")
-            .AppendLine($"HybridRequireNearBle={_config.HybridRequireNearBle}, UseRssiFilter={_config.UseRssiFilter} (Near={_config.RssiNearThreshold}, Far={_config.RssiFarThreshold})")
-            .AppendLine($"AwayAfter={_config.AwayAfterSeconds}s, PresentAfter={_config.PresentAfterSeconds}s, LockEnabled={_config.LockEnabled}")
-            .AppendLine($"LatestRssi={(_latestObservedRssi is int r ? $"{r} dBm" : "n/a")}, PhoneStatus={_latestPhoneStatusSummary ?? "n/a"}")
-            .AppendLine("--- 最近 30 条日志 ---");
-        foreach (var line in _rawLogLines.Take(30))
-            diagHeader.AppendLine(line);
-        TrySetWin32ClipboardText(diagHeader.ToString(), WindowNative.GetWindowHandle(this), out _);
-        ShowInfoBar(RulesStatusBar, true, "已复制诊断摘要与最近 30 条日志到剪贴板");
+        var report = new System.Text.StringBuilder()
+            .AppendLine($"SynoConnect v{GitHubUpdateService.CurrentVersion}")
+            .AppendLine($"Source={DiagnosticSummary.Source(_config.Source)}, ManualHost={!string.IsNullOrWhiteSpace(_config.P2pHost)}, Timeout={_config.P2pTimeoutSeconds}s")
+            .AppendLine($"HybridRequireNearBle={_config.HybridRequireNearBle}, UseRssiFilter={_config.UseRssiFilter}")
+            .AppendLine($"AwayAfter={_config.AwayAfterSeconds}s, PresentAfter={_config.PresentAfterSeconds}s, LockEnabled={_config.LockEnabled}, DryRun={_config.DryRun}")
+            .AppendLine(DiagnosticSummary.RecentEvents(_rawLogLines));
+        var copied = TrySetWin32ClipboardText(report.ToString(), WindowNative.GetWindowHandle(this), out _);
+        ShowInfoBar(LogsStatusBar, copied, copied
+            ? AppLoc.T("已复制脱敏摘要，仅含规则参数和日志统计。", "Copied settings and log counts without personal details.")
+            : AppLoc.T("剪贴板写入失败，请重试。", "Could not write to the clipboard. Try again."));
+        LogsStatusBar.StartBringIntoView();
     }
 
     async void BtnRunDiagnostics_Click(object sender, RoutedEventArgs e)
@@ -1580,8 +1639,7 @@ public sealed partial class MainWindow : Window
 
     void ShowOnboarding(int step = 0)
     {
-        PageGuideOverlay.Visibility = Visibility.Collapsed;
-        _activePageGuideTag = null;
+        LeaveGuide(GuideExit.Paused);
         _onboardingStep = Math.Clamp(step, 0, OnboardingSteps.Length - 1);
         RenderOnboardingStep(direction: 0);
         OnboardingOverlay.Opacity = 0;
@@ -1721,6 +1779,7 @@ public sealed partial class MainWindow : Window
             }
             else if (_onboardingStep == 1)
             {
+                if (!await ConfirmPairReplacementAsync()) return;
                 TxtOnboardingLiveStatus.Text = "正在生成加密配对二维码…";
                 var (ok, code, msg) = await Task.Run(() => SystemBridge.GenerateNewPairing());
                 if (ok && !string.IsNullOrWhiteSpace(code))
@@ -1758,63 +1817,66 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    void TryShowPageGuideOnce(string tag)
+    enum GuideExit { Paused, Skipped, Completed }
+    const string GuideProgressPath = @"Software\SynoConnect\PageGuides";
+    readonly Dictionary<string, int> _guideProgress = new(StringComparer.OrdinalIgnoreCase);
+
+    void StoreGuideProgress(string tag, int value)
     {
-        if (!PageGuideDefinitions.ContainsKey(tag))
-            return;
-        _config.SeenPageGuides ??= [];
-        if (_config.SeenPageGuides.Contains(tag, StringComparer.OrdinalIgnoreCase))
-            return;
-
-        ShowPageGuide(tag);
-    }
-
-    void ShowPageGuide(string tag)
-    {
-        if (!PageGuideDefinitions.TryGetValue(tag, out var guide)) return;
-        _activePageGuideTag = tag;
-        PageGuideIcon.Glyph = guide.Glyph;
-        TxtPageGuideTitle.Text = guide.Title;
-        TxtPageGuideBody.Text = guide.Body;
-        PageGuideOverlay.Opacity = 1;
-        PageGuideOverlay.Visibility = Visibility.Visible;
-        PageGuideScroll.ChangeView(null, 0, null, disableAnimation: true);
-
+        _guideProgress[tag] = value;
         try
         {
-            var ease = new Microsoft.UI.Xaml.Media.Animation.CubicEase { EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut };
-            var dur = new Duration(TimeSpan.FromMilliseconds(220));
-            var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
-            var fade = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { From = 0, To = 1, Duration = dur, EasingFunction = ease };
-            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(fade, PageGuideOverlay);
-            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(fade, "Opacity");
-            sb.Children.Add(fade);
-            var slideY = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { From = 20, To = 0, Duration = dur, EasingFunction = ease };
-            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(slideY, PageGuideTranslate);
-            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(slideY, "Y");
-            sb.Children.Add(slideY);
-            sb.Begin();
+            using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(GuideProgressPath);
+            key.SetValue(tag, value, Microsoft.Win32.RegistryValueKind.DWord);
         }
-        catch { }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException) { }
     }
 
-    void BtnPageGuideClose_Click(object sender, RoutedEventArgs e)
+    void TryShowPageGuideOnce(string tag)
     {
-        PageGuideOverlay.Visibility = Visibility.Collapsed;
-        if (!string.IsNullOrWhiteSpace(_activePageGuideTag))
+        if (_activePageGuideTag != null || !PageGuideDefinitions.ContainsKey(tag)) return;
+        if (!_guideProgress.TryGetValue(tag, out var step))
         {
-            _config.SeenPageGuides ??= [];
-            if (!_config.SeenPageGuides.Contains(_activePageGuideTag, StringComparer.OrdinalIgnoreCase))
+            step = _config.SeenPageGuides?.Contains(tag, StringComparer.OrdinalIgnoreCase) == true ? -1 : 0;
+            try
             {
-                _config.SeenPageGuides.Add(_activePageGuideTag);
-                if (_isAdmin)
-                {
-                    try { SystemBridge.SaveConfig(_config); } catch { }
-                }
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(GuideProgressPath);
+                if (key?.GetValue(tag) is int saved) step = saved;
             }
-            _activePageGuideTag = null;
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException) { }
         }
+        if (step >= 0) ShowPageGuide(tag, step);
     }
+
+    void ShowPageGuide(string tag, int index = 0)
+    {
+        if (_activePageGuideTag != null || !PageGuideDefinitions.TryGetValue(tag, out var guide)) return;
+        _activePageGuideTag = tag;
+        _activePageGuideStepIndex = Math.Clamp(index, 0, guide.Steps.Length - 1);
+        GuideTransitionShield.Visibility = Visibility.Visible;
+        PageGuideOverlay.Visibility = Visibility.Visible;
+        PageGuideOverlay.LayoutUpdated += GuideLayoutUpdated;
+        RenderPageGuideStep(guide, animateCard: false);
+    }
+
+    void LeaveGuide(GuideExit reason)
+    {
+        if (_activePageGuideTag is not { } tag) return;
+        ++_guideRevision;
+        _activePageGuideTag = null;
+        PageGuideOverlay.LayoutUpdated -= GuideLayoutUpdated;
+        _guideScrolling = _guideLayoutPending = false;
+        StopGuideTransition();
+        PageGuideOverlay.Visibility = Visibility.Collapsed;
+        StoreGuideProgress(tag, reason switch
+        {
+            GuideExit.Completed => -2,
+            GuideExit.Skipped => -1,
+            _ => _activePageGuideStepIndex
+        });
+    }
+
+    void BtnPageGuideClose_Click(object sender, RoutedEventArgs e) => LeaveGuide(GuideExit.Skipped);
 
     void PlayOnboardingTransition(int direction)
     {
@@ -1878,6 +1940,7 @@ public sealed partial class MainWindow : Window
     void FinishOnboarding()
     {
         OnboardingOverlay.Visibility = Visibility.Collapsed;
+        if (PageOverview.Visibility == Visibility.Visible && _guideProgress.ContainsKey("overview")) TryShowPageGuideOnce("overview");
         if (!_config.OnboardingCompleted)
         {
             _config.OnboardingCompleted = true;
@@ -1888,7 +1951,10 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    void BtnShowOnboarding_Click(object sender, RoutedEventArgs e) => ShowOnboarding(0);
+    void BtnShowOnboarding_Click(object sender, RoutedEventArgs e)
+    {
+        ShowOnboarding(0);
+    }
 
     void BtnAboutOpenGitHub_Click(object sender, RoutedEventArgs e)
     {
@@ -1930,9 +1996,20 @@ public sealed partial class MainWindow : Window
             using var dlCts = CancellationTokenSource.CreateLinkedTokenSource(_windowCts.Token);
             try
             {
-                var notes = string.IsNullOrWhiteSpace(info.Notes)
-                    ? AppLoc.T("• 常规性能与稳定性优化", "• General improvements and bug fixes")
-                    : info.Notes.Trim();
+                var notes = new StackPanel { Spacing = 6 };
+                foreach (var (heading, text) in ReleaseNotes.Blocks(info.Notes))
+                {
+                    var block = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+                    if (heading)
+                    {
+                        block.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                        block.FontSize = 16;
+                        block.Margin = new Thickness(0, 6, 0, 0);
+                    }
+                    notes.Children.Add(block);
+                }
+                if (notes.Children.Count == 0)
+                    notes.Children.Add(new TextBlock { Text = AppLoc.T("暂时无法获取更新日志。", "Release notes are currently unavailable.") });
 
                 var lblSummary = new TextBlock
                 {
@@ -1945,11 +2022,7 @@ public sealed partial class MainWindow : Window
                 var notesBox = new ScrollViewer
                 {
                     MaxHeight = 220,
-                    Content = new TextBlock
-                    {
-                        Text = notes,
-                        TextWrapping = TextWrapping.Wrap
-                    }
+                    Content = notes
                 };
                 var progressBar = new ProgressBar
                 {
@@ -1969,6 +2042,11 @@ public sealed partial class MainWindow : Window
                 var bodyPanel = new StackPanel { Spacing = 12, MinWidth = 400 };
                 bodyPanel.Children.Add(lblSummary);
                 bodyPanel.Children.Add(notesBox);
+                bodyPanel.Children.Add(new HyperlinkButton
+                {
+                    Content = AppLoc.T("在 GitHub 查看完整更新日志", "View full release notes on GitHub"),
+                    NavigateUri = new Uri($"https://github.com/Xavier-yvxi/SynoConnect/releases/tag/v{Uri.EscapeDataString(info.LatestVersion)}")
+                });
                 bodyPanel.Children.Add(progressBar);
                 bodyPanel.Children.Add(lblProgress);
 

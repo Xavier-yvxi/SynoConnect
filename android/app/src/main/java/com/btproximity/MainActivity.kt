@@ -540,8 +540,17 @@ private object KeystoreWorker {
         }
     }
 
+    private fun activateTarget(ctx: Context, profile: KeyVault.SavedPcProfile): Boolean {
+        if (KeyVault.captureBindingSnapshot(ctx)?.pcIdB64 == profile.pcIdB64) return true
+        if (KeyVault.switchToPcProfile(ctx, profile) == KeyVault.SwitchResult.OK) return true
+        updateSnapshot(KeystoreEvent.ToastMessage("目标电脑配对已失效，请重新配对")) {
+            it.copy(interconnectBusy = false, interconnectProgress = null, interconnectStatusText = "配对已失效")
+        }
+        return false
+    }
+
     private fun resolveOrDiscoverHost(appCtx: Context, preferredHost: String? = null): String? =
-        preferredHost?.trim()?.takeIf { it.isNotEmpty() }
+        DirectWifi.host(appCtx) ?: preferredHost?.trim()?.takeIf { it.isNotEmpty() }
             ?: KeyVault.resolvePcIp(appCtx)
             ?: KeyVault.discoverPcIpThrottled(appCtx)
 
@@ -650,9 +659,7 @@ private object KeystoreWorker {
             )
         }
         runNet {
-            if (targetProfile != null) {
-                KeyVault.switchToPcProfile(appCtx, targetProfile)
-            }
+            if (targetProfile != null && !activateTarget(appCtx, targetProfile)) return@runNet
             val host = resolveOrDiscoverHost(appCtx, targetProfile?.ip)
             if (host.isNullOrBlank()) {
                 updateSnapshot(KeystoreEvent.ToastMessage("未发现电脑 IP，请先连接同一 Wi-Fi 或设置电脑 IP")) {
@@ -778,9 +785,7 @@ private object KeystoreWorker {
         if (snapshot.interconnectBusy) return
         updateSnapshot { it.copy(interconnectBusy = true, interconnectStatusText = "正在发送到电脑…") }
         runNet {
-            if (targetProfile != null) {
-                KeyVault.switchToPcProfile(appCtx, targetProfile)
-            }
+            if (targetProfile != null && !activateTarget(appCtx, targetProfile)) return@runNet
             val host = resolveOrDiscoverHost(appCtx, targetProfile?.ip)
             if (host.isNullOrBlank()) {
                 updateSnapshot(KeystoreEvent.ToastMessage("未发现电脑 IP，请先连接同一 Wi-Fi 或设置电脑 IP")) {
@@ -902,6 +907,11 @@ private object KeystoreWorker {
         val appCtx = context.applicationContext
         if (snapshot.updateBusy) return
         val fromGitHub = !info.downloadUrl.isNullOrBlank()
+        if (!InterconnectClient.validUpdateHash(info.sha256)) {
+            val msg = "缺少有效的 SHA-256 校验值，已停止更新"
+            updateSnapshot(KeystoreEvent.ToastMessage(msg)) { it.copy(updateBusy = false, updateStatusText = msg) }
+            return
+        }
         updateSnapshot {
             it.copy(
                 updateBusy = true,
@@ -910,7 +920,7 @@ private object KeystoreWorker {
         }
         runNet {
             val apk = if (fromGitHub) {
-                InterconnectClient.downloadGitHubApk(appCtx, info.downloadUrl!!, info.sha256)
+                InterconnectClient.downloadGitHubApk(appCtx, info.downloadUrl!!, info.sha256, info.fileSize)
             } else {
                 val host = resolveOrDiscoverHost(appCtx)
                 if (host.isNullOrBlank()) {
@@ -925,6 +935,12 @@ private object KeystoreWorker {
                 updateSnapshot(KeystoreEvent.ToastMessage("下载更新失败或校验不通过")) {
                     it.copy(updateBusy = false, updateStatusText = "下载失败")
                 }
+                return@runNet
+            }
+            if (!InterconnectClient.matchesInstalledApp(appCtx, apk, info)) {
+                apk.delete()
+                val msg = "安装包的包名、版本或签名校验失败，已停止更新"
+                updateSnapshot(KeystoreEvent.ToastMessage(msg)) { it.copy(updateBusy = false, updateStatusText = msg) }
                 return@runNet
             }
             if (appCtx.rootSilentUpdate && RootHelper.isRootAvailable()) {
@@ -972,6 +988,23 @@ private object KeystoreWorker {
 class UnlockApproval internal constructor(val binding: KeyVault.BindingSnapshot, val deadline: Long)
 
 class MainActivity : ComponentActivity() {
+    private var pendingDirect: String? = null
+    private val directPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        val code = pendingDirect
+        pendingDirect = null
+        if (code != null && grants.values.all { it }) DirectWifi.start(this, code)
+        else toast("未获得直连权限，请允许附近设备或精确位置权限后重新扫码")
+    }
+
+    private fun joinDirect(code: String) {
+        if (android.os.Build.VERSION.SDK_INT < 29) return toast("无线直连需要 Android 10 或以上")
+        if (!DirectWifi.accepts(code)) return toast("无效的直连二维码")
+        if (!KeyVault.isPaired(this)) return toast("请先配对电脑")
+        pendingDirect = code
+        directPermission.launch(if (android.os.Build.VERSION.SDK_INT >= 33)
+            arrayOf(android.Manifest.permission.NEARBY_WIFI_DEVICES)
+        else arrayOf(android.Manifest.permission.ACCESS_COARSE_LOCATION, android.Manifest.permission.ACCESS_FINE_LOCATION))
+    }
     private var pendingUnlock: KeyVault.BindingSnapshot? = null
     private val confirmUnlock = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val target = pendingUnlock ?: return@registerForActivityResult
@@ -1595,13 +1628,7 @@ class MainActivity : ComponentActivity() {
             }
             val notifStatus = SynoNotificationService.lastPushSummary
 
-            val lastAt = ProximityService.lastChallengeAt
-            val lastRes = ProximityService.lastChallengeResult
-            val lastChallenge = if (lastAt > 0L) {
-                "${timeFormat.format(Date(lastAt))} · ${lastRes ?: "未知"}"
-            } else {
-                lastRes ?: "暂无记录"
-            }
+            val lastChallenge = ProximityService.challengeHistory.summary { timeFormat.format(Date(it)) }
 
             // 只在后台线程探测系统状态；合并到 UI 状态必须在主线程基于「当时最新」的分片状态进行，
             // 否则后台线程拿旧快照 copy 出来的整份状态会回滚主线程期间的修改（rootBusy、错误对话框、
@@ -1877,7 +1904,7 @@ class MainActivity : ComponentActivity() {
                 toast("已取消扫码")
                 return
             }
-            pairFromText(content)
+            if (content.startsWith("SCW1:")) joinDirect(content) else pairFromText(content)
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -3122,7 +3149,7 @@ private fun HomeScreen(
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text("最近挑战应答", fontWeight = FontWeight.Medium, fontSize = 15.sp)
+                Text("最近挑战应答（括号内为当时手机状态）", fontWeight = FontWeight.Medium, fontSize = 15.sp)
             }
             Text(
                 text = if (state.p2pListening) {
@@ -3573,6 +3600,13 @@ private fun PairScreen(
                 Text(if (state.paired) "扫码绑定新电脑（保留已有电脑）" else "扫码配对电脑", fontWeight = FontWeight.Medium)
             }
             if (state.paired) {
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    Text("Wi-Fi Direct · 在电脑「设备互联」开启直连后扫码。可能暂时断开原 Wi-Fi，30 分钟后自动结束。")
+                    if (DirectWifi.status.value.isNotBlank()) Text(DirectWifi.status.value)
+                    OutlinedButton(onClick = { if (DirectWifi.active.value) DirectWifi.stop() else onScanQr() }) {
+                        Text(if (DirectWifi.active.value) "断开无线直连" else "扫描电脑直连码")
+                    }
+                }
                 TextButton(onClick = onRequestUnpair) {
                     Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                     Spacer(Modifier.width(6.dp))

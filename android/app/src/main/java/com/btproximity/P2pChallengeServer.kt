@@ -161,6 +161,9 @@ class P2pChallengeServer(
     @Volatile
     private var session: Session? = null
 
+    internal val accepting: Boolean
+        get() = session?.let { running.get() && !it.ss.isClosed && it.acceptThread?.isAlive == true } == true
+
     /** 最近一次通过已校验 pcId 的 UDP 发现协议认证的对端 PC IP 地址（不接受未认证 TCP 连接写入）。 */
     @Volatile
     var lastPeerIp: String? = null
@@ -194,27 +197,41 @@ class P2pChallengeServer(
             var udp: DatagramSocket? = null
             var exec: ExecutorService? = null
             try {
-                ss = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(port), (maxConcurrentConnections * 2).coerceAtLeast(4))
-                }
-                val actualPort = ss.localPort
                 val discFn = discoveryResponder
-                if (discFn != null) {
-                    var candidate: DatagramSocket? = null
-                    udp = try {
-                        candidate = DatagramSocket(null)
-                        candidate.reuseAddress = true
-                        candidate.receiveBufferSize = DISCOVERY_RECV_BUF_BYTES
-                        candidate.bind(InetSocketAddress(actualPort))
-                        candidate
-                    } catch (e: Exception) {
-                        closeQuietly(candidate)
-                        java.util.logging.Logger.getLogger(P2pChallengeServer::class.java.name)
-                            .warning("UDP discovery bind failed on port $actualPort: ${e.javaClass.simpleName}: ${e.message}")
-                        null
+                val ephemeralPair = port == 0 && discFn != null
+                var retries = if (ephemeralPair) 15 else 0
+                while (true) {
+                    try {
+                        // Ask UDP for an available ephemeral port first, then reserve TCP on it.
+                        if (ephemeralPair) udp = DatagramSocket(0)
+                        ss = ServerSocket()
+                        ss.reuseAddress = true
+                        ss.bind(InetSocketAddress(udp?.localPort ?: port), (maxConcurrentConnections * 2).coerceAtLeast(4))
+                        if (discFn != null) {
+                            try {
+                                val socket = udp ?: DatagramSocket(null).also { udp = it }
+                                if (!socket.isBound) {
+                                    socket.reuseAddress = true
+                                    socket.bind(InetSocketAddress(ss.localPort))
+                                }
+                                socket.receiveBufferSize = DISCOVERY_RECV_BUF_BYTES
+                            } catch (e: Exception) {
+                                closeQuietly(udp)
+                                udp = null
+                                if (ephemeralPair) throw e
+                                errorMsg = "UDP 自动发现无法启动（端口 $port），TCP 仍可使用，请手动配置 IP 或检查端口占用"
+                            }
+                        }
+                        break
+                    } catch (e: java.net.BindException) {
+                        closeQuietly(udp)
+                        closeQuietly(ss)
+                        udp = null
+                        ss = null
+                        if (retries-- <= 0) throw e
                     }
                 }
+                val discoverySocket = udp
                 exec = ThreadPoolExecutor(
                     maxConcurrentConnections,
                     maxConcurrentConnections,
@@ -238,8 +255,8 @@ class P2pChallengeServer(
                     isDaemon = true
                     start()
                 }
-                if (udp != null && discFn != null) {
-                    s.discoveryThread = Thread({ discoveryLoop(s, udp, discFn) }, "btp-p2p-discovery").apply {
+                if (discoverySocket != null && discFn != null) {
+                    s.discoveryThread = Thread({ discoveryLoop(s, discoverySocket, discFn) }, "btp-p2p-discovery").apply {
                         isDaemon = true
                         start()
                     }
@@ -260,7 +277,7 @@ class P2pChallengeServer(
 
         if (startedSession != null) {
             if (running.get() && session === startedSession) {
-                onStatus?.invoke(true, null)
+                onStatus?.invoke(true, errorMsg)
             }
             return true
         }

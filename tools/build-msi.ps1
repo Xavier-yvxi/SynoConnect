@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$BundleApk,
     [switch]$AllowPrebuiltCp,
     [string]$ApkPath,
@@ -117,11 +117,8 @@ if (Test-Path $vcvarsTmp) {
 }
 Copy-Item $cpDll "$stage\cp\BtProximityCP.dll" -Force
 Copy-Item "$root\tools\uninstall-service.ps1" "$stage\uninstall-service.ps1" -Force
-if (Test-Path "C:\Program Files\BtProximity\使用说明.md") {
-    Copy-Item "C:\Program Files\BtProximity\使用说明.md" "$stage\使用说明.md" -Force
-} elseif (Test-Path "$root\docs\xiaomi-keepalive.md") {
-    Copy-Item "$root\docs\xiaomi-keepalive.md" "$stage\使用说明.md" -Force
-}
+$usageDocName = -join ([char]0x4F7F, [char]0x7528, [char]0x8BF4, [char]0x660E, ".md")
+Copy-Item "$root\docs\xiaomi-keepalive.md" "$stage\$usageDocName" -Force
 
 $anyApk = if ($ApkPath) { Get-Item -LiteralPath $ApkPath } else {
     Get-ChildItem $root -Filter "SynoConnect-*.apk" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -141,6 +138,10 @@ if ($anyApk) {
     } | Sort-Object FullName -Descending | Select-Object -First 1
     if ($aapt2) {
         $badging = & $aapt2.FullName dump badging $anyApk.FullName 2>$null | Select-Object -First 1
+        if ($badging -notmatch "^package: name='com\.btproximity' ") { throw "Unexpected Android package" }
+        $signer = Join-Path $aapt2.DirectoryName 'apksigner.bat'
+        & $signer verify $anyApk.FullName
+        if ($LASTEXITCODE -ne 0) { throw "APK signature verification failed" }
         if ($badging -match "versionCode='(\d+)'") { $verCode = [int]$Matches[1] }
         if ($badging -match "versionName='([^']+)'") { $ver = $Matches[1] }
     }
@@ -164,11 +165,12 @@ $dllOut = "$stage\InstallerAction.dll"
 cmd /c "`"$vcvars`" && cl /nologo /utf-8 /LD /MT /O2 /EHsc /DUNICODE /D_UNICODE `"$cpp`" /Fo:`"$stage\InstallerAction.obj`" /Fe:`"$dllOut`""
 if ($LASTEXITCODE -ne 0) { throw "cl InstallerAction.cpp failed" }
 
+& "$PSScriptRoot\build-msi-branding.ps1" -Stage $stage
 Write-Host "5/5 Building single-language MSIs (zh-CN & en-US)..."
 $productCodeZh = "{" + ([guid]::NewGuid().ToString().ToUpper()) + "}"
 $productCodeEn = "{" + ([guid]::NewGuid().ToString().ToUpper()) + "}"
-$msiZh = Join-Path $OutputDir "SynoConnect-0.7.01-zh-CN.msi"
-$msiEn = Join-Path $OutputDir "SynoConnect-0.7.01-en-US.msi"
+$msiZh = Join-Path $OutputDir "SynoConnect-0.7.02-zh-CN.msi"
+$msiEn = Join-Path $OutputDir "SynoConnect-0.7.02-en-US.msi"
 
 wix build "$root\src\Installer\BtProximity.wxs" `
     -arch x64 `
@@ -208,5 +210,21 @@ if ((Split-Path -Parent $resolvedStage) -eq $stageTempRoot -and
 
 $fiZh = Get-Item $msiZh
 $fiEn = Get-Item $msiEn
+$releaseFiles = @($fiZh, $fiEn)
+if ($anyApk) {
+    $publishedApk = Join-Path $OutputDir $anyApk.Name
+    if ($anyApk.FullName -ne $publishedApk) {
+        Copy-Item -LiteralPath $anyApk.FullName -Destination $publishedApk -Force
+    }
+    if ((Get-FileHash -LiteralPath $publishedApk -Algorithm SHA256).Hash -ne $apkSha256) {
+        throw "APK checksum differs from android-update.json"
+    }
+    $releaseFiles += Get-Item -LiteralPath $publishedApk, "$OutputDir\android-update.json"
+}
+$checksums = foreach ($asset in $releaseFiles) {
+    $digest = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$digest  $($asset.Name)"
+}
+[IO.File]::WriteAllLines((Join-Path $OutputDir 'SHA256SUMS.txt'), [string[]]$checksums, [Text.UTF8Encoding]::new($false))
 Write-Host ("MSI_ZH_READY=" + $fiZh.FullName + " SIZE=" + $fiZh.Length)
 Write-Host ("MSI_EN_READY=" + $fiEn.FullName + " SIZE=" + $fiEn.Length)

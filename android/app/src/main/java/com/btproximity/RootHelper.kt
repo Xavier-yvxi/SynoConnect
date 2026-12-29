@@ -115,7 +115,7 @@ object RootHelper {
         val size = apkFile.length()
         val path = apkFile.absolutePath.replace("'", "'\\''")
         // 使用 nohup 在独立子 shell 中执行 pm install，避免自身进程被 kill 后中断 am start
-        val cmd = "nohup sh -c \"cat '$path' | pm install -r -d -S $size && am start -n $pkg/.MainActivity\" >/dev/null 2>&1 &"
+        val cmd = "nohup sh -c \"cat '$path' | pm install -r -S $size && am start -n $pkg/.MainActivity\" >/dev/null 2>&1 &"
         val res = runSu(listOf(cmd), timeoutMs = 8_000L)
         if (!res.ok) return res
         return SuResult(true, 0, "已通过 Root 静默安装并即将自动重启", "")

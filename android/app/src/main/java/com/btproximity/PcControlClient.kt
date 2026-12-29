@@ -316,6 +316,7 @@ object PcControlClient {
             Socket().use { sock ->
                 sock.tcpNoDelay = true
                 val connectMs = remainingTimeoutMs(deadlineNanos, timeoutMs)
+                DirectWifi.bind(sock, cleanHost)
                 sock.connect(InetSocketAddress(cleanHost, port), connectMs)
                 onConnected()
 

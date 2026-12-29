@@ -290,23 +290,13 @@ public sealed class ProximityWorker : BackgroundService
         machine.StateChanged += ch =>
         {
             FileLog.Write($"状态: {ch.From} -> {ch.To}");
-            bool resumedAutoUnlock = false;
             bool keepAliveActive;
             lock (ipcSyncGate)
             {
                 latestMachineState = ch.To;
                 Volatile.Write(ref _latestState, (int)ch.To);
-                if (ch.To != PresenceState.Present && suppressAutoUnlockAfterRemoteLock)
-                {
-                    suppressAutoUnlockAfterRemoteLock = false;
-                    resumedAutoUnlock = true;
-                }
                 keepAliveActive = IsKeepAliveActive();
                 SyncIpcStateLocked(ch.To, latestRealLink, keepAliveActive);
-            }
-            if (resumedAutoUnlock)
-            {
-                FileLog.Write("远程锁屏后设备已离开，恢复靠近自动解锁");
             }
             // 保守策略:只在 Present -> Away 时锁屏;启动初期、Unknown 恢复后、KeepAlive 或低电量保护期间不锁
             if (ch is { From: PresenceState.Present, To: PresenceState.Away })
@@ -551,24 +541,24 @@ public sealed class ProximityWorker : BackgroundService
                     if (activeSource == "p2p")
                     {
                         liveLatencyMs = p2pMonitor.LastLatencyMs;
-                        liveAuthText = p2pMonitor.LastAuthText ?? "暂无";
+                        liveAuthText = "P2P " + (p2pMonitor.LastAuthText ?? "暂无");
                     }
                     else if (activeSource == "ble")
                     {
                         liveLatencyMs = bleMonitor.LastLatencyMs;
-                        liveAuthText = bleMonitor.LastAuthText ?? "暂无";
+                        liveAuthText = "BLE " + (bleMonitor.LastAuthText ?? "暂无");
                     }
                     else if (activeSource == "hybrid")
                     {
                         if (!bleUsedInHybrid || p2pMonitor.LastStatus == LinkStatus.Connected)
                         {
-                            liveLatencyMs = p2pMonitor.LastLatencyMs ?? bleMonitor.LastLatencyMs;
-                            liveAuthText = p2pMonitor.LastAuthText ?? bleMonitor.LastAuthText ?? "暂无";
+                            liveLatencyMs = p2pMonitor.LastLatencyMs;
+                            liveAuthText = "P2P " + (p2pMonitor.LastAuthText ?? "暂无");
                         }
                         else
                         {
-                            liveLatencyMs = bleMonitor.LastLatencyMs ?? p2pMonitor.LastLatencyMs;
-                            liveAuthText = bleMonitor.LastAuthText ?? p2pMonitor.LastAuthText ?? "暂无";
+                            liveLatencyMs = bleMonitor.LastLatencyMs;
+                            liveAuthText = "BLE " + (bleMonitor.LastAuthText ?? "暂无");
                         }
                     }
 
@@ -579,13 +569,30 @@ public sealed class ProximityWorker : BackgroundService
                     var effectiveLink = keepAliveActive ? LinkStatus.Connected : st;
                     machine.OnLinkStatus(tickNow, effectiveLink);
                     machine.Tick(tickNow);
+                    // A rejected challenge is not evidence of a physical departure.
+                    bool rejected = (activeSource is "ble" or "hybrid" && bleMonitor.Rejected)
+                        || (activeSource is "p2p" or "hybrid" && p2pMonitor.Rejected);
+                    var physical = IsCryptoSource(activeSource) ? ReturnRecovery.ForUnlock(st, rejected) : LinkStatus.Unavailable;
+                    string unlockStatus;
                     lock (ipcSyncGate)
                     {
                         latestMachineState = machine.State;
                         Volatile.Write(ref _latestState, (int)machine.State);
+                        ipc.ObservePhysicalLink(tickNow, physical);
+                        if (suppressAutoUnlockAfterRemoteLock && physical == LinkStatus.Disconnected && ipc.DepartureConfirmed)
+                        {
+                            suppressAutoUnlockAfterRemoteLock = false;
+                            FileLog.Write("远程锁屏后已确认离开，允许重新靠近时认证");
+                        }
                         SyncIpcStateLocked(machine.State, st, IsKeepAliveActive());
-                        // A temporary keep-alive must never count as an authenticated return.
-                        ipc.ObservePhysicalLink(tickNow, IsCryptoSource(activeSource) ? st : LinkStatus.Unavailable);
+                        unlockStatus = !ipc.IsEnabled ? "IPC 未启用或检测源不支持" :
+                            suppressAutoUnlockAfterRemoteLock ? "主动锁屏保护，等待离开或手机解锁" :
+                            physical == LinkStatus.Unavailable && rejected ? "认证被拒绝，未作为离开依据" :
+                            st != LinkStatus.Connected ? "等待设备重新连接并通过认证" :
+                            !IsWifiGeofenceAllowed(c) ? "不在可信 Wi-Fi 范围内" :
+                            pcLocked == false ? "电脑已解锁" :
+                            pcLocked == null ? "等待确认电脑锁屏状态" :
+                            machine.State != PresenceState.Present ? "等待靠近判定" : ipc.DescribeUnlock();
                     }
 
                     statusPipe.Update(new ServiceStatusSnapshot(
@@ -595,6 +602,10 @@ public sealed class ProximityWorker : BackgroundService
                         Rssi: rssi,
                         LatencyMs: liveLatencyMs,
                         LastAuthText: liveAuthText,
+                        BleDiagnostic: activeSource == "ble" || (activeSource == "hybrid" && bleUsedInHybrid)
+                            ? bleMonitor.LastAuthText ?? "等待检测" : activeSource == "hybrid" ? "备用" : "未启用",
+                        P2pDiagnostic: activeSource is "hybrid" or "p2p" ? p2pMonitor.LastAuthText ?? "等待检测" : "未启用",
+                        UnlockDiagnostic: unlockStatus,
                         UpdatedAtUtcMs: tickNow.ToUnixTimeMilliseconds()));
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)

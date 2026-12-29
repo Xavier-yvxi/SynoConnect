@@ -10,6 +10,21 @@ namespace Protocol.Tests;
 
 public class InterconnectNewOpsTests
 {
+    [Fact]
+    public void DeviceNames_AreSpecificToTheIncomingMessage()
+    {
+        var options = InterconnectProtocol.JsonOptions;
+        var first = JsonSerializer.Deserialize<PhoneNotificationItem>(
+            """{"packageName":"example","deviceName":"A","title":"call"}""", options);
+        var second = JsonSerializer.Deserialize<AckPcFileSavedMeta>(
+            """{"fileId":"file","ok":true,"deviceName":"B"}""", options);
+        var legacy = JsonSerializer.Deserialize<PhoneNotificationItem>(
+            """{"packageName":"example","title":"call"}""", options);
+        Assert.Equal("A", first!.DeviceName);
+        Assert.Equal("B", second!.DeviceName);
+        Assert.Null(legacy!.DeviceName);
+    }
+
     static async Task<InterconnectResponse> SendRequestAsync(
         int port,
         byte[] key,

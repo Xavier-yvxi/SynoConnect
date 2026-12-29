@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text.Json;
+using BtProximity.Core;
 
 namespace BtProximity.App;
 
@@ -20,7 +21,7 @@ public sealed record GitHubUpdateInfo(
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.7.01";
+    public const string CurrentVersion = "0.7.02";
     const string LatestReleaseApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases/latest";
 
     static readonly HttpClient Http = CreateClient();
@@ -99,12 +100,28 @@ public static class GitHubUpdateService
             }
 
             bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion);
+            if (hasUpdate && string.IsNullOrWhiteSpace(notes))
+                notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
             return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null);
         }
         catch (Exception ex)
         {
             return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, ex.Message);
         }
+    }
+
+    static async Task<string?> ReadTaggedNotesAsync(string tag, string version, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            var url = $"https://raw.githubusercontent.com/Xavier-yvxi/SynoConnect/refs/tags/{Uri.EscapeDataString(tag)}/CHANGELOG.md";
+            var markdown = await Http.GetStringAsync(url, timeout.Token).ConfigureAwait(false);
+            return ReleaseNotes.FromChangelog(markdown, version);
+        }
+        catch (HttpRequestException) { return null; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
     }
 
     static async Task<GitHubUpdateInfo?> CheckViaWebRedirectAsync(CancellationToken ct)
@@ -142,7 +159,8 @@ public static class GitHubUpdateService
             if (string.IsNullOrWhiteSpace(expectedSha))
                 return new GitHubUpdateInfo(false, false, CurrentVersion, cleanTag, null, msiName, null, null, loc, "无法获取安装包 SHA-256 校验摘要");
             bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion);
-            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, null, msiName, dlUrl, expectedSha, loc, null);
+            var notes = hasUpdate ? await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false) : null;
+            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, msiName, dlUrl, expectedSha, loc, null);
         }
         catch
         {
@@ -157,8 +175,11 @@ public static class GitHubUpdateService
         IProgress<double>? progress = null,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(expectedSha256))
-            throw new InvalidDataException("Missing expected SHA-256 digest");
+        var expected = expectedSha256?.Trim();
+        if (expected is not { Length: 64 } || !expected.All(Uri.IsHexDigit))
+            throw new InvalidDataException("Missing or invalid SHA-256 digest");
+        if (!url.StartsWith("https://github.com/Xavier-yvxi/SynoConnect/releases/download/", StringComparison.Ordinal))
+            throw new InvalidDataException("Unexpected update source");
 
         var safeName = Path.GetFileName(fileName);
         var destPath = Path.Combine(Path.GetTempPath(), safeName);
@@ -183,14 +204,11 @@ public static class GitHubUpdateService
                 if (total > 0) progress?.Report(Math.Clamp((double)readTotal / total, 0, 1));
             }
         }
-        if (!string.IsNullOrWhiteSpace(expectedSha256))
+        var actualHex = Convert.ToHexString(hasher.GetHashAndReset());
+        if (!string.Equals(actualHex, expected, StringComparison.OrdinalIgnoreCase))
         {
-            var actualHex = Convert.ToHexString(hasher.GetHashAndReset());
-            if (!string.Equals(actualHex, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                try { File.Delete(destPath); } catch { }
-                throw new InvalidDataException("SHA256 checksum mismatch");
-            }
+            try { File.Delete(destPath); } catch { }
+            throw new InvalidDataException("SHA256 checksum mismatch");
         }
         return destPath;
     }

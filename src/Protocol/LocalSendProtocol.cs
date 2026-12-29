@@ -2,8 +2,12 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -118,7 +122,12 @@ public sealed class LocalSendReceiverServer : IDisposable
 
     readonly string _saveDir;
     readonly int _configuredPort;
-    readonly string _alias;
+    volatile string _alias;
+    public void UpdateAlias(string alias)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(alias);
+        _alias = alias.Trim();
+    }
     readonly Func<string, string, long, Task<bool>>? _onPrepareUpload;
     readonly Action<long, long>? _onProgress;
     readonly Action<string, long>? _onFileReceived;
@@ -130,6 +139,7 @@ public sealed class LocalSendReceiverServer : IDisposable
     readonly ConcurrentDictionary<string, CancellationTokenSource> _activeUploads = new();
     int _activeRefs;
     readonly TaskCompletionSource _allRefsDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly X509Certificate2 _tlsCert;
 
     TcpListener? _tcp;
     UdpClient? _udp;
@@ -152,7 +162,9 @@ public sealed class LocalSendReceiverServer : IDisposable
         Action<string, long>? onFileReceived = null,
         Action<string>? onLog = null,
         bool enableMulticast = true,
-        Action<long, long>? onProgress = null)
+        Action<long, long>? onProgress = null,
+        X509Certificate2? identity = null,
+        Func<NetworkInterface, bool>? interfaceAllowed = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(saveDir);
         _saveDir = Path.GetFullPath(saveDir);
@@ -163,7 +175,20 @@ public sealed class LocalSendReceiverServer : IDisposable
         _onFileReceived = onFileReceived;
         _onLog = onLog;
         _enableMulticast = enableMulticast;
-        Fingerprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        _interfaceAllowed = interfaceAllowed;
+        _tlsCert = identity == null ? CreateSelfSignedTlsCert() : new X509Certificate2(identity);
+        Fingerprint = _tlsCert.GetCertHashString(HashAlgorithmName.SHA256).ToLowerInvariant();
+    }
+
+    public static X509Certificate2 CreateSelfSignedTlsCert()
+    {
+        var fingerprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var req = new CertificateRequest($"CN=SynoConnect-{fingerprint[..8]}", ecdsa, HashAlgorithmName.SHA256);
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
+        var pfx = cert.Export(X509ContentType.Pfx);
+        try { return new X509Certificate2(pfx, (string?)null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet); }
+        finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 
     public void CancelCurrentUpload()
@@ -191,7 +216,8 @@ public sealed class LocalSendReceiverServer : IDisposable
                 _cts = new CancellationTokenSource();
                 IsRunning = true;
                 LastError = null;
-                _acceptTask = Task.Run(() => AcceptLoopAsync(tcp, _cts.Token));
+                var token = _cts.Token;
+                _acceptTask = Task.Run(() => AcceptLoopAsync(tcp, token));
             }
             catch (Exception e)
             {
@@ -218,7 +244,7 @@ public sealed class LocalSendReceiverServer : IDisposable
             udp = new UdpClient();
             udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             udp.Client.Bind(new IPEndPoint(IPAddress.Any, LocalSendConstants.DefaultPort));
-            udp.JoinMulticastGroup(IPAddress.Parse(LocalSendConstants.MulticastIp));
+            udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
             if (OperatingSystem.IsWindows())
             {
                 const int SioUdpConnReset = -1744830452;
@@ -230,11 +256,95 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
         catch (Exception e)
         {
-            // UDP 组播被占用时仍保留 HTTP 接收能力
+            // UDP 组播被占用时仍保留 HTTP/HTTPS 接收能力
             _onLog?.Invoke($"LocalSend UDP 组播({LocalSendConstants.MulticastIp}:{LocalSendConstants.DefaultPort})未启用: {e.Message}");
             try { udp?.Dispose(); } catch { }
             _udp = null;
         }
+    }
+
+    readonly Func<NetworkInterface, bool>? _interfaceAllowed;
+    readonly Dictionary<IPAddress,int> _joined = new();
+    volatile Dictionary<IPAddress,int> _allowed = new();
+
+    Dictionary<IPAddress,int> EnumerateAddresses()
+    {
+        var result = new Dictionary<IPAddress,int>();
+        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            try
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    !ni.Supports(NetworkInterfaceComponent.IPv4) || _interfaceAllowed?.Invoke(ni) == false) continue;
+                var properties = ni.GetIPProperties();
+                int index = properties.GetIPv4Properties().Index;
+                foreach (var entry in properties.UnicastAddresses)
+                    if (entry.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(entry.Address))
+                        result[entry.Address] = index;
+            }
+            catch { }
+        }
+        return result;
+    }
+
+    void RefreshMemberships(UdpClient udp)
+    {
+        var group = IPAddress.Parse(LocalSendConstants.MulticastIp);
+        var current = EnumerateAddresses();
+        _allowed = current;
+        foreach (var old in _joined.ToArray())
+        {
+            if (current.TryGetValue(old.Key, out var index) && index == old.Value) continue;
+            try { udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.DropMembership, new MulticastOption(group, old.Key)); }
+            catch (SocketException) { }
+            _joined.Remove(old.Key);
+        }
+        foreach (var pair in current)
+        {
+            if (_joined.ContainsKey(pair.Key)) continue;
+            try { udp.JoinMulticastGroup(group, pair.Key); _joined[pair.Key] = pair.Value; }
+            catch (SocketException) { }
+        }
+    }
+
+    async Task SendMulticastAllInterfacesAsync(byte[] payload, IPEndPoint multicastEp, CancellationToken ct)
+    {
+        foreach (var ip in _allowed.Keys)
+        {
+            try
+            {
+                using var tx = new UdpClient(new IPEndPoint(ip, 0));
+                tx.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, ip.GetAddressBytes());
+                tx.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 1);
+                await tx.SendAsync(payload, multicastEp, ct).ConfigureAwait(false);
+            }
+            catch { }
+        }
+    }
+
+    readonly SemaphoreSlim _registrationSlots = new(4);
+    readonly Dictionary<(IPAddress Address, string Identity), long> _recentPeers = new();
+    static readonly HttpRequestOptionsKey<string> PeerFingerprint = new("LocalSendFingerprint");
+    static readonly HttpClient RegistrationClient = new(new HttpClientHandler {
+        UseProxy = false, AllowAutoRedirect = false, UseCookies = false,
+        ServerCertificateCustomValidationCallback = (request, cert, _, _) =>
+            cert != null && request.Options.TryGetValue(PeerFingerprint, out var expected) &&
+            string.Equals(cert.GetCertHashString(HashAlgorithmName.SHA256), expected, StringComparison.OrdinalIgnoreCase)
+    }) { Timeout = TimeSpan.FromSeconds(3) };
+
+    async Task RegisterWithPeerAsync(IPAddress peerIp, int peerPort, string peerProtocol, string fingerprint, CancellationToken ct)
+    {
+        try
+        {
+            var scheme = string.Equals(peerProtocol, "http", StringComparison.OrdinalIgnoreCase) ? "http" : "https";
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{scheme}://{peerIp}:{peerPort}/api/localsend/v2/register");
+            request.Options.Set(PeerFingerprint, fingerprint);
+            request.Headers.ConnectionClose = true;
+            request.Content = new StringContent(JsonSerializer.Serialize(BuildInfo(), JsonOpts), Encoding.UTF8, "application/json");
+            using var response = await RegistrationClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        }
+        catch (Exception) { if (!ct.IsCancellationRequested) _onLog?.Invoke("LocalSend 注册未完成"); }
+        finally { _registrationSlots.Release(); }
     }
 
     LocalSendInfoDto BuildInfo() => new(
@@ -244,7 +354,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         DeviceType: "desktop",
         Fingerprint: Fingerprint,
         Port: Port,
-        Protocol: "http",
+        Protocol: "https",
         Download: false);
 
     byte[] BuildAnnouncementBytes(bool announce) =>
@@ -255,19 +365,19 @@ public sealed class LocalSendReceiverServer : IDisposable
             DeviceType: "desktop",
             Fingerprint: Fingerprint,
             Port: Port,
-            Protocol: "http",
+            Protocol: "https",
             Download: false,
             Announce: announce), JsonOpts));
 
     async Task UdpAnnounceLoopAsync(UdpClient udp, CancellationToken ct)
     {
         var ep = new IPEndPoint(IPAddress.Parse(LocalSendConstants.MulticastIp), LocalSendConstants.DefaultPort);
-        var pkt = BuildAnnouncementBytes(announce: true);
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                await udp.SendAsync(pkt, ep, ct).ConfigureAwait(false);
+                RefreshMemberships(udp);
+                await SendMulticastAllInterfacesAsync(BuildAnnouncementBytes(announce: true), ep, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -287,19 +397,33 @@ public sealed class LocalSendReceiverServer : IDisposable
         {
             try
             {
-                var rx = await udp.ReceiveAsync(ct).ConfigureAwait(false);
-                if (rx.Buffer.Length == 0 || rx.Buffer.Length > 4096) continue;
-                using var doc = JsonDocument.Parse(rx.Buffer);
+                var data = new byte[4097];
+                var rx = await udp.Client.ReceiveMessageFromAsync(data.AsMemory(), SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), ct).ConfigureAwait(false);
+                if (rx.ReceivedBytes is <= 0 or > 4096 || !_allowed.ContainsValue(rx.PacketInformation.Interface)) continue;
+                using var doc = JsonDocument.Parse(data.AsMemory(0, rx.ReceivedBytes));
                 var root = doc.RootElement;
-                if (root.TryGetProperty("fingerprint", out var fpEl) &&
-                    string.Equals(fpEl.GetString(), Fingerprint, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+                if (!root.TryGetProperty("fingerprint", out var fpEl) || fpEl.ValueKind != JsonValueKind.String ||
+                    fpEl.GetString() is not { Length: > 0 and <= 256 } fp ||
+                    string.Equals(fp, Fingerprint, StringComparison.OrdinalIgnoreCase)) continue;
+                var peer = ((IPEndPoint)rx.RemoteEndPoint).Address;
                 if (root.TryGetProperty("announce", out var annEl) && annEl.ValueKind == JsonValueKind.True)
                 {
+                    var peerPort = root.TryGetProperty("port", out var pEl) && pEl.TryGetInt32(out var pp) && pp is >= 1 and <= 65535
+                        ? pp : LocalSendConstants.DefaultPort;
+                    var peerProto = root.TryGetProperty("protocol", out var prEl) && prEl.ValueKind == JsonValueKind.String
+                        ? prEl.GetString() ?? "https" : "https";
+                    long now = Environment.TickCount64;
+                    var peerKey = (peer, fp);
+                    if (_recentPeers.TryGetValue(peerKey, out var last) && now - last < 4500) continue;
+                    if (_recentPeers.Count >= 256)
+                    {
+                        foreach (var expired in _recentPeers.Where(p => now - p.Value >= 4500).ToArray()) _recentPeers.Remove(expired.Key);
+                        if (_recentPeers.Count >= 256) continue;
+                    }
+                    _recentPeers[peerKey] = now;
                     var reply = BuildAnnouncementBytes(announce: false);
-                    try { await udp.SendAsync(reply, multicastEp, ct).ConfigureAwait(false); } catch { }
+                    try { await SendMulticastAllInterfacesAsync(reply, multicastEp, ct).ConfigureAwait(false); } catch { }
+                    if (_registrationSlots.Wait(0)) _ = RegisterWithPeerAsync(peer, peerPort, peerProto, fp, ct);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -375,10 +499,34 @@ public sealed class LocalSendReceiverServer : IDisposable
         {
             using (client)
             {
+                if (_interfaceAllowed != null && client.Client.LocalEndPoint is IPEndPoint local &&
+                    !IPAddress.IsLoopback(local.Address) && !EnumerateAddresses().ContainsKey(local.Address)) return;
                 client.NoDelay = true;
-                using var stream = client.GetStream();
+                var peerAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                using var netStream = client.GetStream();
                 using var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 hdrCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+                var peekBuf = new byte[1];
+                int peeked = await client.Client.ReceiveAsync(peekBuf, SocketFlags.Peek, hdrCts.Token).ConfigureAwait(false);
+                if (peeked == 0) return;
+
+                Stream stream = netStream;
+                SslStream? sslStream = null;
+                if (peekBuf[0] == 0x16)
+                {
+                    sslStream = new SslStream(netStream, leaveInnerStreamOpen: true);
+                    await sslStream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _tlsCert,
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                    }, hdrCts.Token).ConfigureAwait(false);
+                    stream = sslStream;
+                }
+                using var _sslScope = sslStream;
+
                 var headerBytes = await ReadHttpHeadersAsync(stream, hdrCts.Token).ConfigureAwait(false);
                 if (headerBytes is null) return;
 
@@ -394,7 +542,6 @@ public sealed class LocalSendReceiverServer : IDisposable
                 }
 
                 var method = reqParts[0].ToUpperInvariant();
-                var peerAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 var rawTarget = reqParts[1];
                 var qIdx = rawTarget.IndexOf('?');
                 var path = qIdx >= 0 ? rawTarget[..qIdx] : rawTarget;
@@ -459,7 +606,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
     }
 
-    async Task HandlePrepareUploadAsync(NetworkStream stream, Dictionary<string, string> headers, IPAddress? peerAddress, CancellationToken ct)
+    async Task HandlePrepareUploadAsync(Stream stream, Dictionary<string, string> headers, IPAddress? peerAddress, CancellationToken ct)
     {
         var bodyBytes = await ReadSmallBodyAsync(stream, headers, 512 * 1024, ct).ConfigureAwait(false);
         if (bodyBytes is null)
@@ -561,12 +708,12 @@ public sealed class LocalSendReceiverServer : IDisposable
             session.PrepareKey == key && Environment.TickCount64 - session.CreatedTickMs <= 60_000 &&
             session.Files.Values.All(file => Volatile.Read(ref file.State) != 3));
 
-    static Task WritePrepareResponseAsync(NetworkStream stream, UploadSession session, CancellationToken ct) =>
+    static Task WritePrepareResponseAsync(Stream stream, UploadSession session, CancellationToken ct) =>
         WriteJsonResponseAsync(stream, 200, "OK", new LocalSendPrepareUploadResponse(
             session.SessionId, session.Files.ToDictionary(x => x.Key, x => x.Value.Token)), ct);
 
     async Task HandleUploadAsync(
-        NetworkStream stream,
+        Stream stream,
         Dictionary<string, string> headers,
         Dictionary<string, string> query,
         IPAddress? peerAddress,
@@ -771,7 +918,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
-    static async Task<byte[]?> ReadHttpHeadersAsync(NetworkStream stream, CancellationToken ct)
+    static async Task<byte[]?> ReadHttpHeadersAsync(Stream stream, CancellationToken ct)
     {
         const int maxHeaderBytes = 32 * 1024;
         var buf = new byte[4096];
@@ -792,13 +939,13 @@ public sealed class LocalSendReceiverServer : IDisposable
         return null;
     }
 
-    static async Task<int> ReadSingleByteAsync(NetworkStream stream, byte[] oneByteBuf, CancellationToken ct)
+    static async Task<int> ReadSingleByteAsync(Stream stream, byte[] oneByteBuf, CancellationToken ct)
     {
         int n = await stream.ReadAsync(oneByteBuf.AsMemory(0, 1), ct).ConfigureAwait(false);
         return n == 0 ? -1 : oneByteBuf[0];
     }
 
-    static async Task<byte[]?> ReadSmallBodyAsync(NetworkStream stream, Dictionary<string, string> headers, int maxBytes, CancellationToken ct)
+    static async Task<byte[]?> ReadSmallBodyAsync(Stream stream, Dictionary<string, string> headers, int maxBytes, CancellationToken ct)
     {
         if (headers.TryGetValue("Transfer-Encoding", out var te) &&
             te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
@@ -815,16 +962,16 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
         if (len > maxBytes) return null;
         var body = new byte[len];
-        await TcpChallengeProtocol.ReadExactlyAsync(stream, body, ct).ConfigureAwait(false);
+        await stream.ReadExactlyAsync(body, ct).ConfigureAwait(false);
         return body;
     }
 
-    static async Task DrainSmallBodyAsync(NetworkStream stream, Dictionary<string, string> headers, CancellationToken ct)
+    static async Task DrainSmallBodyAsync(Stream stream, Dictionary<string, string> headers, CancellationToken ct)
     {
         _ = await ReadSmallBodyAsync(stream, headers, 64 * 1024, ct).ConfigureAwait(false);
     }
 
-    static async Task<long> StreamFixedBodyToStreamAsync(NetworkStream stream, Stream destination, long contentLen, Action<long, long>? onProgress, CancellationToken ct)
+    static async Task<long> StreamFixedBodyToStreamAsync(Stream stream, Stream destination, long contentLen, Action<long, long>? onProgress, CancellationToken ct)
     {
         var buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
         long remaining = contentLen;
@@ -856,7 +1003,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
     }
 
-    static async Task<long> StreamChunkedBodyToStreamAsync(NetworkStream stream, Stream dst, long maxBytes, CancellationToken ct, long expectedTotal = 0, Action<long, long>? onProgress = null)
+    static async Task<long> StreamChunkedBodyToStreamAsync(Stream stream, Stream dst, long maxBytes, CancellationToken ct, long expectedTotal = 0, Action<long, long>? onProgress = null)
     {
         var one = new byte[1];
         var buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
@@ -907,7 +1054,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
     }
 
-    static async Task<string> ReadAsciiLineAsync(NetworkStream stream, byte[] one, CancellationToken ct)
+    static async Task<string> ReadAsciiLineAsync(Stream stream, byte[] one, CancellationToken ct)
     {
         using var ms = new MemoryStream(64);
         while (ms.Length < 4096)
@@ -937,7 +1084,7 @@ public sealed class LocalSendReceiverServer : IDisposable
         return dict;
     }
 
-    static async Task WriteJsonResponseAsync(NetworkStream stream, int code, string reason, object payload, CancellationToken ct)
+    static async Task WriteJsonResponseAsync(Stream stream, int code, string reason, object payload, CancellationToken ct)
     {
         var body = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOpts);
         var hdr = Encoding.ASCII.GetBytes(
@@ -984,5 +1131,6 @@ public sealed class LocalSendReceiverServer : IDisposable
         }
         cts?.Dispose();
         _connPermits.Dispose();
+        try { _tlsCert.Dispose(); } catch { }
     }
 }

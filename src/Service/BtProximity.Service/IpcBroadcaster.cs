@@ -22,6 +22,20 @@ public sealed class IpcBroadcaster : IDisposable
         lock (_grants)
             _grants.Observe(now, link, SessionState.QueryConsole() == ConsoleSessionState.Locked, Environment.TickCount64);
     }
+    public bool DepartureConfirmed { get { lock (_grants) return _grants.DepartureConfirmed; } }
+
+    public string DescribeUnlock()
+    {
+        lock (_grants)
+        {
+            var tick = Environment.TickCount64;
+            if (_grants.PendingPhone(tick)) return "手机解锁指令已授权，等待登录组件";
+            if (_grants.PendingAutomatic(tick)) return "已确认返回，等待登录组件";
+            if (_grants.DepartureConfirmed) return "已确认离开，等待重新靠近并认证";
+            return "无新授权，需先离开再靠近，或用手机解锁";
+        }
+    }
+
     CancellationTokenSource? _cts;
     Task? _loop;
     Task? _stoppingLoop;
@@ -256,6 +270,7 @@ public sealed class IpcBroadcaster : IDisposable
                         {
                             var type = isNear ? IpcType.DeviceNear : IpcType.DeviceAway;
                             await server.SendAsync(type, ReadOnlyMemory<byte>.Empty, DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+                            if (forceNear) FileLog.Write("IPC: 已向登录组件发送一次授权信号");
                             sentNear = isNear;
                             nextHeartbeatTickMs = Environment.TickCount64 + 2000;
                         }

@@ -123,7 +123,7 @@ class MirrorPipelineTest {
         val j = MirrorFrameQueue()
         j.offer(frame(MirrorKinds.JPEG, 0, 10), 0)
         j.offer(frame(MirrorKinds.STATUS, 1, 3), 1)
-        j.offer(frame(MirrorKinds.JPEG, 2, 20), 2)
+        assertTrue(j.offer(frame(MirrorKinds.JPEG, 2, 20), 2).congested)
         assertEquals(2, j.size)
         assertEquals(MirrorKinds.STATUS, j.take()!!.kind)
         assertEquals(20, j.take()!!.length)

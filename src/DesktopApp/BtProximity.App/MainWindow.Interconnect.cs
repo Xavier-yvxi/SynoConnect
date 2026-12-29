@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using BtProximity.Core;
@@ -20,7 +20,11 @@ public sealed partial class MainWindow : Window
         SwAutoCopyOtp.IsOn = _config.AutoCopyOtpToClipboard;
         SwDuckAudioOnCall.IsOn = _config.DuckAudioOnPhoneCall;
         SwAutoSyncScreenshots.IsOn = _config.AutoSyncPhoneScreenshots;
+        SwLocalSendPublic.IsOn = _config.LocalSendPublic;
+        SwLocalSendDirect.IsOn = _config.LocalSendDirect;
+        SwLocalSendPublic.IsEnabled = SwLocalSendDirect.IsEnabled = _isAdmin;
         SwLocalSend.IsOn = _config.LocalSendEnabled;
+        TxtLocalSendAlias.Text = _config.LocalSendAlias ?? "";
         SwTaskbarWidget.IsOn = _config.TaskbarWidgetEnabled;
         SwExplorerContextMenu.IsOn = ExplorerContextMenuHelper.IsRegistered();
         SwAutoStartMinimized.IsOn = StartupRegistryHelper.IsRegistered();
@@ -102,6 +106,44 @@ public sealed partial class MainWindow : Window
             .Select(kv => kv.Key)
             .ToList();
         foreach (var k in stale) _onlinePhones.Remove(k);
+    }
+
+    static string PhoneLabel(string? name)
+    {
+        var label = new string((name ?? "").Where(c => !char.IsControl(c)).Take(64).ToArray()).Trim();
+        return label is "" or "Android 设备" ? "手机" : label;
+    }
+
+    string ResolvePhoneLabel(string? name, string? remoteIp)
+    {
+        var direct = PhoneLabel(name);
+        if (direct != "手机") return direct;
+
+        if (!string.IsNullOrWhiteSpace(remoteIp))
+        {
+            lock (_interconnectGate)
+            {
+                if (_onlinePhones.TryGetValue(remoteIp, out var online))
+                {
+                    var fromOnline = PhoneLabel(online.DeviceName);
+                    if (fromOnline != "手机") return fromOnline;
+                }
+            }
+        }
+        return "手机";
+    }
+
+    static string PhoneLabelFromMeta(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return "手机";
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("deviceName", out var name) && name.ValueKind == JsonValueKind.String
+                ? PhoneLabel(name.GetString()) : "手机";
+        }
+        catch (JsonException) { return "手机"; }
     }
 
     void CleanupTempZipLocked(string? tempPath)
@@ -560,13 +602,15 @@ public sealed partial class MainWindow : Window
                                 : $"{toastText}\n[已自动复制验证码: {otp}]";
                         }
                     }
+                    var phoneName = ResolvePhoneLabel(n.DeviceName, req.RemoteIp);
                     ShowInfoBar(InterconnectStatusBar, true, $"手机通知 · {appLabel}：{n.Title} {toastText}");
                     ShowWindowsToast(
                         appLabel,
                         n.Title,
                         toastText,
                         overrideIconPath: iconPath,
-                        launchArgs: $"synoconnect://open_notif?id={actionId}");
+                        launchArgs: $"synoconnect://open_notif?id={actionId}",
+                        sourceDeviceName: phoneName);
                 });
                 return new InterconnectResponse(InterconnectStatus.Ok, null, null);
             }
@@ -647,7 +691,7 @@ public sealed partial class MainWindow : Window
                 PendingPcFileEntry? entry = null;
                 string remoteIp = req.RemoteIp ?? "";
                 string ackDedupKey = $"{ack.FileId}|{remoteIp}";
-                string peerLabel = string.IsNullOrWhiteSpace(remoteIp) ? "手机" : remoteIp;
+                var peerLabel = ResolvePhoneLabel(ack.DeviceName, remoteIp);
                 bool duplicateAck = false;
                 bool unknownFile = false;
                 lock (_interconnectGate)
@@ -679,12 +723,6 @@ public sealed partial class MainWindow : Window
                             CleanupTempZipLocked(removed.TempCleanupPath);
                         }
                     }
-                    if (!string.IsNullOrWhiteSpace(remoteIp) &&
-                        _onlinePhones.TryGetValue(remoteIp, out var onlineInfo) &&
-                        !string.IsNullOrWhiteSpace(onlineInfo.DeviceName))
-                    {
-                        peerLabel = $"{onlineInfo.DeviceName} ({remoteIp})";
-                    }
                 }
                 if (duplicateAck) return new InterconnectResponse(InterconnectStatus.Ok, null, null);
                 if (unknownFile) return new InterconnectResponse(InterconnectStatus.NoData, null, null);
@@ -699,8 +737,8 @@ public sealed partial class MainWindow : Window
                     {
                         if (_closed) return;
                         ShowInfoBar(InterconnectStatusBar, true, msg);
+                        ShowWindowsToast("SynoConnect", "文件传输完成", $"{peerLabel} 已保存 {label}", sourceDeviceName: peerLabel);
                     });
-                    _toastService?.ShowToast("SynoConnect", "文件传输完成", $"{peerLabel} 已保存 {label}", _trayIcon);
                 }
                 else
                 {
@@ -899,7 +937,7 @@ public sealed partial class MainWindow : Window
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (_closed) return;
-                    ShowWindowsToast("SynoConnect", "查找电脑响铃提示", $"手机正在查找此电脑 ({Environment.MachineName})");
+                    ShowWindowsToast("SynoConnect", "查找电脑响铃提示", $"手机正在查找此电脑 ({Environment.MachineName})", sourceDeviceName: ResolvePhoneLabel(PhoneLabelFromMeta(req.JsonMeta), req.RemoteIp));
                     ShowInfoBar(InterconnectStatusBar, true, "手机触发了「查找电脑」响铃提示");
                 });
                 AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] 手机触发「查找电脑」响铃提示");
@@ -925,7 +963,7 @@ public sealed partial class MainWindow : Window
                         if (_closed) return;
                         var chg = st.IsCharging ? "充电中" : "未充电";
                         var wifi = string.IsNullOrWhiteSpace(st.WifiSsid) ? "未连接 Wi-Fi" : st.WifiSsid;
-                        var dev = string.IsNullOrWhiteSpace(st.DeviceName) ? "手机" : st.DeviceName;
+                        var dev = ResolvePhoneLabel(st.DeviceName, req.RemoteIp);
                         _latestPhoneBatteryPct = st.BatteryPct;
                         _latestPhoneCharging = st.IsCharging;
                         _latestPhoneStatusSummary = $"{dev} · 电量 {st.BatteryPct}% ({chg}) · Wi-Fi：{wifi}";
@@ -935,7 +973,7 @@ public sealed partial class MainWindow : Window
                             (DateTimeOffset.UtcNow - _lastLowBatteryToastAt).TotalMinutes >= 15)
                         {
                             _lastLowBatteryToastAt = DateTimeOffset.UtcNow;
-                            ShowWindowsToast("SynoConnect", "手机低电量提醒", $"{dev} 当前电量仅 {st.BatteryPct}%，请及时充电");
+                            ShowWindowsToast("SynoConnect", "手机低电量提醒", $"{dev} 当前电量仅 {st.BatteryPct}%，请及时充电", sourceDeviceName: dev);
                         }
                     });
                 }
@@ -977,13 +1015,12 @@ public sealed partial class MainWindow : Window
             }
             case InterconnectOp.PhoneUnbound:
             {
-                var name = "手机";
+                var name = ResolvePhoneLabel(PhoneLabelFromMeta(req.JsonMeta), req.RemoteIp);
                 if (!string.IsNullOrWhiteSpace(req.RemoteIp))
                 {
                     lock (_interconnectGate)
                     {
-                        if (_onlinePhones.Remove(req.RemoteIp, out var device))
-                            name = device.DeviceName;
+                        _onlinePhones.Remove(req.RemoteIp);
                     }
                 }
                 var message = $"「{name}」已在手机端解除绑定。如需恢复，请在手机上重新扫码。";
@@ -994,7 +1031,7 @@ public sealed partial class MainWindow : Window
                     RefreshInterconnectTargets();
                     if (PageDevices.Visibility == Visibility.Visible) RefreshDevicesPage();
                     ShowInfoBar(InterconnectStatusBar, true, message);
-                    ShowWindowsToast("SynoConnect", "手机已解除绑定", message);
+                    ShowWindowsToast("SynoConnect", "手机已解除绑定", message, sourceDeviceName: name);
                 });
                 return new InterconnectResponse(queued ? InterconnectStatus.Ok : InterconnectStatus.Rejected, null, null);
             }
@@ -1311,6 +1348,26 @@ public sealed partial class MainWindow : Window
         catch { }
     }
 
+    void LocalSendNetworksChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_interconnectUiReady || _closed || !_isAdmin) return;
+        var old = (_config.LocalSendPublic, _config.LocalSendDirect);
+        _config.LocalSendPublic = SwLocalSendPublic.IsOn;
+        _config.LocalSendDirect = SwLocalSendDirect.IsOn;
+        var (ok, msg) = SystemBridge.SaveConfig(_config);
+        if (!ok)
+        {
+            _interconnectUiReady = false;
+            (_config.LocalSendPublic, _config.LocalSendDirect) = old;
+            SwLocalSendPublic.IsOn = old.Item1;
+            SwLocalSendDirect.IsOn = old.Item2;
+            _interconnectUiReady = true;
+            ShowInfoBar(InterconnectStatusBar, false, msg);
+            return;
+        }
+        _localSendServer?.SetNetworks(_config.LocalSendPublic, _config.LocalSendDirect);
+    }
+
     void SwLocalSend_Toggled(object sender, RoutedEventArgs e)
     {
         if (!_interconnectUiReady || _closed) return;
@@ -1321,8 +1378,10 @@ public sealed partial class MainWindow : Window
             {
                 TransferPopupWindow? activePopup = null;
                 LocalSendServer? srv = null;
+                var localSendAlias = EffectiveLocalSendAlias();
                 srv = new LocalSendServer(
                     port: _config.LocalSendPort is >= 1 and <= 65535 ? _config.LocalSendPort : LocalSendConstants.DefaultPort,
+                    alias: localSendAlias, allowPublic: _config.LocalSendPublic, allowDirect: _config.LocalSendDirect,
                     onPrepareUpload: async (peerAlias, fileName, fileSize) =>
                     {
                         var tcs = new TaskCompletionSource<bool>();
@@ -1374,7 +1433,7 @@ public sealed partial class MainWindow : Window
                 if (srv.Start())
                 {
                     _localSendServer = srv;
-                    TxtLocalSendStatus.Text = $"LocalSend 运行中（HTTP :{srv.Port} · 局域网组播 224.0.0.167）";
+                    RefreshLocalSendStatus(srv);
                     if (!_config.LocalSendEnabled && _isAdmin)
                     {
                         _config.LocalSendEnabled = true;
@@ -1410,6 +1469,43 @@ public sealed partial class MainWindow : Window
                 try { SystemBridge.SaveConfig(_config); } catch { }
             }
         }
+    }
+
+    void RefreshLocalSendStatus(LocalSendServer service)
+    {
+        TxtLocalSendStatus.Text = $"LocalSend 运行中（{EffectiveLocalSendAlias()} · HTTP/HTTPS :{service.Port} · 局域网组播 224.0.0.167）";
+    }
+
+    string EffectiveLocalSendAlias() =>
+        string.IsNullOrWhiteSpace(_config.LocalSendAlias)
+            ? $"SynoConnect ({Environment.MachineName})"
+            : _config.LocalSendAlias.Trim();
+
+    void BtnSaveLocalSendAlias_Click(object sender, RoutedEventArgs e)
+    {
+        if (_closed) return;
+        if (!_isAdmin)
+        {
+            ShowInfoBar(InterconnectStatusBar, false, "请以管理员身份运行后保存 LocalSend 设备名。");
+            return;
+        }
+        var previous = _config.LocalSendAlias;
+        var raw = (TxtLocalSendAlias.Text ?? "").Trim();
+        _config.LocalSendAlias = string.IsNullOrWhiteSpace(raw) ? null : raw;
+        var (ok, message) = SystemBridge.SaveConfig(_config);
+        if (!ok)
+        {
+            _config.LocalSendAlias = previous;
+            ShowInfoBar(InterconnectStatusBar, false, message);
+            return;
+        }
+        TxtLocalSendAlias.Text = _config.LocalSendAlias ?? "";
+        if (_localSendServer is { IsRunning: true } active)
+        {
+            active.UpdateAlias(EffectiveLocalSendAlias());
+            RefreshLocalSendStatus(active);
+        }
+        ShowInfoBar(InterconnectStatusBar, true, $"LocalSend 对外设备名已设为：{EffectiveLocalSendAlias()}");
     }
 
     void StopLocalSendServer()

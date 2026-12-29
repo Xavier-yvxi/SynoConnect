@@ -56,6 +56,9 @@ public sealed class AppServiceConfig
     public int TransferPopupAutoCloseSeconds { get; set; } = 5;
     public bool LocalSendEnabled { get; set; } = false;
     public int LocalSendPort { get; set; } = LocalSendConstants.DefaultPort;
+    public bool LocalSendPublic { get; set; }
+    public bool LocalSendDirect { get; set; } = true;
+    public string? LocalSendAlias { get; set; }
     public bool TaskbarWidgetEnabled { get; set; } = false;
     public int? TaskbarWidgetCustomX { get; set; }
     public bool OnboardingCompleted { get; set; } = false;
@@ -305,7 +308,11 @@ public static partial class SystemBridge
             _ => snap.LinkStatus
         };
         var lastAuth = string.IsNullOrWhiteSpace(snap.LastAuthText) ? "暂无" : snap.LastAuthText;
+        if (snap.UnlockDiagnostic != null)
+            lastAuth += $"\nBLE：{snap.BleDiagnostic}  ·  P2P：{snap.P2pDiagnostic}\n自动解锁：{snap.UnlockDiagnostic}";
         var rssi = snap.Rssi is int r ? $"{r} dBm" : "—";
+        if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - snap.UpdatedAtUtcMs > 30000)
+            return new LogSummary("状态过期", "等待刷新", "服务状态超过 30 秒未刷新", "—", "—");
         var latency = snap.LatencyMs is long ms ? $"{ms} ms" : "—";
         return new LogSummary(linkZh, stateZh, lastAuth, rssi, latency);
     }

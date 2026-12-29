@@ -100,7 +100,8 @@ public sealed class WindowsToastService : IDisposable
         TrayIconService? trayFallback,
         bool isTest = false,
         string? overrideIconPath = null,
-        string? launchArgs = null)
+        string? launchArgs = null,
+        string? sourceDeviceName = null)
     {
         if (_disposed)
             return (false, "已关闭", "窗口已关闭");
@@ -113,6 +114,8 @@ public sealed class WindowsToastService : IDisposable
             ? (isTest ? safeApp : $"手机通知 · {safeApp}")
             : (isTest ? title.Trim() : $"{safeApp} · {title.Trim()}");
         var body = string.IsNullOrWhiteSpace(text) ? "(无正文内容)" : text.Trim();
+        var fallbackHeader = isTest || string.IsNullOrWhiteSpace(sourceDeviceName)
+            ? header : $"{sourceDeviceName.Trim()} · {header}";
 
         var nowStr = DateTime.Now.ToString("HH:mm:ss");
         var effectiveLaunch = string.IsNullOrWhiteSpace(launchArgs) ? "synoconnect://open" : launchArgs;
@@ -122,7 +125,12 @@ public sealed class WindowsToastService : IDisposable
         try
         {
             var notifier = ToastNotificationManager.CreateToastNotifier(Aumid);
-            var xml = BuildToastXml(header, body, isTest ? "本地通知测试 · SynoConnect" : "来自手机 · SynoConnect", overrideIconPath, effectiveLaunch, isProtocol);
+            var attribution = isTest
+                ? "本地通知测试 · SynoConnect"
+                : (string.IsNullOrWhiteSpace(sourceDeviceName)
+                    ? "来自手机 · SynoConnect"
+                    : $"来自 {sourceDeviceName.Trim()} · SynoConnect");
+            var xml = BuildToastXml(header, body, attribution, overrideIconPath, effectiveLaunch, isProtocol);
             var doc = new XmlDocument();
             doc.LoadXml(xml);
 
@@ -148,7 +156,7 @@ public sealed class WindowsToastService : IDisposable
             {
                 var hr = args.ErrorCode?.HResult ?? 0;
                 var errMsg = args.ErrorCode?.Message ?? "未知错误";
-                var fallbackMsg = TryBalloonFallback(trayFallback, header, body);
+                var fallbackMsg = TryBalloonFallback(trayFallback, fallbackHeader, body);
                 var status = $"[{DateTime.Now:HH:mm:ss}] WinRT 通知投递失败 (0x{hr:X8}: {errMsg}){fallbackMsg}";
                 UpdateLastResult(false, status);
             };
@@ -190,7 +198,7 @@ public sealed class WindowsToastService : IDisposable
                 {
                     EnsureAppSdkRegistered();
                     var notif = new Microsoft.Windows.AppNotifications.Builder.AppNotificationBuilder()
-                        .AddText(TruncateSafe(header, 120))
+                        .AddText(TruncateSafe(fallbackHeader, 120))
                         .AddText(TruncateSafe(body, 280))
                         .BuildNotification();
                     Microsoft.Windows.AppNotifications.AppNotificationManager.Default.Show(notif);
@@ -207,7 +215,7 @@ public sealed class WindowsToastService : IDisposable
             // 3. 兜底：系统托盘气泡通知
             if (trayFallback is not null)
             {
-                var (ok, win32Err) = trayFallback.ShowBalloon(header, body);
+                var (ok, win32Err) = trayFallback.ShowBalloon(fallbackHeader, body);
                 if (ok)
                 {
                     var detail = $"已回退到托盘气泡（{winrtErr}）";

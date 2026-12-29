@@ -2027,6 +2027,8 @@ class ProximityService : Service() {
             }
             if (prepared) {
                 val status = appendPreparedWrite(device.address, c.uuid, offset, data)
+                if (status != BluetoothGatt.GATT_SUCCESS && c.uuid == BtpProtocol.CHALLENGE_UUID)
+                    recordChallenge("失败（分段写入异常 $status）")
                 if (needsResponse) {
                     safeSendResponse(
                         device,
@@ -2039,6 +2041,7 @@ class ProximityService : Service() {
                 return
             }
             if (offset != 0) {
+                if (c.uuid == BtpProtocol.CHALLENGE_UUID) recordChallenge("失败（挑战偏移无效）")
                 if (needsResponse) {
                     safeSendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
                 }
@@ -2168,7 +2171,7 @@ class ProximityService : Service() {
             preparedWrites[address] ?: return BluetoothGatt.GATT_INVALID_OFFSET
         }
         synchronized(buf) {
-            if (offset != buf.size()) {
+            if (preparedWriteUuids[address] != uuid || offset != buf.size()) {
                 preparedWrites.remove(address)
                 preparedWriteUuids.remove(address)
                 return BluetoothGatt.GATT_INVALID_OFFSET
@@ -2178,9 +2181,8 @@ class ProximityService : Service() {
         return BluetoothGatt.GATT_SUCCESS
     }
 
-    private fun recordChallenge(result: String) {
-        lastChallengeAt = System.currentTimeMillis()
-        lastChallengeResult = result
+    private fun recordChallenge(result: String, tcp: Boolean = false) {
+        challengeHistory.record(result, tcp)
         notifyStateChanged()
     }
 
@@ -2285,9 +2287,16 @@ class ProximityService : Service() {
         }
     }
 
+    private val checkP2p = Runnable { syncP2p() }
+
     private fun syncP2p() {
-        if (p2pEnabled) {
-            if (p2pServer == null) startP2p()
+        mainHandler.removeCallbacks(checkP2p)
+        if (!destroyed && p2pEnabled && KeyVault.isPaired(this)) {
+            if (p2pServer?.accepting != true) {
+                stopP2p()
+                startP2p()
+            }
+            mainHandler.postDelayed(checkP2p, 10000L)
         } else {
             stopP2p()
         }
@@ -2305,6 +2314,9 @@ class ProximityService : Service() {
                 isP2pListening = listening
                 if (!listening && err != null) {
                     Log.w(TAG, "P2P TCP 监听未启动: $err")
+                } else if (listening && err != null) {
+                    Log.w(TAG, err)
+                    recordError(err)
                 } else if (listening) {
                     Log.i(TAG, "P2P TCP/UDP 挑战与发现服务已监听端口 ${P2pChallengeServer.DEFAULT_PORT}")
                 }
@@ -2338,6 +2350,7 @@ class ProximityService : Service() {
     }
 
     private fun stopP2p() {
+        mainHandler.removeCallbacks(checkP2p)
         val old = p2pServer
         p2pServer = null
         old?.stop()
@@ -2349,22 +2362,23 @@ class ProximityService : Service() {
             val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             val unlocked = km != null && !km.isDeviceLocked
             if (requireUnlocked && !unlocked) {
-                recordChallenge("P2P 已拒绝(手机锁定)")
+                recordChallenge("已拒绝（要求手机解锁）", tcp = true)
                 return null
             }
             when (val r = signChallengeByVersion(challenge, unlocked)) {
                 is SignedResponse.Ok -> {
                     val state = if (unlocked) "已解锁" else "锁定"
                     val tag = if (r.isV2) "v2 " else ""
-                    recordChallenge("P2P 已应答 ${tag}($state)")
+                    recordChallenge("已应答 ${tag}($state)", tcp = true)
                     r.bytes
                 }
                 is SignedResponse.Declined -> {
-                    recordChallenge("P2P ${r.reason}")
+                    recordChallenge(r.reason, tcp = true)
                     null
                 }
             }
         } catch (e: Exception) {
+            recordChallenge("应答失败（${e.javaClass.simpleName}）", tcp = true)
             Log.e(TAG, "handleTcpChallenge 异常: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
@@ -2488,13 +2502,7 @@ class ProximityService : Service() {
         var lastClipboardPreview: String? = null
             private set
 
-        @Volatile
-        var lastChallengeAt: Long = 0L
-            private set
-
-        @Volatile
-        var lastChallengeResult: String? = null
-            private set
+        internal val challengeHistory = ChallengeHistory()
 
         @Volatile
         var lastKnownPcLockState: Byte = BtpProtocol.PC_STATE_UNKNOWN

@@ -2,7 +2,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="SynoConnect"
            Manufacturer="SynoConnect"
-           Version="0.7.01.0"
+           Version="0.7.02.0"
            ProductCode="$(var.ProductCode)"
            UpgradeCode="{8C9E5E8A-4D2B-4A31-9B1F-6D4C2A7E1B20}"
            Scope="perMachine"
@@ -19,19 +19,23 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
 
     <WixVariable Id="WixUILicenseRtf" Value="$(var.InstallerDir)\License.rtf" />
-    <WixVariable Id="WixUIDialogBmp" Value="$(var.InstallerDir)\WixDialog.bmp" />
-    <WixVariable Id="WixUIBannerBmp" Value="$(var.InstallerDir)\WixBanner.bmp" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.LaunchAppCheckbox)" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.StageDir)\WixDialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.StageDir)\WixBanner.bmp" />
+    <Property Id="SYNOCONNECT_LAUNCH_AFTER_INSTALL" Value="1" />
     <Property Id="APP_LANG" Value="$(var.AppLang)" />
 
     <UI>
       <ui:WixUI Id="WixUI_Minimal" />
-      <Dialog Id="UpgradeReadyDlg" Width="370" Height="270" Title="[ProductName]">
+      <Dialog Id="UpgradeReadyDlg" Width="370" Height="210" Title="[ProductName]">
         <Control Id="Banner" Type="Bitmap" X="0" Y="0" Width="370" Height="44" Text="WixUI_Bmp_Banner" />
-        <Control Id="Heading" Type="Text" X="20" Y="15" Width="320" Height="22"
+        <Control Id="Heading" Type="Text" X="20" Y="15" Width="290" Height="22"
                  Transparent="yes" Text="{\WixUI_Font_Title}!(loc.UpgradeReadyTitle)" />
-        <Control Id="Update" Type="PushButton" X="212" Y="243" Width="80" Height="17"
+        <Control Id="Version" Type="Text" X="20" Y="58" Width="330" Height="18" Text="{\WixUI_Font_Title}!(loc.UpdateVersion)" />
+        <Control Id="Divider" Type="Line" X="20" Y="84" Width="330" Height="1" />
+        <Control Id="Prepare" Type="Text" X="20" Y="98" Width="330" Height="16" Text="{\WixUI_Font_Title}!(loc.UpdatePrepare)" />
+        <Control Id="Reminder" Type="Text" X="20" Y="120" Width="330" Height="44" Text="!(loc.UpdateReminder)" />
+        <Control Id="Footer" Type="Line" X="0" Y="172" Width="370" Height="1" />
+        <Control Id="Update" Type="PushButton" X="212" Y="183" Width="80" Height="17"
                  Default="yes" ElevationShield="yes" Text="!(loc.UpgradeReadyButton)">
           <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace &lt;&gt; 1" />
           <Publish Event="SpawnDialog" Value="OutOfRbDiskDlg" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND (PROMPTROLLBACKCOST=&quot;P&quot; OR NOT PROMPTROLLBACKCOST)" />
@@ -39,17 +43,37 @@
           <Publish Event="EnableRollback" Value="False" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
           <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Condition="OutOfDiskSpace = 1 AND (OutOfNoRbDiskSpace = 1 OR PROMPTROLLBACKCOST=&quot;F&quot;)" />
         </Control>
-        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17"
+        <Control Id="Cancel" Type="PushButton" X="304" Y="183" Width="56" Height="17"
                  Cancel="yes" Text="!(loc.WixUICancel)">
           <Publish Event="SpawnDialog" Value="CancelDlg" />
         </Control>
       </Dialog>
-      <Publish Dialog="ExitDialog"
-               Control="Finish"
-               Event="DoAction"
-               Value="LaunchApplication"
-               Order="1"
-               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT REMOVE=&quot;ALL&quot;" />
+      <Dialog Id="SynoExitDialog" Width="370" Height="270" Title="!(loc.ExitDialog_Title)">
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="60" Transparent="yes" NoPrefix="yes" Text="!(loc.ExitDialogTitle)" />
+        <Control Id="Description" Type="Text" X="135" Y="70" Width="220" Height="40" Transparent="yes" NoPrefix="yes" Text="!(loc.ExitDialogDescription)" />
+        <Control Id="OptionalCheckBox" Type="CheckBox" X="135" Y="192" Width="10" Height="10" Help="!(loc.LaunchAppCheckbox)"
+                 Property="SYNOCONNECT_LAUNCH_AFTER_INSTALL" CheckBoxValue="1" Text=" "
+                 HideCondition="REMOVE=&quot;ALL&quot;" />
+        <Control Id="OptionalCheckBoxLabel" Type="Text" X="150" Y="192" Width="205" Height="20"
+                 Transparent="yes" NoPrefix="yes" Text="!(loc.LaunchAppCheckbox)"
+                 HideCondition="REMOVE=&quot;ALL&quot;" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUIBack)" />
+        <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIFinish)">
+          <Publish Event="DoAction" Value="LaunchApplication" Order="1" Condition="SYNOCONNECT_LAUNCH_AFTER_INSTALL = 1 and NOT REMOVE=&quot;ALL&quot;" />
+          <Publish Event="EndDialog" Value="Return" Order="999" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUICancel)" />
+      </Dialog>
+      <InstallUISequence>
+        <Show Dialog="ExitDialog" Suppress="yes" />
+        <Show Dialog="SynoExitDialog" OnExit="success" />
+      </InstallUISequence>
+      <AdminUISequence>
+        <Show Dialog="ExitDialog" Suppress="yes" />
+        <Show Dialog="SynoExitDialog" OnExit="success" />
+      </AdminUISequence>
     </UI>
 
     <Binary Id="InstallerActionDll" SourceFile="$(var.StageDir)\InstallerAction.dll" />

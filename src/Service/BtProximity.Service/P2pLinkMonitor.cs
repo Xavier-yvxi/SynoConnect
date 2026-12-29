@@ -29,6 +29,19 @@ public sealed class P2pLinkMonitor : IDisposable
     string? _discoveredHost;
     int _discoveredPort;
     string? _notifiedPeerIp;
+    readonly ReturnRecovery _recovery = new();
+    string? _configuredHost;
+    int _configuredPort;
+    long _nextFailureLog;
+    public bool Rejected { get; private set; }
+
+    void ReportFailure(string reason)
+    {
+        var tick = Environment.TickCount64;
+        if (tick < _nextFailureLog) return;
+        _nextFailureLog = tick + 30000;
+        FileLog.Write($"P2P 认证未通过: v{_verifierVersion} {reason}");
+    }
     LinkStatus _lastStatus = LinkStatus.Unavailable;
     bool _lastLoggedMissingKey;
     bool _loggedV2AutoDiscoveryWarning;
@@ -61,6 +74,9 @@ public sealed class P2pLinkMonitor : IDisposable
     {
         _nextPollTick = 0;
         _nextDiscoveryTick = 0;
+        _nextFailureLog = 0;
+        _recovery.Reset();
+        Rejected = false;
         _discoveredHost = null;
         _discoveredPort = 0;
         Interlocked.Exchange(ref _notifiedPeerIp, null);
@@ -71,6 +87,7 @@ public sealed class P2pLinkMonitor : IDisposable
 
     void ReplaceVerifier(IChallengeVerifier? next, byte version)
     {
+        ResetState();
         var prev = _verifier;
         _verifier = next;
         _verifierVersion = next is null ? (byte)0 : version;
@@ -210,12 +227,16 @@ public sealed class P2pLinkMonitor : IDisposable
     {
         if (cfg.P2pPort is < 1 or > 65535)
         {
+            ResetState();
+            LastAuthText = "端口无效";
             _lastStatus = LinkStatus.Unavailable;
             return _lastStatus;
         }
 
         if (!EnsureVerifier() || _verifier is null)
         {
+            ResetState();
+            LastAuthText = "无可用配对密钥";
             _lastStatus = LinkStatus.Unavailable;
             return _lastStatus;
         }
@@ -224,19 +245,27 @@ public sealed class P2pLinkMonitor : IDisposable
         var autoMode = string.IsNullOrEmpty(trimmedHost)
             || string.Equals(trimmedHost, "auto", StringComparison.OrdinalIgnoreCase);
 
+        if (_configuredHost != trimmedHost || _configuredPort != cfg.P2pPort)
+        {
+            if (_configuredPort != 0) ResetState();
+            _configuredHost = trimmedHost;
+            _configuredPort = cfg.P2pPort;
+        }
         var nowTick = Environment.TickCount64;
         if (fastUnlock && _nextPollTick > nowTick && (_nextPollTick - nowTick) > 1000)
             _nextPollTick = 0;
 
         string targetHost;
-        if (!autoMode)
+        if (!autoMode && !_recovery.NeedsDiscovery)
         {
             targetHost = trimmedHost!;
             if (nowTick < _nextPollTick) return _lastStatus;
         }
         else
         {
-            if (Interlocked.Exchange(ref _notifiedPeerIp, null) is { } notifiedIp &&
+            if ((_discoveredHost == null || _lastStatus != LinkStatus.Connected) &&
+                Interlocked.Exchange(ref _notifiedPeerIp, null) is { } notifiedIp &&
+                (autoMode || !string.Equals(notifiedIp, trimmedHost, StringComparison.OrdinalIgnoreCase)) &&
                 !string.Equals(_discoveredHost, notifiedIp, StringComparison.Ordinal))
             {
                 _discoveredHost = notifiedIp;
@@ -264,23 +293,35 @@ public sealed class P2pLinkMonitor : IDisposable
                     _nextDiscoveryTick = 0;
 
                 // 单调时钟节流自动发现(最多每 5 秒一次，快速解锁模式 1.5 秒一次)，不受 NTP 时钟回拨影响
-                if (nowTick < _nextDiscoveryTick)
-                    return _lastStatus;
-
-                var found = await TryDiscoverAsync(cfg.P2pPort, ct).ConfigureAwait(false);
+                if (nowTick < _nextPollTick) return _lastStatus;
+                var canDiscover = nowTick >= _nextDiscoveryTick;
+                if (!canDiscover && autoMode) return _lastStatus;
+                var found = canDiscover ? await TryDiscoverAsync(cfg.P2pPort, ct).ConfigureAwait(false) : null;
                 if (ct.IsCancellationRequested) return _lastStatus;
-                _nextDiscoveryTick = Environment.TickCount64 + discoveryIntervalMs;
+                if (canDiscover) _nextDiscoveryTick = Environment.TickCount64 + discoveryIntervalMs;
 
                 if (string.IsNullOrWhiteSpace(found))
                 {
-                    if (_lastStatus == LinkStatus.Connected) _lastStatus = LinkStatus.Disconnected;
-                    return _lastStatus;
+                    if (autoMode)
+                    {
+                        Rejected = false;
+                        LastLatencyMs = null;
+                        LastAuthText = "未发现";
+                        ReportFailure("未发现已配对手机");
+                        if (_lastStatus == LinkStatus.Connected) _lastStatus = LinkStatus.Disconnected;
+                        return _lastStatus;
+                    }
+                    // Discovery unavailable: keep trying the configured endpoint.
+                    targetHost = trimmedHost!;
                 }
 
-                _discoveredHost = found;
-                _discoveredPort = cfg.P2pPort;
-                targetHost = found;
-                FileLog.Write($"P2P 自动发现手机: {found}:{cfg.P2pPort}");
+                else
+                {
+                    _discoveredHost = found;
+                    _discoveredPort = cfg.P2pPort;
+                    targetHost = found;
+                    FileLog.Write("P2P 已通过认证发现候选手机，等待挑战验证");
+                }
             }
         }
 
@@ -310,10 +351,17 @@ public sealed class P2pLinkMonitor : IDisposable
 
         _nextPollTick = Environment.TickCount64 + (long)(pollSec * 1000.0);
 
+        Rejected = !res.Ok && res.Verify != null;
         if (res.Ok)
         {
+            _nextFailureLog = 0;
+            if (!autoMode && targetHost == trimmedHost)
+            {
+                _recovery.Reset();
+                _discoveredHost = null;
+            }
             LastLatencyMs = res.ElapsedMs;
-            LastAuthText = "P2P 通过";
+            LastAuthText = !autoMode && _recovery.NeedsDiscovery ? "新地址认证通过" : "通过";
             if (_lastStatus != LinkStatus.Connected)
             {
                 FileLog.Write($"P2P 认证通过: v{_verifierVersion} host={targetHost}:{cfg.P2pPort} ({res.ElapsedMs}ms)");
@@ -323,16 +371,25 @@ public sealed class P2pLinkMonitor : IDisposable
         else
         {
             LastLatencyMs = null;
-            LastAuthText = "未通过";
-            if (_lastStatus == LinkStatus.Connected || _lastStatus == LinkStatus.Unavailable)
+            LastAuthText = res.Verify == VerifyResult.PhoneLocked ? "要求手机解锁" :
+                res.Verify != null ? "验证未通过" : "连接失败";
+            ReportFailure($"{res.Error} ({res.ElapsedMs}ms)");
+            if (!autoMode)
             {
-                FileLog.Write($"P2P 认证未通过: v{_verifierVersion} {res.Error} ({res.ElapsedMs}ms)");
+                var recovering = _recovery.NeedsDiscovery;
+                _recovery.Failed();
+                if (!recovering && _recovery.NeedsDiscovery)
+                {
+                    _nextPollTick = _nextDiscoveryTick = 0;
+                    FileLog.Write("P2P 固定地址连续失败，尝试已认证的新地址，不修改配置");
+                }
             }
-            if (autoMode && _discoveredHost is not null)
+            if (_discoveredHost is not null)
             {
                 // 自动发现的 IP 认证失败时清空缓存，下一轮自动重新发现(兼容 DHCP/IP 变更)
                 _discoveredHost = null;
                 _discoveredPort = 0;
+                _nextDiscoveryTick = Math.Min(_nextDiscoveryTick, Environment.TickCount64 + 1500);
             }
             _lastStatus = LinkStatus.Disconnected;
         }

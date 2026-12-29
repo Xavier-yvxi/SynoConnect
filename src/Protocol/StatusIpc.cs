@@ -18,7 +18,10 @@ public sealed record ServiceStatusSnapshot(
     int? Rssi,
     long? LatencyMs,
     string LastAuthText,
-    long UpdatedAtUtcMs);
+    long UpdatedAtUtcMs,
+    string? BleDiagnostic = null,
+    string? P2pDiagnostic = null,
+    string? UnlockDiagnostic = null);
 
 /// <summary>
 /// 零磁盘 I/O 状态快照命名管道服务端（运行于 BtProximity.Service）：

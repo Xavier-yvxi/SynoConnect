@@ -2,14 +2,23 @@ package com.btproximity
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.key
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -80,23 +89,53 @@ internal fun FeatureGuideDialog(
     onClose: () -> Unit,
     canSkip: Boolean = false,
 ) {
+    if (topics.isEmpty()) return
+    var stepIndex by rememberSaveable(title, topics.size) { mutableIntStateOf(0) }
+    val current = topics[stepIndex.coerceIn(0, topics.lastIndex)]
+    val isLast = stepIndex >= topics.lastIndex
+
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text(title, fontWeight = FontWeight.SemiBold) },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "$title · 第 ${stepIndex + 1} / ${topics.size} 步",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(current.title, fontWeight = FontWeight.SemiBold)
+            }
+        },
         text = {
-            Column(
-                modifier = Modifier.heightIn(max = 430.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                topics.forEach { topic ->
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(topic.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Text(topic.instructions, style = MaterialTheme.typography.bodyMedium)
-                    }
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                LinearProgressIndicator(
+                    progress = { (stepIndex + 1f) / topics.size },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                key(stepIndex) {
+                    Text(
+                        current.instructions,
+                        modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onClose) { Text(if (canSkip) "完成" else "关闭") } },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (stepIndex > 0) {
+                    TextButton(onClick = { stepIndex-- }) { Text("上一步") }
+                }
+                Button(
+                    onClick = {
+                        if (isLast) onClose() else stepIndex++
+                    },
+                ) {
+                    Text(if (isLast) (if (canSkip) "完成" else "关闭") else "下一步")
+                }
+            }
+        },
         dismissButton = {
             if (canSkip) TextButton(onClick = onClose) { Text("跳过教程") }
         },

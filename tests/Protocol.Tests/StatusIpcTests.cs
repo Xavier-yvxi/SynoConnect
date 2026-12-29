@@ -18,6 +18,7 @@ public class StatusIpcTests
             Rssi: -52,
             LatencyMs: 18,
             LastAuthText: "P2P 通过",
+            BleDiagnostic: "备用", P2pDiagnostic: "新地址认证通过", UnlockDiagnostic: "等待重新靠近",
             UpdatedAtUtcMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         server.Update(expected);
         server.Start();

@@ -3,6 +3,9 @@
   <String Id="DowngradeError" Value="已安装更新版本的 [ProductName]。" />
   <String Id="LaunchAppCheckbox" Value="立即启动 SynoConnect" />
   <String Id="UpgradeReadyTitle" Value="准备更新 [ProductName]" />
+  <String Id="UpdateVersion" Value="本次更新    v0.7.02" />
+  <String Id="UpdatePrepare" Value="更新前请确认" />
+  <String Id="UpdateReminder" Value="请等待文件传输完成，再点击「更新」。安装期间后台服务会短暂停止，完成后可在总览确认连接状态。" />
   <String Id="UpgradeReadyButton" Value="更新(&amp;U)" />
   <String Id="ShortcutDesc" Value="SynoConnect 管理应用" />
   <String Id="ServiceDesc" Value="SynoConnect 蓝牙靠近自动锁屏、解锁与局域网剪贴板同步守护服务" />

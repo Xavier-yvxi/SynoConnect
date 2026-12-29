@@ -470,7 +470,7 @@ object KeyVault {
 
     /** 手动指定优先，其次使用本次运行或持久化的发现结果。 */
     fun resolvePcIp(ctx: Context): String? =
-        ctx.manualPcIp ?: ProximityService.lastPeerIp ?: ctx.lastPcIp
+        DirectWifi.host(ctx) ?: ctx.manualPcIp ?: ProximityService.lastPeerIp ?: ctx.lastPcIp
 
     /**
      * 记录经双向 HMAC 认证的电脑 IP（来自 BLE IP_SYNC_UUID、P2P 挑战或 UDP 发现），
@@ -479,6 +479,7 @@ object KeyVault {
     @Synchronized
     fun recordAuthenticatedPcIp(ctx: Context, ip: String?) {
         val clean = ip?.trim()?.takeIf { BtpProtocol.ipv4ToBytes(it) != null } ?: return
+        if (DirectWifi.host(ctx) == clean) return
         val appCtx = ctx.applicationContext
         appCtx.lastPcIp = clean
         ProximityService.updateLastPeerIp(clean)
@@ -591,6 +592,7 @@ object KeyVault {
         port: Int = PcControlClient.DEFAULT_PORT,
         timeoutMs: Int = 1200,
         minIntervalMs: Long = 3000L,
+        directNetwork: android.net.Network? = null,
     ): String? {
         if (!isBindingCurrent(ctx, snapshot)) return null
         val now = System.currentTimeMillis()
@@ -624,10 +626,22 @@ object KeyVault {
             }
         } catch (_: Exception) {
         }
+        if (directNetwork != null) {
+            targets.clear()
+            val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+            val link = cm.getLinkProperties(directNetwork) ?: return null
+            if (android.os.Build.VERSION.SDK_INT >= 30) link.dhcpServerAddress?.let { targets.add(it) }
+            link.routes.mapNotNull { it.gateway }.filterIsInstance<Inet4Address>()
+                .filterNot { it.isAnyLocalAddress }.forEach { targets.add(it) }
+            link.interfaceName?.let { NetworkInterface.getByName(it) }?.interfaceAddresses
+                ?.mapNotNull { it.broadcast }?.forEach { targets.add(it) }
+            targets.add(InetAddress.getByName("255.255.255.255"))
+        }
         if (targets.isEmpty()) return null
 
         return try {
             DatagramSocket().use { sock ->
+                directNetwork?.bindSocket(sock)
                 sock.broadcast = true
                 val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(200)
                 for (target in targets) {
@@ -656,6 +670,7 @@ object KeyVault {
                         if (BtpProtocol.ipv4ToBytes(senderIp) != null && senderIp != null) {
                             synchronized(this) {
                                 if (!isBindingCurrent(appCtx, snapshot)) return null
+                                if (directNetwork != null || DirectWifi.host(ctx) == senderIp) return senderIp
                                 updateSavedPcIpLocked(appCtx, snapshot.pcIdB64, senderIp)
                                 appCtx.lastPcIp = senderIp
                             }
@@ -794,6 +809,7 @@ object KeyVault {
      */
     fun resolveCandidatePcIps(ctx: Context): List<String> {
         val out = LinkedHashSet<String>()
+        DirectWifi.host(ctx)?.let { out.add(it) }
         ctx.manualPcIp?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
         ProximityService.lastPeerIp?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
         ctx.lastPcIp?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
@@ -1033,7 +1049,7 @@ object KeyVault {
     fun saveCurrentPcProfile(ctx: Context, name: String): Boolean {
         val id = pcId(ctx) ?: return false
         val pcIdB64 = android.util.Base64.encodeToString(id, android.util.Base64.NO_WRAP)
-        val ip = resolvePcIp(ctx)
+        val ip = ctx.manualPcIp ?: ProximityService.lastPeerIp ?: ctx.lastPcIp
         val list = listSavedPcs(ctx).toMutableList()
         list.removeAll { it.pcIdB64 == pcIdB64 }
         val cleanName = name.trim().ifEmpty { "电脑 ${list.size + 1}" }

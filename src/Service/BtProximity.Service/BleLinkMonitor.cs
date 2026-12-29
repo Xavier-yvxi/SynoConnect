@@ -28,6 +28,8 @@ public sealed class BleLinkMonitor : IDisposable
     bool _radioOn = true;
     LinkStatus _lastStatus = LinkStatus.Unavailable;
     int _lastRssiRaw = int.MinValue;
+    long _rssiExpires;
+    public bool Rejected { get; private set; }
     int _consecutiveMissingRssi;
     string? _lastIssue;
 
@@ -39,7 +41,7 @@ public sealed class BleLinkMonitor : IDisposable
         get
         {
             var v = Volatile.Read(ref _lastRssiRaw);
-            return v == int.MinValue ? null : v;
+            return v == int.MinValue || Environment.TickCount64 >= Volatile.Read(ref _rssiExpires) ? null : v;
         }
     }
 
@@ -81,6 +83,7 @@ public sealed class BleLinkMonitor : IDisposable
         if (!_radioOn)
         {
             ResetState();
+            LastAuthText = "蓝牙关闭";
             LogIssueOnce("radio-off", "BLE: 蓝牙无线电已关闭");
             return LinkStatus.Unavailable;
         }
@@ -88,6 +91,7 @@ public sealed class BleLinkMonitor : IDisposable
         if (!EnsureVerifier())
         {
             ResetState();
+            LastAuthText = "未配对";
             LogIssueOnce("no-pairing", $"BLE: 未找到有效配对数据({_v2Store.Path} 或 {_v1Store.Path}),请先完成配对");
             return LinkStatus.Unavailable;
         }
@@ -108,7 +112,7 @@ public sealed class BleLinkMonitor : IDisposable
             scanTimeoutSec = Math.Min(scanTimeoutSec, 2.5);
         }
         var scanTimeout = TimeSpan.FromSeconds(scanTimeoutSec);
-        TimeSpan? rssiMaxAge = filter is not null ? TimeSpan.FromSeconds(Math.Max(2.0, pollSeconds)) : null;
+        TimeSpan? rssiMaxAge = filter is not null ? TimeSpan.FromSeconds(Math.Clamp(pollSeconds, 2.0, 10.0)) : TimeSpan.FromSeconds(10);
 
         try
         {
@@ -122,13 +126,19 @@ public sealed class BleLinkMonitor : IDisposable
                 _v1IpSyncKey,
                 pcLocked);
             _nextPollTick = Environment.TickCount64 + (long)(pollSeconds * 1000.0);
+            Volatile.Write(ref _rssiExpires, Environment.TickCount64 + 10000);
             Volatile.Write(ref _lastRssiRaw, res.Rssi ?? int.MinValue);
+            Rejected = !res.Authenticated && (res.Verify != null || res.ProtocolRejected);
             if (!res.Authenticated)
             {
                 LastLatencyMs = null;
                 filter?.Reset();
                 _consecutiveMissingRssi = 0;
-                LastAuthText = "未通过";
+                LastAuthText = res.Verify == VerifyResult.PhoneLocked ? "要求手机解锁" :
+                    res.Verify != null ? "验证未通过" : Rejected ?
+                    (_session.IsConnected ? "GATT 写入失败" : "正在重建 GATT") : "未连接";
+                if (res.ProtocolRejected)
+                    _nextPollTick = Math.Min(_nextPollTick, Environment.TickCount64 + (_session.IsConnected ? 1500 : 500));
                 var reason = res.Verify is not null ? $"verify={res.Verify}" : (res.Error ?? "失败");
                 _lastStatus = LinkStatus.Disconnected;
                 FileLog.Write($"BLE 认证未通过: v{_verifierVersion} {reason} rssi={res.Rssi?.ToString() ?? "n/a"} ({res.ElapsedMs}ms)");
@@ -138,7 +148,7 @@ public sealed class BleLinkMonitor : IDisposable
             }
 
             LastLatencyMs = res.ElapsedMs;
-            LastAuthText = "BLE 通过";
+            LastAuthText = "通过";
 
             if (res.PhoneIp is { } phoneIp)
             {
@@ -159,11 +169,13 @@ public sealed class BleLinkMonitor : IDisposable
                         _ => LinkStatus.Disconnected
                     };
                     _lastStatus = next;
+                    if (next != LinkStatus.Connected) LastAuthText = "信号未达靠近阈值";
                     FileLog.Write($"BLE 认证通过: v{_verifierVersion} rssi={rssi} ema={filter.Smoothed:F1} zone={zone} -> {next} ({res.ElapsedMs}ms)");
                     return _lastStatus;
                 }
 
                 // 已启用 RSSI 过滤但无 RSSI 读数：单次丢包容错，连续 2 次缺失则 fail-closed 避免永久卡在 Near
+                LastAuthText = "缺少信号读数";
                 _consecutiveMissingRssi++;
                 if (_consecutiveMissingRssi >= 2)
                 {
@@ -191,6 +203,9 @@ public sealed class BleLinkMonitor : IDisposable
         catch (Exception e)
         {
             _nextPollTick = Environment.TickCount64 + (long)(pollSeconds * 1000.0);
+            LastAuthText = "检测异常";
+            LastLatencyMs = null;
+            Rejected = false;
             FileLog.Write($"BLE 检测异常: {e.GetType().Name} {e.Message}");
             filter?.Reset();
             _consecutiveMissingRssi = 0;
@@ -262,7 +277,7 @@ public sealed class BleLinkMonitor : IDisposable
                         _v1MtimeUtc = DateTime.MinValue;
                         _nextPollTick = 0;
                         _consecutiveMissingRssi = 0;
-                        _session.Reset(asyncDispose: false, clearBlocklist: true);
+                        _session.Reset(asyncDispose: true, clearBlocklist: true);
                         FileLog.Write("BLE: 已加载配对公钥 (BTP2 / ECDSA P-256)");
                         return true;
                     }
@@ -323,7 +338,7 @@ public sealed class BleLinkMonitor : IDisposable
         _v1MtimeUtc = v1Mtime.Value;
         _nextPollTick = 0;
         _consecutiveMissingRssi = 0;
-        _session.Reset(asyncDispose: false, clearBlocklist: true);
+        _session.Reset(asyncDispose: true, clearBlocklist: true);
         FileLog.Write("BLE: 已加载配对密钥 (BTP1 / HMAC)");
         return true;
     }
@@ -368,13 +383,14 @@ public sealed class BleLinkMonitor : IDisposable
     public void ResetState()
     {
         _lastStatus = LinkStatus.Unavailable;
+        Rejected = false;
         Volatile.Write(ref _lastRssiRaw, int.MinValue);
         LastLatencyMs = null;
         LastAuthText = null;
         _consecutiveMissingRssi = 0;
         _rssiFilter?.Reset();
         _nextPollTick = 0;
-        _session.Reset(asyncDispose: false);
+        _session.Reset(asyncDispose: true);
     }
 
     public async Task RunUnbindNoticeLoopAsync(CancellationToken ct)

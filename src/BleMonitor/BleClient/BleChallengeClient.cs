@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using BtProximity.Protocol;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
@@ -7,7 +7,7 @@ using Windows.Storage.Streams;
 
 namespace BtProximity.BleClient;
 
-public sealed record BleAuthResult(bool Authenticated, VerifyResult? Verify, int? Rssi, string? Error, long ElapsedMs, string? PhoneIp = null);
+public sealed record BleAuthResult(bool Authenticated, VerifyResult? Verify, int? Rssi, string? Error, long ElapsedMs, string? PhoneIp = null, bool ProtocolRejected = false);
 
 /// <summary>
 /// PC 端持久 BLE 会话:连上后复用 GATT 连接与特征句柄,每次轮询只发 25 字节挑战并等待 34 字节应答。
@@ -30,6 +30,7 @@ public sealed class BleChallengeSession : IDisposable
     GattCharacteristic? _chChar;
     volatile GattCharacteristic? _rpChar;
     GattCharacteristic? _ipSyncChar;
+    int _protocolErrors;
     int? _lastRssi;
     long? _lastRssiTickMs;
     long _lastIpSyncTickMs;
@@ -86,12 +87,17 @@ public sealed class BleChallengeSession : IDisposable
         bool justConnected = false;
         if (!IsConnected)
         {
-            Reset(asyncDispose: false);
+            Reset(asyncDispose: true);
             var (ok, err, rssi) = await ConnectAsync(scanTimeout, ct);
             if (!ok) return Fail(err ?? "连接失败", rssi);
             justConnected = true;
         }
 
+        if (rssiMaxAge == null && _lastRssiTickMs is long sample && Environment.TickCount64 - sample >= 10000)
+        {
+            _lastRssi = null;
+            _lastRssiTickMs = null;
+        }
         if (!justConnected && rssiMaxAge is { } maxAge)
         {
             var nowTick = Environment.TickCount64;
@@ -167,13 +173,24 @@ public sealed class BleChallengeSession : IDisposable
 
             if (write.Status != GattCommunicationStatus.Success)
             {
-                // ProtocolError 常见于手机已锁屏并主动拒绝写入,保留长连接即可,避免反复重连
                 if (write.Status == GattCommunicationStatus.ProtocolError)
-                    return Fail($"写入挑战失败: {write.Status}(手机可能已锁定并拒绝应答)");
-                Reset(asyncDispose: false);
+                {
+                    _lastRssi = null;
+                    _lastRssiTickMs = null;
+                    int count = ++_protocolErrors;
+                    string detail = write.ProtocolError is byte att ? $"ATT=0x{att:X2}" : "ATT 未提供";
+                    if (count >= 3)
+                    {
+                        Reset(asyncDispose: true);
+                        return Fail($"ProtocolError ({detail}) 连续 {count} 次，已释放 GATT，下次重扫并重新订阅") with { ProtocolRejected = true };
+                    }
+                    return Fail($"ProtocolError ({detail}) 写入挑战失败 {count}/3，请查看手机 BLE 最近应答") with { ProtocolRejected = true };
+                }
+                Reset(asyncDispose: true);
                 return Fail($"写入挑战失败: {write.Status}");
             }
 
+            _protocolErrors = 0;
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(ResponseTimeout);
             using var _ = cts.Token.Register(() => tcs.TrySetCanceled());
@@ -182,7 +199,7 @@ public sealed class BleChallengeSession : IDisposable
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 bool dropped = _dropped;
-                Reset(asyncDispose: false);
+                Reset(asyncDispose: true);
                 return Fail(dropped ? "等待应答期间连接断开" : "等待应答超时");
             }
 
@@ -192,7 +209,7 @@ public sealed class BleChallengeSession : IDisposable
             {
                 if (_dev is { } badDev)
                     MarkBadAddress(badDev.BluetoothAddress);
-                Reset(asyncDispose: false);
+                Reset(asyncDispose: true);
                 return new BleAuthResult(false, vr, rssi, null, sw.ElapsedMilliseconds);
             }
 
@@ -210,11 +227,12 @@ public sealed class BleChallengeSession : IDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            Reset(asyncDispose: true);
             throw;
         }
         catch (ObjectDisposedException)
         {
-            Reset(asyncDispose: false);
+            Reset(asyncDispose: true);
             return Fail("连接已断开(设备已关闭)");
         }
         catch (Exception e)
@@ -484,6 +502,7 @@ public sealed class BleChallengeSession : IDisposable
     {
         var dev = _dev; var svc = _svc; var rp = _rpChar;
         var pending = _pendingResp;
+        _protocolErrors = 0;
         _dev = null; _svc = null; _chChar = null; _rpChar = null; _ipSyncChar = null;
         _pendingResp = null;
         _lastRssi = null;

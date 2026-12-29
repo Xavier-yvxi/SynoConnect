@@ -3,6 +3,9 @@
   <String Id="DowngradeError" Value="A newer version of [ProductName] is already installed." />
   <String Id="LaunchAppCheckbox" Value="Launch SynoConnect" />
   <String Id="UpgradeReadyTitle" Value="Ready to update [ProductName]" />
+  <String Id="UpdateVersion" Value="What's new in v0.7.02" />
+  <String Id="UpdatePrepare" Value="Before you update" />
+  <String Id="UpdateReminder" Value="Wait for file transfers to finish before selecting Update. The background service will stop briefly. Check the connection in Overview after setup finishes." />
   <String Id="UpgradeReadyButton" Value="&amp;Update" />
   <String Id="ShortcutDesc" Value="SynoConnect Manager" />
   <String Id="ServiceDesc" Value="SynoConnect Bluetooth proximity auto-lock, unlock and LAN sync service" />

@@ -7,6 +7,10 @@ package com.btproximity
  * - [MirrorFrameQueue]：发送队列 + 拥塞丢帧（丢到下一个关键帧）策略，避免网络变慢时延迟无限累积；
  * - [MirrorBitrateController]：拥塞时降码率、稳定后逐步恢复。
  */
+internal object MirrorQuality {
+    fun jpeg(bps: Int) = 40 + (bps.coerceIn(2_000_000, 10_000_000) - 2_000_000) / 200_000
+}
+
 internal object MirrorKinds {
     const val JPEG: Byte = 1
     const val STATUS: Byte = 2
@@ -178,9 +182,10 @@ internal class MirrorFrameQueue(
             }
             MirrorKinds.JPEG -> {
                 // JPEG 帧彼此独立：只保留最新一帧
+                val replaced = q.any { it.kind == MirrorKinds.JPEG }
                 dropQueued { it.kind == MirrorKinds.JPEG }
                 add(f)
-                NONE
+                if (replaced) OfferResult(requestKeyFrame = false, congested = true) else NONE
             }
             MirrorKinds.H264_KEY -> {
                 waitingForKey = false

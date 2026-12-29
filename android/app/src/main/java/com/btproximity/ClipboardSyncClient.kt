@@ -154,6 +154,7 @@ object ClipboardSyncClient {
             Socket().use { socket ->
                 socket.tcpNoDelay = true
                 socket.soTimeout = timeoutMs
+                DirectWifi.bind(socket, trimmedHost)
                 socket.connect(InetSocketAddress(trimmedHost, port), timeoutMs)
                 val input = socket.getInputStream()
                 val output = socket.getOutputStream()

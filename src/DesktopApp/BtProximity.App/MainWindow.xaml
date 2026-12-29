@@ -18,7 +18,7 @@
         <!-- Custom Title Bar -->
         <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,0,0" VerticalAlignment="Center">
             <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <FontIcon Glyph="&#xE702;" FontSize="14" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                <Image x:Name="TitleAppIcon" Width="18" Height="18" Stretch="Uniform" />
                 <TextBlock Text="SynoConnect" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" VerticalAlignment="Center" />
                 <Border x:Name="AdminBadge" Background="{ThemeResource SystemFillColorCautionBackgroundBrush}"
                         CornerRadius="4" Padding="6,1" Margin="4,0,0,0" Visibility="Collapsed">
@@ -85,9 +85,9 @@
                 </NavigationViewItem>
             </NavigationView.MenuItems>
 
-            <ScrollViewer Padding="32,20,32,32">
+            <ScrollViewer x:Name="MainContentScroll" ViewChanged="GuideScrollChanged" Padding="32,20,32,32">
                 <Grid RowDefinitions="Auto,*" RowSpacing="12" HorizontalAlignment="Stretch">
-                    <Button Content="查看本页教程" local:AppLoc.En="View page guide"
+                    <Button x:Name="BtnReplayPageGuide" Content="查看本页教程" local:AppLoc.En="View page guide"
                             HorizontalAlignment="Right" Click="BtnReplayPageGuide_Click" />
                     <Grid Grid.Row="1">
 
@@ -303,7 +303,6 @@
                                    local:AppLoc.En="Click Save after editing; the background service reloads config.json automatically."
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
 
-                        <Button Content="保存规则" local:AppLoc.En="Save rules" Click="BtnSaveRules_Click" Style="{StaticResource AccentButtonStyle}" />
                         <InfoBar x:Name="RulesStatusBar" IsOpen="False" IsClosable="True" />
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
@@ -524,6 +523,7 @@
 
                     <!-- Page 5: 日志 -->
                     <StackPanel x:Name="PageLogs" Spacing="14" Visibility="Collapsed">
+                        <InfoBar x:Name="LogsStatusBar" IsOpen="False" IsClosable="True" />
                         <Grid ColumnSpacing="10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -691,14 +691,31 @@
                                            Text="手机状态：等待同步 · Rust 内核检测中…"
                                            FontSize="12"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Text="Wi-Fi Direct · 无线直连（实验性）" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                <TextBlock x:Name="DirectStatus" TextWrapping="Wrap" Text="无需同一路由器。先完成配对，在 Android 10 及以上手机的配对页扫码。需开启 Wi-Fi 和电脑遥控服务，可能暂时断开原 Wi-Fi。每次限时 30 分钟。" />
+                                <Button x:Name="DirectToggle" Content="开启无线直连" Click="DirectToggle_Click" />
+                                <Image x:Name="DirectCode" Width="232" Height="232" HorizontalAlignment="Left" Visibility="Collapsed" />
                                 <ToggleSwitch x:Name="SwLocalSend"
                                               Header="兼容 LocalSend 协议接收文件"
                                               IsOn="False"
                                               Toggled="SwLocalSend_Toggled" />
+                                <ToggleSwitch x:Name="SwLocalSendPublic" Header="允许 LocalSend 在公用或未识别网络中发现与接收" local:AppLoc.EnHeader="LocalSend on public or unidentified networks" Toggled="LocalSendNetworksChanged" />
+                                <ToggleSwitch x:Name="SwLocalSendDirect" Header="允许 LocalSend 在 Wi-Fi Direct 网卡上发现与接收" local:AppLoc.EnHeader="LocalSend on Wi-Fi Direct adapters" Toggled="LocalSendNetworksChanged" />
+                                <TextBlock Text="网络选择约 5 秒生效。收到文件前始终要求确认。" TextWrapping="Wrap" />
                                 <TextBlock x:Name="TxtLocalSendStatus"
                                            Text="LocalSend 接收服务未开启"
                                            FontSize="12"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" MaxWidth="420" HorizontalAlignment="Left">
+                                    <TextBox x:Name="TxtLocalSendAlias" Grid.Column="0" MinWidth="240"
+                                             Header="LocalSend 对外显示设备名"
+                                             local:AppLoc.EnHeader="LocalSend Display Name"
+                                             PlaceholderText="留空默认使用计算机名" />
+                                    <Button x:Name="BtnSaveLocalSendAlias" Grid.Column="1"
+                                            Content="应用" local:AppLoc.En="Apply"
+                                            VerticalAlignment="Bottom"
+                                            Click="BtnSaveLocalSendAlias_Click" />
+                                </Grid>
                                 <NumberBox x:Name="NumTransferAutoCloseSec"
                                            Header="接收完成弹窗自动关闭时长（秒，0 = 不自动关闭）"
                                            Value="5"
@@ -928,7 +945,7 @@
                     <!-- Page 9: 关于与版本信息 -->
                     <StackPanel x:Name="PageAbout" Spacing="16" Visibility="Collapsed">
                         <TextBlock Text="关于 SynoConnect" local:AppLoc.En="About SynoConnect" Style="{StaticResource TitleTextBlockStyle}" />
-                        <Button Content="完整功能教程" local:AppLoc.En="Complete feature guide" Click="BtnFullGuide_Click" />
+                        <Button x:Name="BtnFullGuide" Content="完整功能教程" local:AppLoc.En="Complete feature guide" Click="BtnFullGuide_Click" />
 
                         <InfoBar x:Name="AboutMessageBar" IsOpen="False" IsClosable="True" />
 
@@ -947,7 +964,7 @@
                                     <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                         <TextBlock Text="SynoConnect (BtProximity)" FontSize="20" FontWeight="SemiBold" />
                                         <Border Background="#204CC2FF" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
-                                            <TextBlock x:Name="TxtAboutVersion" Text="v0.7.01" FontSize="12" FontWeight="SemiBold" Foreground="#4CC2FF" />
+                                            <TextBlock x:Name="TxtAboutVersion" Text="v0.7.02" FontSize="12" FontWeight="SemiBold" Foreground="#4CC2FF" />
                                         </Border>
                                         <Border Background="#2022C55E" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
                                             <TextBlock Text="MITNC-1.1" FontSize="12" FontWeight="SemiBold" Foreground="#22C55E" />
@@ -978,8 +995,8 @@
                                 <TextBlock Text="• 作者与主要维护者：Xavier-yvxi" local:AppLoc.En="• Author &amp; Maintainer: Xavier-yvxi" TextWrapping="Wrap" />
                                 <TextBlock Text="• 开源贡献者：感谢所有提交 Issue、改进建议与代码贡献的社区开发者。" local:AppLoc.En="• Contributors: Thanks to all community contributors and testers." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Text="• 开源仓库：https://github.com/Xavier-yvxi/SynoConnect" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
-                                <TextBlock Text="• 配套协议与版本：桌面端 v0.7.01 · Android 端 v3.38（BTP1 HMAC-SHA256 / BTP2 硬件 ECDSA P-256）"
-                                           local:AppLoc.En="• Companion Versions: Desktop v0.7.01 · Android v3.38 (BTP1 HMAC-SHA256 / BTP2 Hardware ECDSA P-256)"
+                                <TextBlock Text="• 配套协议与版本：桌面端 v0.7.02 · Android 端 v3.39（BTP1 HMAC-SHA256 / BTP2 硬件 ECDSA P-256）"
+                                           local:AppLoc.En="• Companion Versions: Desktop v0.7.02 · Android v3.39 (BTP1 HMAC-SHA256 / BTP2 Hardware ECDSA P-256)"
                                            TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             </StackPanel>
                         </Border>
@@ -1080,38 +1097,70 @@
             </Border>
         </Grid>
 
-        <!-- 次要/进阶功能页首次进入时自动弹出的情境教程 -->
-        <Grid x:Name="PageGuideOverlay" Grid.Row="1" Background="#88000000" Visibility="Collapsed">
-            <Border x:Name="PageGuideCard" Width="480" MaxWidth="520" HorizontalAlignment="Center" VerticalAlignment="Center"
+        <!-- 分步高光新手教程（圆角聚光灯遮罩 + 四周点击拦截 + 对应控件高光框 + 浮动指引卡片） -->
+        <Grid x:Name="PageGuideOverlay" TabFocusNavigation="Cycle" Grid.Row="1" Visibility="Collapsed" SizeChanged="PageGuideOverlay_SizeChanged">
+            <Path x:Name="PageGuideDimMask" Fill="#A8000000" IsHitTestVisible="False" />
+
+            <!-- 四周透明拦截层：高光区域内可直接点击目标控件，高光区域外拦截误触 -->
+            <Rectangle x:Name="PageGuideBlockTop" Fill="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="True" />
+            <Rectangle x:Name="PageGuideBlockBottom" Fill="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="True" />
+            <Rectangle x:Name="PageGuideBlockLeft" Fill="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="True" />
+            <Rectangle x:Name="PageGuideBlockRight" Fill="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="True" />
+
+            <Border x:Name="PageGuideHighlightRing"
+                    HorizontalAlignment="Left" VerticalAlignment="Top"
+                    CornerRadius="10" BorderThickness="2.5"
+                    BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                    Background="Transparent" IsHitTestVisible="False"
+                    Visibility="Collapsed">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="PageGuideRingTranslate" />
+                </Border.RenderTransform>
+            </Border>
+
+            <Grid x:Name="GuideTransitionShield" Background="Transparent" />
+            <Border x:Name="PageGuideCard" Width="376" MaxWidth="410"
+                    HorizontalAlignment="Left" VerticalAlignment="Top"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
-                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                    BorderThickness="1" CornerRadius="14" Padding="24">
+                    BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                    BorderThickness="1.5" CornerRadius="14" Padding="20">
                 <Border.RenderTransform>
                     <TranslateTransform x:Name="PageGuideTranslate" />
                 </Border.RenderTransform>
-                <StackPanel Spacing="14">
-                    <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-                        <Border Width="42" Height="42" CornerRadius="21"
+                <Grid RowDefinitions="*,Auto,Auto" RowSpacing="10">
+                    <ScrollViewer x:Name="GuideBodyScroll" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Spacing="10">
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                        <Border Width="34" Height="34" CornerRadius="17"
                                 Background="{ThemeResource AccentFillColorDefaultBrush}">
-                            <FontIcon x:Name="PageGuideIcon" Glyph="&#xE946;" FontSize="20" Foreground="White" />
+                            <FontIcon x:Name="PageGuideIcon" Glyph="&#xE946;" FontSize="16" Foreground="White" />
                         </Border>
-                        <StackPanel Spacing="2" VerticalAlignment="Center">
-                            <TextBlock Text="功能使用指引" FontSize="11.5"
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock x:Name="TxtPageGuideStepBadge" Text="第 1 / 4 步" FontSize="11.5"
                                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" FontWeight="SemiBold" />
-                            <TextBlock x:Name="TxtPageGuideTitle" Text="功能说明" FontSize="17" FontWeight="SemiBold" />
+                            <TextBlock x:Name="TxtPageGuideTitle" Text="功能说明" FontSize="16" FontWeight="SemiBold"
+                                       TextWrapping="Wrap" />
                         </StackPanel>
-                    </StackPanel>
+                        <Button Grid.Column="2" Content="跳过" local:AppLoc.En="Skip"
+                                Background="Transparent" BorderThickness="0" Padding="8,4"
+                                VerticalAlignment="Top" Click="BtnPageGuideClose_Click" />
+                    </Grid>
 
-                    <ScrollViewer x:Name="PageGuideScroll" MaxHeight="355" HorizontalScrollMode="Disabled">
-                        <TextBlock x:Name="TxtPageGuideBody" FontSize="13.5" LineHeight="22" TextWrapping="Wrap"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    </ScrollViewer>
-                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-                        <Button Content="跳过教程" local:AppLoc.En="Skip guide" Click="BtnPageGuideClose_Click" />
-                        <Button x:Name="BtnPageGuideClose" Content="完成" local:AppLoc.En="Done"
-                                Style="{StaticResource AccentButtonStyle}" Click="BtnPageGuideClose_Click" />
+                    <TextBlock x:Name="TxtPageGuideBody" FontSize="13.5" LineHeight="21" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
                     </StackPanel>
-                </StackPanel>
+                    </ScrollViewer>
+                    <StackPanel Grid.Row="1" x:Name="PageGuideDotsPanel" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center" />
+
+                    <Grid Grid.Row="2" ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                        <Button x:Name="BtnPageGuidePrev" Grid.Column="0" Content="上一步" local:AppLoc.En="Back"
+                                Click="BtnPageGuidePrev_Click" />
+                        <Button x:Name="BtnPageGuideNext" Grid.Column="1" Content="下一步" local:AppLoc.En="Next"
+                                HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}"
+                                Click="BtnPageGuideNext_Click" />
+                    </Grid>
+                </Grid>
             </Border>
         </Grid>
     </Grid>

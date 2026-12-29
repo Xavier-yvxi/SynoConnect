@@ -74,7 +74,7 @@ object InterconnectClient {
 
     fun notifyPcBeforeUnbinding(context: Context, binding: KeyVault.BindingSnapshot): Boolean {
         val result = execute(
-            context, binding.host, OP_PHONE_UNBOUND, null, null,
+            context, binding.host, OP_PHONE_UNBOUND, phoneMeta(context), null,
             timeoutMs = 1200, binding = binding, retryDiscovery = false,
         )
         return result.ok && result.status == STATUS_OK
@@ -197,6 +197,7 @@ object InterconnectClient {
             Socket().use { socket ->
                 socket.tcpNoDelay = true
                 socket.soTimeout = timeoutMs
+                DirectWifi.bind(socket, trimmed)
                 socket.connect(InetSocketAddress(trimmed, port), 3500)
                 val input = socket.getInputStream()
                 val output = socket.getOutputStream()
@@ -491,6 +492,7 @@ object InterconnectClient {
             .put("title", title)
             .put("text", text)
             .put("timestampMs", timestampMs)
+            .put("deviceName", phoneDisplayName(context))
             .apply {
                 if (!notifKey.isNullOrBlank()) put("notifKey", notifKey)
             }
@@ -509,20 +511,24 @@ object InterconnectClient {
         return execute(context, host, OP_OPEN_URL, meta, null, timeoutMs = 3500)
     }
 
+    private fun phoneDisplayName(context: Context): String = try {
+            val market = android.provider.Settings.Global.getString(context.contentResolver, "market_name")?.trim()
+            val custom = android.provider.Settings.Global.getString(context.contentResolver, "device_name")?.trim()
+            val model = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
+            custom?.takeIf { it.isNotEmpty() } ?: market?.takeIf { it.isNotEmpty() } ?: model
+        } catch (_: Exception) {
+            android.os.Build.MODEL ?: "Android"
+        }
+
+    private fun phoneMeta(context: Context) = JSONObject().put("deviceName", phoneDisplayName(context)).toString()
+
     fun pollPcInbox(
         context: Context,
         host: String,
         afterSeq: Long,
         binding: KeyVault.BindingSnapshot? = null,
     ): List<PcInboxItem> {
-        val devName = try {
-            val market = android.provider.Settings.Global.getString(context.contentResolver, "market_name")?.trim()
-            val custom = android.provider.Settings.Global.getString(context.contentResolver, "device_name")?.trim()
-            val model = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
-            market?.takeIf { it.isNotEmpty() } ?: custom?.takeIf { it.isNotEmpty() } ?: model
-        } catch (_: Exception) {
-            android.os.Build.MODEL ?: "Android"
-        }
+        val devName = phoneDisplayName(context)
         val meta = JSONObject()
             .put("afterSeq", afterSeq)
             .put("deviceName", devName)
@@ -667,6 +673,7 @@ object InterconnectClient {
         val meta = JSONObject()
             .put("fileId", fileId)
             .put("ok", ok)
+            .put("deviceName", phoneDisplayName(context))
             .apply {
                 if (!savedName.isNullOrBlank()) put("savedName", savedName)
                 if (!error.isNullOrBlank()) put("error", error)
@@ -701,6 +708,7 @@ object InterconnectClient {
     }
 
     private fun fetchUpdateManifestFromUrl(url: String, currentName: String): AndroidUpdateManifest? {
+        if (!url.startsWith("https://github.com/Xavier-yvxi/SynoConnect/releases/download/")) return null
         return try {
             val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
                 instanceFollowRedirects = true
@@ -809,6 +817,9 @@ object InterconnectClient {
             }
             if (manifest != null) {
                 if (manifest.versionName.isNotBlank()) apkVer = manifest.versionName
+                if (apkSha256.isNotBlank() && manifest.sha256.isNotBlank() &&
+                    !apkSha256.equals(manifest.sha256, ignoreCase = true))
+                    return AppUpdateCheckResult(ok = false, message = "GitHub 与更新清单的 SHA-256 不一致，已停止更新")
                 if (apkSha256.isBlank() && manifest.sha256.isNotBlank()) apkSha256 = manifest.sha256
             }
             val parsedCode = manifest?.versionCode ?: extractVersionCodeForApk(releaseNotes, apkName, apkVer)
@@ -902,9 +913,41 @@ object InterconnectClient {
         }
     }
 
-    fun downloadGitHubApk(context: Context, downloadUrl: String, expectedSha256: String = ""): File? {
+    internal fun validUpdateHash(value: String) = Regex("[0-9a-fA-F]{64}").matches(value.trim())
+
+    @Suppress("DEPRECATION")
+    internal fun matchesInstalledApp(ctx: Context, apk: File, expected: AppUpdateCheckResult): Boolean {
+        val pm = ctx.packageManager
+        val modern = android.os.Build.VERSION.SDK_INT >= 28
+        val flags = if (modern) android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                    else android.content.pm.PackageManager.GET_SIGNATURES
+        fun signers(pkg: android.content.pm.PackageInfo) =
+            (if (modern) pkg.signingInfo?.apkContentsSigners else pkg.signatures)?.toSet().orEmpty()
+        fun code(pkg: android.content.pm.PackageInfo) = if (modern) pkg.longVersionCode else pkg.versionCode.toLong()
+        return try {
+            val current = pm.getPackageInfo(ctx.packageName, flags)
+            val candidate = pm.getPackageArchiveInfo(apk.absolutePath, flags) ?: return false
+            val trusted = signers(current)
+            candidate.packageName == ctx.packageName && trusted.isNotEmpty() && trusted == signers(candidate) &&
+                code(candidate) > code(current) &&
+                (expected.versionCode <= 0 || code(candidate) == expected.versionCode.toLong()) &&
+                (expected.versionName.isBlank() || candidate.versionName == expected.versionName)
+        } catch (_: Exception) { false }
+    }
+
+    internal fun verifyUpdateDigest(actual: ByteArray, expected: String, size: Long, expectedSize: Long): Boolean {
+        if (!validUpdateHash(expected) || size <= 0 || (expectedSize > 0 && size != expectedSize)) return false
+        return toHexLower(actual).equals(expected.trim(), ignoreCase = true)
+    }
+
+    fun downloadGitHubApk(context: Context, downloadUrl: String, expectedSha256: String, expectedSize: Long): File? {
+        if (!validUpdateHash(expectedSha256) ||
+            !downloadUrl.startsWith("https://github.com/Xavier-yvxi/SynoConnect/releases/download/")) return null
+        var connection: java.net.HttpURLConnection? = null
+        var partial: File? = null
         return try {
             val conn = (java.net.URL(downloadUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connection = this
                 instanceFollowRedirects = true
                 connectTimeout = 15000
                 readTimeout = 60000
@@ -912,7 +955,8 @@ object InterconnectClient {
             }
             if (conn.responseCode !in 200..299) return null
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val out = File(dir, "synoconnect_github_update.apk")
+            val out = File.createTempFile("synoconnect-", ".part", dir)
+            partial = out
             val md = MessageDigest.getInstance("SHA-256")
             conn.inputStream.use { inp ->
                 FileOutputStream(out).use { fos ->
@@ -925,17 +969,15 @@ object InterconnectClient {
                     }
                 }
             }
-            if (!out.exists() || out.length() <= 100_000L) return null
-            if (expectedSha256.isNotBlank()) {
-                val actualHex = md.digest().joinToString("") { "%02x".format(it) }
-                if (!actualHex.equals(expectedSha256.trim(), ignoreCase = true)) {
-                    out.delete()
-                    return null
-                }
-            }
-            out
+            if (out.length() <= 100_000L || !verifyUpdateDigest(md.digest(), expectedSha256, out.length(), expectedSize))
+                return null
+            val apk = File(dir, "synoconnect_github_update.apk")
+            if (out.renameTo(apk)) apk else null
         } catch (_: Exception) {
             null
+        } finally {
+            partial?.delete()
+            connection?.disconnect()
         }
     }
 
@@ -990,13 +1032,7 @@ object InterconnectClient {
      * 旧实现在 sha256 为空时直接跳过校验（fail-open），且从不比较大小，随后可能被 Root `pm install -d` 静默安装。
      */
     internal fun verifyUpdatePayload(bytes: ByteArray, expectedSha256: String, expectedSize: Long): Boolean {
-        val sha = expectedSha256.trim()
-        if (sha.length != 64 || !sha.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return false
-        if (bytes.isEmpty()) return false
-        if (expectedSize > 0 && bytes.size.toLong() != expectedSize) return false
-        val actual = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
-        val expected = ByteArray(32) { i -> sha.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
-        return java.security.MessageDigest.isEqual(actual, expected)
+        return verifyUpdateDigest(MessageDigest.getInstance("SHA-256").digest(bytes), expectedSha256, bytes.size.toLong(), expectedSize)
     }
 
     fun downloadAppUpdate(
@@ -1005,6 +1041,7 @@ object InterconnectClient {
         expectedSha256: String,
         expectedSize: Long = 0L,
     ): java.io.File? {
+        if (!validUpdateHash(expectedSha256)) return null
         val res = execute(context, host, OP_DOWNLOAD_APP_UPDATE, null, null, timeoutMs = 45000)
         if (!res.ok || res.status != STATUS_OK || res.binaryPayload == null) return null
         val bytes = res.binaryPayload
@@ -1037,7 +1074,7 @@ object InterconnectClient {
     }
 
     fun findPc(context: Context, host: String): InterconnectResult =
-        execute(context, host, OP_FIND_PC, null, null, timeoutMs = 5000)
+        execute(context, host, OP_FIND_PC, phoneMeta(context), null, timeoutMs = 5000)
 
     fun sendDeviceStatus(
         context: Context,
@@ -1051,7 +1088,7 @@ object InterconnectClient {
             put("batteryPct", batteryPct)
             put("isCharging", isCharging)
             if (!wifiSsid.isNullOrBlank()) put("wifiSsid", wifiSsid)
-            if (!deviceName.isNullOrBlank()) put("deviceName", deviceName)
+            put("deviceName", phoneDisplayName(context).ifBlank { deviceName.orEmpty() })
         }.toString()
         return execute(context, host, OP_DEVICE_STATUS, meta, null, timeoutMs = 4000)
     }
