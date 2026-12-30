@@ -483,7 +483,7 @@ public static partial class SystemBridge
             var productName = Microsoft.Win32.Registry.GetValue(biosKey, "SystemProductName", null) as string;
             var family = Microsoft.Win32.Registry.GetValue(biosKey, "SystemFamily", null) as string;
             var version = Microsoft.Win32.Registry.GetValue(biosKey, "SystemVersion", null) as string;
-            return ComputerModelSelector.SelectMarketingName(manufacturer, productName, family, version);
+            return BtProximity.Core.ComputerModelSelector.SelectMarketingName(manufacturer, productName, family, version);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
