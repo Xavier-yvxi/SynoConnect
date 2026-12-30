@@ -6,7 +6,9 @@ public enum TransportTier
 {
     Bluetooth6 = 0,
     WifiAwareNan = 1,
-    WifiP2p = 2,
+    WifiDirect = 2,
+    Lan = 3,
+    Ble = 4,
 }
 
 public sealed record EndpointCapabilities(
@@ -15,9 +17,25 @@ public sealed record EndpointCapabilities(
     bool WifiAwareSupported,
     string BluetoothLabel);
 
+public sealed record TransportAttemptResult<T>(
+    bool Success,
+    TransportTier Tier,
+    T? Value,
+    string? Error = null,
+    bool StopFallback = false);
+
 public static class TransportPriority
 {
     public const int LmpBluetooth6 = 14;
+
+    public static readonly IReadOnlyList<TransportTier> OrderedTiers =
+    [
+        TransportTier.Bluetooth6,
+        TransportTier.WifiAwareNan,
+        TransportTier.WifiDirect,
+        TransportTier.Lan,
+        TransportTier.Ble,
+    ];
 
     public static string FormatBluetoothVersion(int lmpVersion) => lmpVersion switch
     {
@@ -34,20 +52,75 @@ public static class TransportPriority
         _ => "6.x",
     };
 
-    public static TransportTier SelectPreferredTier(EndpointCapabilities pc, EndpointCapabilities phone)
+    public static string FormatTierName(TransportTier tier) => tier switch
     {
+        TransportTier.Bluetooth6 => "蓝牙 6.0",
+        TransportTier.WifiAwareNan => "Wi-Fi Aware (NAN)",
+        TransportTier.WifiDirect => "Wi-Fi Direct",
+        TransportTier.Lan => "局域网",
+        TransportTier.Ble => "普通 BLE",
+        _ => tier.ToString(),
+    };
+
+    public static IReadOnlyList<TransportTier> BuildFallbackChain(
+        EndpointCapabilities pc,
+        EndpointCapabilities phone,
+        bool wifiDirectActive = false,
+        bool lanAvailable = true,
+        bool bleAvailable = true)
+    {
+        var chain = new List<TransportTier>(5);
         if (pc.Bluetooth6Supported && phone.Bluetooth6Supported)
-            return TransportTier.Bluetooth6;
+            chain.Add(TransportTier.Bluetooth6);
         if (pc.WifiAwareSupported && phone.WifiAwareSupported)
-            return TransportTier.WifiAwareNan;
-        return TransportTier.WifiP2p;
+            chain.Add(TransportTier.WifiAwareNan);
+        if (wifiDirectActive)
+            chain.Add(TransportTier.WifiDirect);
+        if (lanAvailable)
+            chain.Add(TransportTier.Lan);
+        if (bleAvailable)
+            chain.Add(TransportTier.Ble);
+        return chain;
     }
 
-    // Radio feature advertisements are diagnostic only. Use authenticated BLE for presence.
+    public static TransportTier SelectPreferredTier(
+        EndpointCapabilities pc,
+        EndpointCapabilities phone,
+        bool wifiDirectActive = false,
+        bool lanAvailable = true)
+    {
+        var chain = BuildFallbackChain(pc, phone, wifiDirectActive, lanAvailable, bleAvailable: true);
+        return chain.Count > 0 ? chain[0] : TransportTier.Ble;
+    }
+
+    public static async Task<TransportAttemptResult<T>> ExecuteWithFallbackAsync<T>(
+        IReadOnlyList<TransportTier> chain,
+        Func<TransportTier, CancellationToken, Task<TransportAttemptResult<T>>> attempt,
+        CancellationToken ct = default)
+    {
+        TransportAttemptResult<T>? lastFailure = null;
+        foreach (var tier in chain)
+        {
+            ct.ThrowIfCancellationRequested();
+            var res = await attempt(tier, ct).ConfigureAwait(false);
+            if (res.Success || res.StopFallback)
+                return res;
+            lastFailure = res;
+        }
+        return lastFailure ?? new TransportAttemptResult<T>(false, TransportTier.Ble, default, "无可用传输通道");
+    }
+
+    // Presence detection remains independent of transport fallback.
     public const string PresenceSource = "ble";
 
-    public static string DescribeSelection(EndpointCapabilities pc, EndpointCapabilities phone) =>
-        $"蓝牙能力：电脑 {pc.BluetoothLabel} / 手机 {phone.BluetoothLabel} · 未启用精确测距或 NAN";
+    public static string DescribeSelection(
+        EndpointCapabilities pc,
+        EndpointCapabilities phone,
+        bool wifiDirectActive = false)
+    {
+        var preferred = FormatTierName(SelectPreferredTier(pc, phone, wifiDirectActive));
+        return $"回退链：蓝牙6.0 → NAN → Wi-Fi Direct → 局域网 → BLE（优先 {preferred} · 电脑蓝牙 {pc.BluetoothLabel} / 手机 {phone.BluetoothLabel}）";
+    }
 }
 
 public static class WindowsRadioCapability

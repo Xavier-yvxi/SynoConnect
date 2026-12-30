@@ -251,6 +251,57 @@ public class InterconnectNewOpsTests
     }
 
     [Fact]
+    public async Task InterconnectServer_UdpRemoteMove_DecryptsAndRejectsTamperOrReplay()
+    {
+        var key = RandomNumberGenerator.GetBytes(32);
+        var pcId = RandomNumberGenerator.GetBytes(16);
+        var wrongKey = RandomNumberGenerator.GetBytes(32);
+        var received = new List<(int Dx, int Dy)>();
+        var firstEvent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var server = new InterconnectServer(
+            key, pcId,
+            req =>
+            {
+                if (req.Op == InterconnectOp.RemoteInput && req.JsonMeta is not null)
+                {
+                    var ri = JsonSerializer.Deserialize<RemoteInputMeta>(req.JsonMeta, InterconnectProtocol.JsonOptions)!;
+                    lock (received)
+                    {
+                        received.Add((ri.Dx, ri.Dy));
+                        if (received.Count >= 2) firstEvent.TrySetResult(true);
+                    }
+                }
+                return new InterconnectResponse(InterconnectStatus.Ok, null, null);
+            },
+            port: 0);
+        server.Start();
+
+        var pkt1 = InterconnectProtocol.EncryptUdpRemoteMove(key, pcId, 42u, 1L, 14, -9);
+        Assert.True(InterconnectProtocol.TryDecryptUdpRemoteMove(key, pcId, pkt1, out var sid, out var seq, out var dx, out var dy));
+        Assert.Equal((42u, 1L, 14, -9), (sid, seq, dx, dy));
+
+        var tampered = (byte[])pkt1.Clone();
+        tampered[^1] ^= 0xFF;
+        Assert.False(InterconnectProtocol.TryDecryptUdpRemoteMove(key, pcId, tampered, out _, out _, out _, out _));
+        Assert.False(InterconnectProtocol.TryDecryptUdpRemoteMove(wrongKey, pcId, pkt1, out _, out _, out _, out _));
+
+        using var udp = new System.Net.Sockets.UdpClient();
+        await udp.SendAsync(pkt1, pkt1.Length, "127.0.0.1", server.Port);
+        // Replay seq=1 must be ignored; seq=2 must be accepted
+        await udp.SendAsync(pkt1, pkt1.Length, "127.0.0.1", server.Port);
+        var pkt2 = InterconnectProtocol.EncryptUdpRemoteMove(key, pcId, 42u, 2L, -5, 7);
+        await udp.SendAsync(pkt2, pkt2.Length, "127.0.0.1", server.Port);
+
+        await firstEvent.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+        lock (received)
+        {
+            Assert.Equal([(14, -9), (-5, 7)], received);
+        }
+    }
+
+    [Fact]
     public async Task InterconnectServer_StreamCancelMidTransfer_RejectsSubsequentChunks()
     {
         var ct = TestContext.Current.CancellationToken;

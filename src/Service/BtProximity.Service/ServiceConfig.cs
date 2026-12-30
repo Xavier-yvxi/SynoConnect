@@ -13,7 +13,7 @@ public sealed class ServiceConfig
     /// <summary>只记日志,不真正锁屏(调试用)。</summary>
     public bool DryRun { get; set; } = false;
     /// <summary>检测源: "classic"(经典蓝牙) / "ble"(BLE 挑战应答) / "p2p"(Wi-Fi Direct TCP) / "hybrid"(P2P 优先 + BLE 回退)。</summary>
-    public string Source { get; set; } = "hybrid";
+    public string Source { get; set; } = "auto";
     /// <summary>P2P / Wi-Fi Direct 目标 IP 或主机名(如 192.168.49.1)。留空或填 "auto" 则自动发现手机 IP。</summary>
     public string? P2pHost { get; set; }
     /// <summary>P2P TCP 挑战应答端口(默认 47821)。</summary>

@@ -140,7 +140,7 @@ public sealed class BleLinkMonitor : IDisposable
                 if (res.ProtocolRejected)
                     _nextPollTick = Math.Min(_nextPollTick, Environment.TickCount64 + (_session.IsConnected ? 1500 : 500));
                 var reason = res.Verify is not null ? $"verify={res.Verify}" : (res.Error ?? "失败");
-                _lastStatus = LinkStatus.Disconnected;
+                _lastStatus = res.AdvertisementMissing && !Rejected ? LinkStatus.Disconnected : LinkStatus.Unavailable;
                 FileLog.Write($"BLE 认证未通过: v{_verifierVersion} {reason} rssi={res.Rssi?.ToString() ?? "n/a"} ({res.ElapsedMs}ms)");
                 if (res.Verify == VerifyResult.BadMac)
                     await TryNotifyUnboundPhonesAsync(ct);
@@ -180,12 +180,12 @@ public sealed class BleLinkMonitor : IDisposable
                 if (_consecutiveMissingRssi >= 2)
                 {
                     filter.Reset();
-                    _lastStatus = LinkStatus.Disconnected;
-                    FileLog.Write($"BLE 认证通过(连续 {_consecutiveMissingRssi} 次无 RSSI 读数，安全回退 Disconnected): v{_verifierVersion} ({res.ElapsedMs}ms)");
+                    _lastStatus = LinkStatus.Unavailable;
+                    FileLog.Write($"BLE 认证通过(连续 {_consecutiveMissingRssi} 次无 RSSI 读数，安全回退 Unavailable): v{_verifierVersion} ({res.ElapsedMs}ms)");
                 }
                 else
                 {
-                    _lastStatus = filter.Zone == ProximityZone.Near ? LinkStatus.Connected : LinkStatus.Disconnected;
+                    _lastStatus = LinkStatus.Unavailable;
                     FileLog.Write($"BLE 认证通过(无 RSSI 读数): v{_verifierVersion} zone={filter.Zone} -> {_lastStatus} ({res.ElapsedMs}ms)");
                 }
                 return _lastStatus;

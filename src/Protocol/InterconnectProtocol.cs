@@ -156,6 +156,9 @@ public static class InterconnectProtocol
     static readonly byte[] EncLabel = Encoding.ASCII.GetBytes("BTP1-XCON-ENC");
     static readonly byte[] ReqMacLabel = Encoding.ASCII.GetBytes("BTP1-XCON-MAC");
     static readonly byte[] RspMacLabel = Encoding.ASCII.GetBytes("BTP1-XCON-RSP");
+    static readonly byte[] UdpEncLabel = Encoding.ASCII.GetBytes("BTP1-UDP-ENC");
+    static readonly byte[] UdpMagic = Encoding.ASCII.GetBytes("BTPU");
+    public const int UdpMovePacketLen = 4 + ChallengeProtocol.PcIdLen + IvLen + 9 + TagLen; // 57
 
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -213,6 +216,90 @@ public static class InterconnectProtocol
     public static byte[] ComputeResponseMac(
         byte[] key, byte[] pcId, ReadOnlySpan<byte> challenge, byte status, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> cipherAndTag) =>
         ComputeFrameMac(RspMacLabel, key, pcId, challenge, status, iv, cipherAndTag);
+
+    public static byte[] DeriveUdpKey(byte[] key, byte[] pcId)
+    {
+        if (key.Length != ChallengeProtocol.KeyLen)
+            throw new ArgumentException($"key 必须为 {ChallengeProtocol.KeyLen} 字节", nameof(key));
+        if (pcId.Length != ChallengeProtocol.PcIdLen)
+            throw new ArgumentException($"pcId 必须为 {ChallengeProtocol.PcIdLen} 字节", nameof(pcId));
+        var msg = new byte[UdpEncLabel.Length + ChallengeProtocol.PcIdLen];
+        UdpEncLabel.CopyTo(msg, 0);
+        pcId.CopyTo(msg, UdpEncLabel.Length);
+        return HMACSHA256.HashData(key, msg);
+    }
+
+    public static byte[] EncryptUdpRemoteMove(byte[] key, byte[] pcId, uint sessionId, long seq, int dx, int dy)
+    {
+        var udpKey = DeriveUdpKey(key, pcId);
+        try
+        {
+            var packet = new byte[UdpMovePacketLen];
+            UdpMagic.CopyTo(packet, 0);
+            pcId.CopyTo(packet, 4);
+            var ivSpan = packet.AsSpan(4 + ChallengeProtocol.PcIdLen, IvLen);
+            BinaryPrimitives.WriteUInt32BigEndian(ivSpan.Slice(0, 4), sessionId);
+            BinaryPrimitives.WriteInt64BigEndian(ivSpan.Slice(4, 8), seq);
+
+            Span<byte> plain = stackalloc byte[9];
+            plain[0] = (byte)InterconnectOp.RemoteInput;
+            BinaryPrimitives.WriteInt32BigEndian(plain.Slice(1, 4), dx);
+            BinaryPrimitives.WriteInt32BigEndian(plain.Slice(5, 4), dy);
+
+            var cipherOffset = 4 + ChallengeProtocol.PcIdLen + IvLen;
+            var aad = packet.AsSpan(0, cipherOffset);
+            using var aes = new AesGcm(udpKey, TagLen);
+            aes.Encrypt(ivSpan, plain, packet.AsSpan(cipherOffset, 9), packet.AsSpan(cipherOffset + 9, TagLen), aad);
+            return packet;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(udpKey);
+        }
+    }
+
+    public static bool TryDecryptUdpRemoteMove(
+        byte[] key,
+        byte[] pcId,
+        ReadOnlySpan<byte> datagram,
+        out uint sessionId,
+        out long seq,
+        out int dx,
+        out int dy)
+    {
+        sessionId = 0;
+        seq = 0;
+        dx = 0;
+        dy = 0;
+        if (datagram.Length != UdpMovePacketLen) return false;
+        if (!datagram.Slice(0, 4).SequenceEqual(UdpMagic)) return false;
+        if (!CryptographicOperations.FixedTimeEquals(datagram.Slice(4, ChallengeProtocol.PcIdLen), pcId)) return false;
+
+        var ivSpan = datagram.Slice(4 + ChallengeProtocol.PcIdLen, IvLen);
+        var cipherOffset = 4 + ChallengeProtocol.PcIdLen + IvLen;
+        var aad = datagram.Slice(0, cipherOffset);
+        var udpKey = DeriveUdpKey(key, pcId);
+        try
+        {
+            Span<byte> plain = stackalloc byte[9];
+            using var aes = new AesGcm(udpKey, TagLen);
+            aes.Decrypt(ivSpan, datagram.Slice(cipherOffset, 9), datagram.Slice(cipherOffset + 9, TagLen), plain, aad);
+            if (plain[0] != (byte)InterconnectOp.RemoteInput) return false;
+            sessionId = BinaryPrimitives.ReadUInt32BigEndian(ivSpan.Slice(0, 4));
+            seq = BinaryPrimitives.ReadInt64BigEndian(ivSpan.Slice(4, 8));
+            dx = BinaryPrimitives.ReadInt32BigEndian(plain.Slice(1, 4));
+            dy = BinaryPrimitives.ReadInt32BigEndian(plain.Slice(5, 4));
+            return true;
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(udpKey);
+        }
+    }
 
     /// <summary>打包明文帧: metaLen(4B BE) | metaUtf8 | binaryPayload</summary>
     public static (byte[] Iv, byte[] CipherAndTag) EncryptEnvelope(byte[] sessionKey, string? jsonMeta, byte[]? binaryPayload)
@@ -308,7 +395,11 @@ public sealed class InterconnectServer : IDisposable
     readonly SemaphoreSlim _permits = new(MaxConcurrentConnections, MaxConcurrentConnections);
     readonly SemaphoreSlim _largePayloadPermit = new(1, 1);
     readonly SemaphoreSlim _mirrorPermit = new(2, 2);
+    readonly object _udpSeqGate = new();
+    readonly Dictionary<uint, long> _udpLastSeq = new();
+    UdpClient? _udpListener;
     Task? _acceptTask;
+    Task? _udpTask;
     bool _started;
     bool _disposed;
     int _activeRefs = 1; // 1 = 实例自身持有; Dispose 与活动连接全部退出后释放同步原语
@@ -346,6 +437,15 @@ public sealed class InterconnectServer : IDisposable
             _listener.Start(backlog: MaxConcurrentConnections * 2);
             _started = true;
             _acceptTask = Task.Run(AcceptLoopAsync);
+            try
+            {
+                _udpListener = new UdpClient(Port);
+                _udpTask = Task.Run(UdpLoopAsync);
+            }
+            catch (Exception e)
+            {
+                _onLog?.Invoke($"设备互联 UDP 触摸板通道启动失败(将使用 TCP 回退): {e.Message}");
+            }
         }
     }
 
@@ -382,6 +482,70 @@ public sealed class InterconnectServer : IDisposable
             }
             keyCopy = (byte[])_key.Clone();
             return true;
+        }
+    }
+
+    async Task UdpLoopAsync()
+    {
+        var udp = _udpListener;
+        if (udp is null) return;
+        while (!_cts.IsCancellationRequested)
+        {
+            UdpReceiveResult pkt;
+            try
+            {
+                pkt = await udp.ReceiveAsync(_cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException) when (_cts.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (!TryCopyKey(out var keyCopy) || keyCopy is null) continue;
+            bool valid;
+            uint sessionId;
+            long seq;
+            int dx, dy;
+            try
+            {
+                valid = InterconnectProtocol.TryDecryptUdpRemoteMove(keyCopy, _pcId, pkt.Buffer, out sessionId, out seq, out dx, out dy);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(keyCopy);
+            }
+            if (!valid || seq <= 0) continue;
+
+            lock (_udpSeqGate)
+            {
+                if (_udpLastSeq.TryGetValue(sessionId, out var prev) && seq <= prev)
+                    continue;
+                if (_udpLastSeq.Count >= 16 && !_udpLastSeq.ContainsKey(sessionId))
+                    _udpLastSeq.Clear();
+                _udpLastSeq[sessionId] = seq;
+            }
+
+            try
+            {
+                var remoteIp = pkt.RemoteEndPoint.Address.IsIPv4MappedToIPv6
+                    ? pkt.RemoteEndPoint.Address.MapToIPv4().ToString()
+                    : pkt.RemoteEndPoint.Address.ToString();
+                var meta = JsonSerializer.Serialize(new RemoteInputMeta("move", dx, dy, 0, null, null), InterconnectProtocol.JsonOptions);
+                _handler(new InterconnectRequest(InterconnectOp.RemoteInput, meta, null, remoteIp));
+            }
+            catch { }
         }
     }
 
@@ -680,16 +844,23 @@ public sealed class InterconnectServer : IDisposable
     public void Dispose()
     {
         Task? loop;
+        Task? udpLoop;
+        UdpClient? udp;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
             CryptographicOperations.ZeroMemory(_key);
             loop = _acceptTask;
+            udpLoop = _udpTask;
+            udp = _udpListener;
+            _udpListener = null;
         }
         try { _cts.Cancel(); } catch { }
         try { _listener.Stop(); } catch { }
+        try { udp?.Dispose(); } catch { }
         try { loop?.Wait(TimeSpan.FromSeconds(1)); } catch { }
+        try { udpLoop?.Wait(TimeSpan.FromMilliseconds(500)); } catch { }
         ExitRef();
     }
 }

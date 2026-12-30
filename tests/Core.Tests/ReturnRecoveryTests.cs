@@ -9,6 +9,31 @@ public class ReturnRecoveryTests
         => gate.Observe(DateTimeOffset.UnixEpoch.AddSeconds(second), ReturnRecovery.ForUnlock(status, rejected), locked, second * 1000L);
 
     [Fact]
+    public void ChangingDetectionSourceRequiresNewDeparture()
+    {
+        Observe(0, LinkStatus.Disconnected);
+        Observe(15, LinkStatus.Disconnected);
+        Assert.True(gate.DepartureConfirmed);
+        gate.ResetObservation();
+        Observe(16, LinkStatus.Connected);
+        Observe(17, LinkStatus.Connected);
+        Assert.False(gate.TryConsume(true, true, 17000));
+    }
+
+    [Fact]
+    public void RejectedChallengeCannotTriggerAwayLock()
+    {
+        var state = new PresenceStateMachine(new PresenceOptions { AwayAfterSeconds = 15, PresentAfterSeconds = 0 });
+        var now = DateTimeOffset.UnixEpoch;
+        state.OnLinkStatus(now, LinkStatus.Connected);
+        for (var i = 1; i <= 20; i++)
+            state.OnLinkStatus(now.AddSeconds(i), ReturnRecovery.ForUnlock(LinkStatus.Disconnected, rejected: true));
+        Assert.Equal(PresenceState.Unknown, state.State);
+        state.OnLinkStatus(now.AddSeconds(21), LinkStatus.Connected);
+        Assert.Equal(PresenceState.Present, state.State);
+    }
+
+    [Fact]
     public void RebuildingGattDoesNotUndoWinL()
     {
         Observe(0, LinkStatus.Connected, locked: false);

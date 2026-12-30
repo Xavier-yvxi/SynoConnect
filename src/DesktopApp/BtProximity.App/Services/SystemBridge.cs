@@ -24,7 +24,7 @@ public sealed class AppServiceConfig
     public double PresentAfterSeconds { get; set; } = 1;
     public bool LockEnabled { get; set; } = true;
     public bool DryRun { get; set; } = false;
-    public string Source { get; set; } = "hybrid";
+    public string Source { get; set; } = "auto";
     public string? P2pHost { get; set; }
     public int P2pPort { get; set; } = 47821;
     public double P2pPollSeconds { get; set; } = 1.5;

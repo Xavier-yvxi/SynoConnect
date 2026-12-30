@@ -7,7 +7,7 @@ using Windows.Storage.Streams;
 
 namespace BtProximity.BleClient;
 
-public sealed record BleAuthResult(bool Authenticated, VerifyResult? Verify, int? Rssi, string? Error, long ElapsedMs, string? PhoneIp = null, bool ProtocolRejected = false);
+public sealed record BleAuthResult(bool Authenticated, VerifyResult? Verify, int? Rssi, string? Error, long ElapsedMs, string? PhoneIp = null, bool ProtocolRejected = false, bool AdvertisementMissing = false);
 
 /// <summary>
 /// PC 端持久 BLE 会话:连上后复用 GATT 连接与特征句柄,每次轮询只发 25 字节挑战并等待 34 字节应答。
@@ -89,7 +89,8 @@ public sealed class BleChallengeSession : IDisposable
         {
             Reset(asyncDispose: true);
             var (ok, err, rssi) = await ConnectAsync(scanTimeout, ct);
-            if (!ok) return Fail(err ?? "连接失败", rssi);
+            // Every failed GATT operation after discovery carries the scan RSSI.
+            if (!ok) return Fail(err ?? "连接失败", rssi) with { AdvertisementMissing = rssi is null };
             justConnected = true;
         }
 

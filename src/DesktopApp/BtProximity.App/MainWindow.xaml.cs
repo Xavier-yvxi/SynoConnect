@@ -497,11 +497,11 @@ public sealed partial class MainWindow : Window
         var presentSec = _config.PresentAfterSeconds;
         var modeText = source.ToLowerInvariant() switch
         {
-            "ble" => "BLE 挑战应答",
-            "hybrid" => "P2P + BLE 混合",
+            "ble" => "仅 BLE 挑战应答（独立在场）",
+            "hybrid" => "混合（Wi-Fi Direct / 局域网 + BLE）",
             "auto" => "自动（BLE 在场认证）",
-            "p2p" => "Wi-Fi Direct / P2P",
-            _ => "经典蓝牙"
+            "p2p" => "仅局域网 / Wi-Fi Direct TCP",
+            _ => "经典蓝牙连接状态"
         };
         var dryText = dryRun ? "演练模式（不锁屏）" : (lockEnabled ? "自动锁屏已开启" : "自动锁屏已关闭");
         OverviewSummaryText.Text =
@@ -2068,7 +2068,10 @@ public sealed partial class MainWindow : Window
                 bodyPanel.Children.Add(new HyperlinkButton
                 {
                     Content = AppLoc.T("在 GitHub 查看完整更新日志", "View full release notes on GitHub"),
-                    NavigateUri = new Uri($"https://github.com/Xavier-yvxi/SynoConnect/releases/tag/v{Uri.EscapeDataString(info.LatestVersion)}")
+                    NavigateUri = Uri.TryCreate(info.HtmlUrl, UriKind.Absolute, out var releaseUri) &&
+                                  releaseUri.Scheme == Uri.UriSchemeHttps &&
+                                  (releaseUri.Host == "github.com" || releaseUri.Host == "gitee.com")
+                        ? releaseUri : new Uri("https://github.com/Xavier-yvxi/SynoConnect/releases")
                 });
                 bodyPanel.Children.Add(progressBar);
                 bodyPanel.Children.Add(lblProgress);

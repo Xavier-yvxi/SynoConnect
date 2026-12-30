@@ -470,7 +470,14 @@ object KeyVault {
 
     /** 手动指定优先，其次使用本次运行或持久化的发现结果。 */
     fun resolvePcIp(ctx: Context): String? =
-        DirectWifi.host(ctx) ?: ctx.manualPcIp ?: ProximityService.lastPeerIp ?: ctx.lastPcIp
+        DirectWifi.host(ctx) ?: resolveLanPcIp(ctx)
+
+    /** 仅解析局域网 PC IP（排除当前 Wi-Fi Direct 地址，用于直连失败时回退到局域网）。 */
+    fun resolveLanPcIp(ctx: Context): String? {
+        val directHost = DirectWifi.host(ctx)
+        val candidates = listOf(ctx.manualPcIp, ProximityService.lastPeerIp, ctx.lastPcIp)
+        return candidates.firstOrNull { !it.isNullOrBlank() && it != directHost }
+    }
 
     /**
      * 记录经双向 HMAC 认证的电脑 IP（来自 BLE IP_SYNC_UUID、P2P 挑战或 UDP 发现），
@@ -921,6 +928,20 @@ object KeyVault {
         val id = expectedBinding?.pcId ?: pcId(ctx) ?: return null
         return try {
             val key = hmacFor(ctx, id, InterconnectClient.buildSessionKeyInput(id, challenge))
+            if (key.size == 32) key else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun deriveUdpTouchpadKey(
+        ctx: Context,
+        expectedBinding: BindingSnapshot? = null,
+    ): ByteArray? {
+        if (expectedBinding != null && !isBindingCurrent(ctx, expectedBinding)) return null
+        val id = expectedBinding?.pcId ?: pcId(ctx) ?: return null
+        return try {
+            val key = hmacFor(ctx, id, InterconnectClient.buildUdpKeyInput(id))
             if (key.size == 32) key else null
         } catch (_: Exception) {
             null

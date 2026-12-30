@@ -313,11 +313,11 @@
                                     <ComboBoxItem Content="简体中文" Tag="zh-CN" />
                                     <ComboBoxItem Content="English" Tag="en-US" />
                                 </ComboBox>
-                                <ComboBox x:Name="CmbSource" Header="检测源" local:AppLoc.EnHeader="Detection Source" SelectedIndex="1" Width="320">
-                                    <ComboBoxItem Content="BLE 挑战应答" Tag="ble" />
-                                    <ComboBoxItem Content="Wi-Fi Direct / P2P + BLE 混合" Tag="hybrid" />
-                                    <ComboBoxItem Content="仅 Wi-Fi Direct / P2P TCP" Tag="p2p" />
-                                    <ComboBoxItem Content="自动（BLE 在场认证，网络用于通信）" Tag="auto" />
+                                <ComboBox x:Name="CmbSource" Header="检测源（在场判断独立）" local:AppLoc.EnHeader="Detection Source (Presence Independent)" SelectedIndex="1" Width="380">
+                                    <ComboBoxItem Content="仅 BLE 挑战应答（独立在场）" Tag="ble" />
+                                    <ComboBoxItem Content="混合（Wi-Fi Direct / 局域网 + BLE）" Tag="hybrid" />
+                                    <ComboBoxItem Content="仅局域网 / Wi-Fi Direct TCP" Tag="p2p" />
+                                    <ComboBoxItem Content="自动（BLE 在场认证）" Tag="auto" />
                                     <ComboBoxItem Content="经典蓝牙连接状态" Tag="classic" />
                                 </ComboBox>
 

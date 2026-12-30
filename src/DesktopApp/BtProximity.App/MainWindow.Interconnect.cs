@@ -965,7 +965,7 @@ public sealed partial class MainWindow : Window
                         Bluetooth6Supported: st.Bluetooth6Supported == true,
                         WifiAwareSupported: st.WifiAwareSupported == true,
                         BluetoothLabel: string.IsNullOrWhiteSpace(st.BluetoothVersion) ? "未确认" : st.BluetoothVersion);
-                    var transportSummary = TransportPriority.DescribeSelection(pcCap, phoneCap);
+                    var transportSummary = TransportPriority.DescribeSelection(pcCap, phoneCap, _directPublisher != null);
                     DispatcherQueue.TryEnqueue(() =>
                     {
                         if (_closed) return;

@@ -33,6 +33,14 @@ internal object DirectWifi {
         }
     }
 
+    fun bind(socket: java.net.DatagramSocket, host: String) {
+        val r = route ?: return
+        if (host == r.ip) {
+            check(KeyVault.isBindingCurrent(r.ctx, r.binding)) { "直连配对已变化" }
+            r.network.bindSocket(socket)
+        }
+    }
+
     fun stop(message: String = "已断开，恢复常规连接") {
         route = null
         val close = release

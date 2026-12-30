@@ -15,13 +15,34 @@ public sealed class IpcBroadcaster : IDisposable
     readonly object _lifecycleGate = new();
     int _lastState = (int)PresenceState.Unknown;
     readonly UnlockGate _grants;
+    long _sessionGeneration = SessionAwareLifetime.SessionGeneration;
+
+    long SyncSessionGeneration()
+    {
+        var current = SessionAwareLifetime.SessionGeneration;
+        if (current != _sessionGeneration)
+        {
+            _grants.Cancel();
+            _sessionGeneration = current;
+        }
+        return current;
+    }
+
     public IpcBroadcaster(PresenceOptions options) => _grants = new(options);
 
     public void ObservePhysicalLink(DateTimeOffset now, LinkStatus link)
     {
         lock (_grants)
+        {
+            SyncSessionGeneration();
             _grants.Observe(now, link, SessionState.QueryConsole() == ConsoleSessionState.Locked, Environment.TickCount64);
+        }
     }
+    public void ResetUnlockObservation()
+    {
+        lock (_grants) _grants.ResetObservation();
+    }
+
     public bool DepartureConfirmed { get { lock (_grants) return _grants.DepartureConfirmed; } }
 
     public string DescribeUnlock()
@@ -173,7 +194,9 @@ public sealed class IpcBroadcaster : IDisposable
         if (dur < TimeSpan.FromSeconds(1)) dur = TimeSpan.FromSeconds(1);
         lock (_grants)
         {
-            if (SessionState.QueryConsole() != ConsoleSessionState.Locked) return false;
+            var generation = SyncSessionGeneration();
+            if (SessionState.QueryConsole() != ConsoleSessionState.Locked ||
+                generation != SessionAwareLifetime.SessionGeneration) return false;
             _grants.RequestPhone(Environment.TickCount64, (long)dur.TotalMilliseconds);
         }
         return true;
@@ -249,27 +272,38 @@ public sealed class IpcBroadcaster : IDisposable
                 // 短暂保持仅限本次管道连接，避免登录组件尚未提交就收到 DeviceAway。
                 bool? sentNear = null;
                 long holdUntil = 0;
+                long holdGeneration = -1;
                 long nextHeartbeatTickMs = 0;
                 while (server.IsConnected && !ct.IsCancellationRequested)
                 {
                     var nowTick = Environment.TickCount64;
                     // A new LogonUI connection must never inherit a previous unlock.
-                    bool forceNear, locked;
+                    Guid? delivery;
+                    bool locked;
+                    long generation;
                     lock (_grants)
                     {
+                        generation = SyncSessionGeneration();
                         locked = SessionState.QueryConsole() == ConsoleSessionState.Locked;
                         var cur = (PresenceState)Volatile.Read(ref _lastState);
-                        forceNear = _grants.TryConsume(locked, cur == PresenceState.Present, nowTick);
+                        delivery = _grants.PendingDelivery(locked, cur == PresenceState.Present, nowTick);
                     }
-                    if (forceNear) holdUntil = nowTick + 2000;
-                    var isNear = forceNear || (locked && sentNear == true && nowTick < holdUntil);
+                    if (generation != SessionAwareLifetime.SessionGeneration) continue;
+                    var forceNear = delivery.HasValue;
+                    var isNear = forceNear || (locked && sentNear == true && generation == holdGeneration && nowTick < holdUntil);
 
                     try
                     {
                         if (forceNear || sentNear != isNear)
                         {
                             var type = isNear ? IpcType.DeviceNear : IpcType.DeviceAway;
-                            await server.SendAsync(type, ReadOnlyMemory<byte>.Empty, DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+                            await server.SendAsync(type, delivery?.ToByteArray() ?? Array.Empty<byte>(), DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+                            if (delivery is { } delivered)
+                            {
+                                lock (_grants) _grants.CompleteDelivery(delivered);
+                                holdUntil = nowTick + 2000;
+                                holdGeneration = generation;
+                            }
                             if (forceNear) FileLog.Write("IPC: 已向登录组件发送一次授权信号");
                             sentNear = isNear;
                             nextHeartbeatTickMs = Environment.TickCount64 + 2000;

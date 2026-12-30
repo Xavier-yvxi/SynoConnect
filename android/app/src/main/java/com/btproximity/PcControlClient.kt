@@ -253,45 +253,100 @@ object PcControlClient {
                 respMac: ByteArray,
             ): Boolean = KeyVault.verifyServerResponse(appCtx, challenge, cmd, jsonBytes, respMac)
         }
-        val resolvedHost = host.trim().ifEmpty { KeyVault.discoverPcIpThrottled(appCtx).orEmpty() }
-        var connected = false
-        val first = execute(
-            host = resolvedHost,
-            port = port,
-            command = command,
-            auth = auth,
-            timeoutMs = timeoutMs,
-            onConnected = { connected = true },
-        )
-        // Never retry a possibly dispatched command or an authentication rejection.
-        if (!connected && allowBle && allowed()) {
-            val ble = BleRemote.execute(appCtx, command, auth, ::allowed)
-            if (ble.ok) ProximityService.updatePcLockState(ble.locked)
-            return ble
-        }
-        if (first.ok) {
-            ProximityService.updatePcLockState(first.locked)
-            return first.copy(transport = "局域网")
-        }
-        if (appCtx.manualPcIp == null && command == RemoteCommand.STATUS && first.message != null &&
-            (first.message.contains("超时") || first.message.contains("连接") || first.message.contains("未配置"))
-        ) {
-            val discovered = KeyVault.discoverPcIpThrottled(appCtx)
-            if (!discovered.isNullOrBlank() && discovered != resolvedHost) {
-                val retried = execute(
-                    host = discovered,
-                    port = port,
-                    command = command,
-                    auth = auth,
-                    timeoutMs = timeoutMs,
-                )
-                if (retried.ok) {
-                    ProximityService.updatePcLockState(retried.locked)
+        val caps = TransportCapabilityDetector.detect(appCtx)
+        val directHost = DirectWifi.host(appCtx)
+        val outcome = TransportChain.executeWithFallback(TransportChain.orderedTiers) { tier ->
+            when (tier) {
+                TransportTier.BLUETOOTH_6 -> {
+                    if (!caps.bluetooth6Supported) null
+                    else null // 蓝牙 6.0 通用遥控通道暂未建立时自动回退下一级
                 }
-                return retried.withTarget(discovered, port)
+                TransportTier.WIFI_AWARE_NAN -> {
+                    if (!caps.wifiAwareSupported) null
+                    else null // Windows 暂不提供 NAN 会话时自动回退下一级
+                }
+                TransportTier.WIFI_DIRECT -> {
+                    val dh = directHost?.takeIf { it.isNotBlank() } ?: return@executeWithFallback null
+                    var connected = false
+                    val res = execute(
+                        host = dh,
+                        port = port,
+                        command = command,
+                        auth = auth,
+                        timeoutMs = timeoutMs,
+                        onConnected = { connected = true },
+                    )
+                    if (res.ok) {
+                        ProximityService.updatePcLockState(res.locked)
+                        TransportAttempt(true, tier, res.copy(transport = tier.label))
+                    } else {
+                        // Never retry a possibly dispatched command or an authentication rejection.
+                        TransportAttempt(false, tier, res.withTarget(dh, port), stopFallback = connected)
+                    }
+                }
+                TransportTier.LAN -> {
+                    val explicitLan = host.trim().takeIf { it.isNotEmpty() && it != directHost }
+                    val lanHost = explicitLan
+                        ?: KeyVault.resolveLanPcIp(appCtx)?.takeIf { it.isNotBlank() }
+                        ?: KeyVault.discoverPcIpThrottled(appCtx).orEmpty()
+                    if (lanHost.isBlank()) {
+                        return@executeWithFallback TransportAttempt(false, tier, RemoteStatusSnapshot.failure("未配置局域网电脑 IP"))
+                    }
+                    var connected = false
+                    val first = execute(
+                        host = lanHost,
+                        port = port,
+                        command = command,
+                        auth = auth,
+                        timeoutMs = timeoutMs,
+                        onConnected = { connected = true },
+                    )
+                    if (first.ok) {
+                        ProximityService.updatePcLockState(first.locked)
+                        return@executeWithFallback TransportAttempt(true, tier, first.copy(transport = tier.label))
+                    }
+                    if (!connected && appCtx.manualPcIp == null && command == RemoteCommand.STATUS &&
+                        first.message != null &&
+                        (first.message.contains("超时") || first.message.contains("连接") || first.message.contains("未配置"))
+                    ) {
+                        val discovered = KeyVault.discoverPcIpThrottled(appCtx)
+                        if (!discovered.isNullOrBlank() && discovered != lanHost && discovered != directHost) {
+                            var retryConnected = false
+                            val retried = execute(
+                                host = discovered,
+                                port = port,
+                                command = command,
+                                auth = auth,
+                                timeoutMs = timeoutMs,
+                                onConnected = { retryConnected = true },
+                            )
+                            if (retried.ok) {
+                                ProximityService.updatePcLockState(retried.locked)
+                                return@executeWithFallback TransportAttempt(true, tier, retried.copy(transport = tier.label))
+                            }
+                            return@executeWithFallback TransportAttempt(
+                                false,
+                                tier,
+                                retried.withTarget(discovered, port),
+                                stopFallback = retryConnected,
+                            )
+                        }
+                    }
+                    TransportAttempt(false, tier, first.withTarget(lanHost, port), stopFallback = connected)
+                }
+                TransportTier.BLE -> {
+                    if (!allowBle || !allowed()) return@executeWithFallback null
+                    val ble = BleRemote.execute(appCtx, command, auth, ::allowed)
+                    if (ble.ok) {
+                        ProximityService.updatePcLockState(ble.locked)
+                        TransportAttempt(true, tier, ble.copy(transport = tier.label))
+                    } else {
+                        TransportAttempt(false, tier, ble)
+                    }
+                }
             }
         }
-        return first.withTarget(resolvedHost, port)
+        return outcome?.value ?: RemoteStatusSnapshot.failure("所有传输通道均不可用")
     }
 
     private fun RemoteStatusSnapshot.withTarget(host: String, port: Int): RemoteStatusSnapshot =

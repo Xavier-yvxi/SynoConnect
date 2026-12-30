@@ -4286,7 +4286,7 @@ private fun SettingsScreen(
                         context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
                     }, fontWeight = FontWeight.Medium)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("接收 Beta 更新", Modifier.weight(1f))
+                        Text("接收配对电脑提供的 Beta 更新", Modifier.weight(1f))
                         Switch(checked = beta, enabled = !state.updateBusy, onCheckedChange = {
                             beta = it
                             prefs.edit().putBoolean("beta", it).apply()
@@ -4413,8 +4413,13 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
         val button: String? = null,
         val action: String? = null,
     )
-    val inputQueue = remember(pcHost) { ArrayDeque<TouchpadInput>() }
-    val inputReady = remember(pcHost) { Channel<Unit>(Channel.CONFLATED) }
+    val moveLock = remember(pcHost) { Any() }
+    var pendingDx by remember(pcHost) { mutableStateOf(0f) }
+    var pendingDy by remember(pcHost) { mutableStateOf(0f) }
+    val moveReady = remember(pcHost) { Channel<Unit>(Channel.CONFLATED) }
+    val cmdChannel = remember(pcHost) { Channel<TouchpadInput>(capacity = 32) }
+    val udpSessionId = remember(pcHost) { java.security.SecureRandom().nextInt() }
+    val udpSeq = remember(pcHost) { java.util.concurrent.atomic.AtomicLong(0L) }
     var permTick by remember { mutableIntStateOf(0) }
 
     val mediaPerm = if (Build.VERSION.SDK_INT >= 33) {
@@ -4444,54 +4449,80 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
         onDispose { lifecycle?.removeObserver(observer) }
     }
 
-    LaunchedEffect(ctx, pcHost, inputReady) {
+    LaunchedEffect(ctx, pcHost, moveReady) {
         var remainderX = 0f
         var remainderY = 0f
-        for (signal in inputReady) {
-            while (inputQueue.isNotEmpty()) {
-                val input = inputQueue.removeFirst()
+        for (signal in moveReady) {
+            while (true) {
+                val (rawDx, rawDy) = synchronized(moveLock) {
+                    val x = pendingDx
+                    val y = pendingDy
+                    pendingDx = 0f
+                    pendingDy = 0f
+                    x to y
+                }
+                if (rawDx == 0f && rawDy == 0f) break
                 val host = KeyVault.resolvePcIp(ctx) ?: pcHost
                 if (host.isNullOrBlank()) {
                     statusTip = "未发现已配对电脑 IP"
-                    inputQueue.clear()
+                    remainderX = 0f
+                    remainderY = 0f
                     break
                 }
-                val moving = input.kind == "move"
-                val dx = if (moving) (input.dx + remainderX).roundToInt() else 0
-                val dy = if (moving) (input.dy + remainderY).roundToInt() else 0
-                if (moving) {
-                    remainderX += input.dx - dx
-                    remainderY += input.dy - dy
-                }
-                if (input.kind != "move" || dx != 0 || dy != 0) {
-                    val res = withContext(Dispatchers.IO) {
-                        InterconnectClient.sendRemoteInput(ctx, host, input.kind, dx, dy, input.delta, input.button, input.action)
+                val dx = (rawDx + remainderX).roundToInt()
+                val dy = (rawDy + remainderY).roundToInt()
+                remainderX += rawDx - dx
+                remainderY += rawDy - dy
+                if (dx != 0 || dy != 0) {
+                    val seq = udpSeq.incrementAndGet()
+                    val udpOk = withContext(Dispatchers.IO) {
+                        InterconnectClient.sendRemoteMoveUdp(ctx, host, udpSessionId, seq, dx, dy)
                     }
-                    if (!res.ok) {
-                        statusTip = "触控板连接 $host 失败：${res.message ?: "电脑未响应"}"
-                        inputQueue.clear()
-                        remainderX = 0f
-                        remainderY = 0f
-                        break
+                    if (!udpOk) {
+                        val res = withContext(Dispatchers.IO) {
+                            InterconnectClient.sendRemoteInput(ctx, host, "move", dx, dy)
+                        }
+                        if (!res.ok) {
+                            statusTip = "触控板连接 $host 失败：${res.message ?: "电脑未响应"}"
+                            remainderX = 0f
+                            remainderY = 0f
+                            break
+                        }
                     }
                 }
-                if (input.kind == "move") delay(16)
+                delay(8)
+            }
+        }
+    }
+
+    LaunchedEffect(ctx, pcHost, cmdChannel) {
+        for (input in cmdChannel) {
+            val host = KeyVault.resolvePcIp(ctx) ?: pcHost
+            if (host.isNullOrBlank()) {
+                statusTip = "未发现已配对电脑 IP"
+                continue
+            }
+            val res = withContext(Dispatchers.IO) {
+                InterconnectClient.sendRemoteInput(ctx, host, input.kind, 0, 0, input.delta, input.button, input.action)
+            }
+            if (!res.ok) {
+                statusTip = "触控板连接 $host 失败：${res.message ?: "电脑未响应"}"
             }
         }
     }
 
     fun sendRemote(kind: String, dx: Float = 0f, dy: Float = 0f, delta: Int = 0, button: String? = null, action: String? = null) {
-        val tail = inputQueue.lastOrNull()
-        if (kind == "move" && tail?.kind == "move") {
-            tail.dx += dx
-            tail.dy += dy
-        } else if (inputQueue.size < 16) {
-            inputQueue.addLast(TouchpadInput(kind, dx, dy, delta, button, action))
-        } else {
-            statusTip = "触控板连接繁忙，请稍后重试"
+        if (kind == "move") {
+            synchronized(moveLock) {
+                pendingDx += dx
+                pendingDy += dy
+            }
+            moveReady.trySend(Unit)
             return
         }
-        inputReady.trySend(Unit)
+        if (cmdChannel.trySend(TouchpadInput(kind, 0f, 0f, delta, button, action)).isFailure) {
+            statusTip = "触控板连接繁忙，请稍后重试"
+        }
     }
 
     SectionTitle("无线触控板 & 快捷宏")
@@ -4507,13 +4538,13 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
                     .height(148.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .pointerInput(inputReady) {
+                    .pointerInput(cmdChannel) {
                         detectTapGestures(
                             onTap = { sendRemote("click", button = "left") },
                             onLongPress = { sendRemote("click", button = "right") }
                         )
                     }
-                    .pointerInput(inputReady) {
+                    .pointerInput(moveReady) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
                             sendRemote("move", dx = dragAmount.x * 1.4f, dy = dragAmount.y * 1.4f)

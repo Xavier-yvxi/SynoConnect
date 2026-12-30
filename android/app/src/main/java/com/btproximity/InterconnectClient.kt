@@ -91,7 +91,11 @@ object InterconnectClient {
     private val ENC_LABEL = "BTP1-XCON-ENC".toByteArray(Charsets.US_ASCII)
     private val REQ_MAC_LABEL = "BTP1-XCON-MAC".toByteArray(Charsets.US_ASCII)
     private val RSP_MAC_LABEL = "BTP1-XCON-RSP".toByteArray(Charsets.US_ASCII)
+    private val UDP_ENC_LABEL = "BTP1-UDP-ENC".toByteArray(Charsets.US_ASCII)
+    private val UDP_MAGIC = "BTPU".toByteArray(Charsets.US_ASCII)
     private val rng = SecureRandom()
+    private val udpLock = Any()
+    private var udpSocket: java.net.DatagramSocket? = null
 
     fun buildServerChallengeMacInput(pcId: ByteArray, challenge: ByteArray): ByteArray =
         ByteArray(SERVER_LABEL.size + pcId.size + challenge.size).apply {
@@ -152,12 +156,23 @@ object InterconnectClient {
         if (!KeyVault.isBindingCurrent(context, snap)) {
             return InterconnectResult(ok = false, message = "配对状态已变更")
         }
+        val directHost = DirectWifi.host(context)
         val initialHost = host.trim().ifEmpty { snap.host }.ifEmpty {
             KeyVault.discoverPcIpThrottledForBinding(context, snap).orEmpty()
         }
         val first = executeOnce(context, initialHost, op, jsonMeta, binaryPayload, port, timeoutMs, snap)
         if (!KeyVault.isBindingCurrent(context, snap)) {
             return InterconnectResult(ok = false, message = "配对状态已变更")
+        }
+        if (!first.ok && directHost != null && initialHost == directHost) {
+            val lanHost = KeyVault.resolveLanPcIp(context)
+            if (!lanHost.isNullOrBlank() && lanHost != initialHost) {
+                val lanResult = executeOnce(context, lanHost, op, jsonMeta, binaryPayload, port, timeoutMs, snap)
+                if (!KeyVault.isBindingCurrent(context, snap)) {
+                    return InterconnectResult(ok = false, message = "配对状态已变更")
+                }
+                if (lanResult.ok) return lanResult
+            }
         }
         if (retryDiscovery && context.manualPcIp == null && !first.ok && first.message != null &&
             (first.message.contains("超时") || first.message.contains("失败") || first.message.contains("未发现"))
@@ -786,10 +801,9 @@ object InterconnectClient {
         }
     }
 
-    private fun selectRelease(body: String, includeBeta: Boolean): JSONObject {
+    private fun selectReleases(body: String, includeBeta: Boolean): List<JSONObject> {
         val rows = org.json.JSONArray(body)
-        var best: JSONObject? = null
-        var rank: List<Int>? = null
+        val candidates = mutableListOf<Pair<List<Int>, JSONObject>>()
         for (i in 0 until rows.length()) {
             val row = rows.optJSONObject(i) ?: continue
             if (row.optBoolean("draft")) continue
@@ -800,12 +814,15 @@ object InterconnectClient {
                 asset != null && asset.optString("name").endsWith(".apk", true) &&
                     isAllowedUpdateUrl(asset.optString("browser_download_url"))
             }) continue
-            if (rank == null || BetaRelease.newer(order, rank)) {
-                rank = order
-                best = row
-            }
+            candidates.add(order to row)
         }
-        return best ?: error("没有匹配的 Android 发布包")
+        return candidates.sortedWith { left, right ->
+            when {
+                BetaRelease.newer(left.first, right.first) -> -1
+                BetaRelease.newer(right.first, left.first) -> 1
+                else -> 0
+            }
+        }.map { it.second }
     }
 
     private fun checkGiteeAppUpdateInternal(currentName: String, currentCode: Int, includeBeta: Boolean): AppUpdateCheckResult {
@@ -821,7 +838,19 @@ object InterconnectClient {
                 return AppUpdateCheckResult(ok = false, message = "Gitee 检查更新失败 (HTTP $code)")
             }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val root = selectRelease(body, includeBeta)
+            val results = selectReleases(body, includeBeta).map { readGiteeCandidate(it, currentName, currentCode) }
+            results.filter { it.ok && it.hasUpdate }.maxByOrNull { it.versionCode }
+                ?: results.firstOrNull { it.ok }
+                ?: results.firstOrNull()
+                ?: AppUpdateCheckResult(ok = false, message = "没有匹配的 Android 发布包")
+        } catch (e: Exception) {
+            AppUpdateCheckResult(ok = false, message = "检查更新异常: ${e.message}")
+        }
+
+    }
+
+    private fun readGiteeCandidate(root: JSONObject, currentName: String, currentCode: Int): AppUpdateCheckResult {
+        return try {
             val releaseNotes = root.optString("body", "")
             val assets = root.optJSONArray("assets")
             var apkUrl: String? = null
@@ -897,7 +926,19 @@ object InterconnectClient {
                 return AppUpdateCheckResult(ok = false, message = "GitHub 检查更新失败 (HTTP $code)")
             }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val root = selectRelease(body, includeBeta)
+            val results = selectReleases(body, includeBeta).map { readGitHubCandidate(it, currentName, currentCode) }
+            results.filter { it.ok && it.hasUpdate }.maxByOrNull { it.versionCode }
+                ?: results.firstOrNull { it.ok }
+                ?: results.firstOrNull()
+                ?: AppUpdateCheckResult(ok = false, message = "没有匹配的 Android 发布包")
+        } catch (e: Exception) {
+            AppUpdateCheckResult(ok = false, message = "检查更新异常: ${e.message}")
+        }
+
+    }
+
+    private fun readGitHubCandidate(root: JSONObject, currentName: String, currentCode: Int): AppUpdateCheckResult {
+        return try {
             val releaseNotes = root.optString("body", "")
             val assets = root.optJSONArray("assets")
             var apkUrl: String? = null
@@ -1228,6 +1269,89 @@ object InterconnectClient {
             put("fileName", fileName)
         }.toString()
         return execute(context, host, OP_CLIPBOARD_IMAGE, meta, imageBytes, timeoutMs = 15000)
+    }
+
+    fun buildUdpKeyInput(pcId: ByteArray): ByteArray =
+        ByteArray(UDP_ENC_LABEL.size + pcId.size).apply {
+            System.arraycopy(UDP_ENC_LABEL, 0, this, 0, UDP_ENC_LABEL.size)
+            System.arraycopy(pcId, 0, this, UDP_ENC_LABEL.size, pcId.size)
+        }
+
+    fun buildUdpRemoteMovePacketWithDerivedKey(
+        pcId: ByteArray,
+        udpKey: ByteArray,
+        sessionId: Int,
+        seq: Long,
+        dx: Int,
+        dy: Int,
+    ): ByteArray {
+        val iv = ByteBuffer.allocate(IV_LEN).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(sessionId)
+            putLong(seq)
+        }.array()
+        val aad = ByteArray(UDP_MAGIC.size + pcId.size + IV_LEN).apply {
+            System.arraycopy(UDP_MAGIC, 0, this, 0, UDP_MAGIC.size)
+            System.arraycopy(pcId, 0, this, UDP_MAGIC.size, pcId.size)
+            System.arraycopy(iv, 0, this, UDP_MAGIC.size + pcId.size, IV_LEN)
+        }
+        val plain = ByteBuffer.allocate(9).order(ByteOrder.BIG_ENDIAN).apply {
+            put(OP_REMOTE_INPUT)
+            putInt(dx)
+            putInt(dy)
+        }.array()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(udpKey, "AES"), GCMParameterSpec(TAG_LEN * 8, iv))
+            updateAAD(aad)
+        }
+        val cipherAndTag = cipher.doFinal(plain)
+        return ByteArray(aad.size + cipherAndTag.size).apply {
+            System.arraycopy(aad, 0, this, 0, aad.size)
+            System.arraycopy(cipherAndTag, 0, this, aad.size, cipherAndTag.size)
+        }
+    }
+
+    fun buildUdpRemoteMovePacket(
+        pcId: ByteArray,
+        key: ByteArray,
+        sessionId: Int,
+        seq: Long,
+        dx: Int,
+        dy: Int,
+    ): ByteArray {
+        val udpKey = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+            init(SecretKeySpec(key, "HmacSHA256"))
+            update(buildUdpKeyInput(pcId))
+        }.doFinal()
+        return buildUdpRemoteMovePacketWithDerivedKey(pcId, udpKey, sessionId, seq, dx, dy)
+    }
+
+    fun sendRemoteMoveUdp(
+        context: Context,
+        host: String,
+        sessionId: Int,
+        seq: Long,
+        dx: Int,
+        dy: Int,
+        port: Int = DEFAULT_PORT,
+    ): Boolean {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty()) return false
+        val snap = KeyVault.captureBindingSnapshot(context, cleanHost) ?: return false
+        if (!KeyVault.isBindingCurrent(context, snap)) return false
+        val udpKey = KeyVault.deriveUdpTouchpadKey(context, snap) ?: return false
+        return try {
+            val packetBytes = buildUdpRemoteMovePacketWithDerivedKey(snap.pcId, udpKey, sessionId, seq, dx, dy)
+            val addr = java.net.InetAddress.getByName(cleanHost)
+            val pkt = java.net.DatagramPacket(packetBytes, packetBytes.size, addr, port)
+            synchronized(udpLock) {
+                val sock = udpSocket?.takeIf { !it.isClosed } ?: java.net.DatagramSocket().also { udpSocket = it }
+                DirectWifi.bind(sock, cleanHost)
+                sock.send(pkt)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun sendRemoteInput(

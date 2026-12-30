@@ -289,6 +289,7 @@ public sealed class ProximityWorker : BackgroundService
         ConfigureIpc(_cfg.CurrentValue, activeSource);
         remoteControl.Sync(_cfg.CurrentValue, HandleRemoteCommand, onPeerIpSeen);
 
+        bool wasConfirmedPresent = false;
         machine.StateChanged += ch =>
         {
             FileLog.Write($"状态: {ch.From} -> {ch.To}");
@@ -300,9 +301,10 @@ public sealed class ProximityWorker : BackgroundService
                 keepAliveActive = IsKeepAliveActive();
                 SyncIpcStateLocked(ch.To, latestRealLink, keepAliveActive);
             }
-            // 保守策略:只在 Present -> Away 时锁屏;启动初期、Unknown 恢复后、KeepAlive 或低电量保护期间不锁
-            if (ch is { From: PresenceState.Present, To: PresenceState.Away })
+            if (ch.To == PresenceState.Present) wasConfirmedPresent = true;
+            if (ch.To == PresenceState.Away && wasConfirmedPresent)
             {
+                wasConfirmedPresent = false;
                 if (Volatile.Read(ref _lowBatteryLockPaused) == 1)
                     FileLog.Write("离开，但手机处于低电量保护期间，跳过自动锁屏");
                 else if (keepAliveActive)
@@ -383,7 +385,8 @@ public sealed class ProximityWorker : BackgroundService
                             activeSource = src;
                             _latestSource = activeSource;
                             latestRealLink = LinkStatus.Unavailable;
-                            ipc.ObservePhysicalLink(DateTimeOffset.UtcNow, LinkStatus.Unavailable);
+                            wasConfirmedPresent = false;
+                            ipc.ResetUnlockObservation();
                             ipc.UpdateState(PresenceState.Unknown);
                         }
                         machine.OnLinkStatus(DateTimeOffset.UtcNow, LinkStatus.Unavailable);
@@ -568,13 +571,13 @@ public sealed class ProximityWorker : BackgroundService
                     if (st != last) { FileLog.Write($"链路({activeSource}): {st}"); last = st; }
 
                     var keepAliveActive = IsKeepAliveActive();
-                    var effectiveLink = keepAliveActive ? LinkStatus.Connected : st;
-                    machine.OnLinkStatus(tickNow, effectiveLink);
-                    machine.Tick(tickNow);
                     // A rejected challenge is not evidence of a physical departure.
                     bool rejected = (activeSource is "ble" or "hybrid" && bleMonitor.Rejected)
                         || (activeSource is "p2p" or "hybrid" && p2pMonitor.Rejected);
                     var physical = IsCryptoSource(activeSource) ? ReturnRecovery.ForUnlock(st, rejected) : LinkStatus.Unavailable;
+                    var effectiveLink = keepAliveActive ? LinkStatus.Connected : ReturnRecovery.ForUnlock(st, rejected);
+                    machine.OnLinkStatus(tickNow, effectiveLink);
+                    machine.Tick(tickNow);
                     string unlockStatus;
                     lock (ipcSyncGate)
                     {

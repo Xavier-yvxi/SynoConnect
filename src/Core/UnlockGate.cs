@@ -7,6 +7,7 @@ public sealed class UnlockGate
     bool _away;
     long? _automaticUntil;
     long? _phoneUntil;
+    Guid _grantId;
 
     public UnlockGate(PresenceOptions options) => _physical = new(options);
 
@@ -19,9 +20,20 @@ public sealed class UnlockGate
         if (!locked) Cancel();
         if (previous != PresenceState.Present && _physical.State == PresenceState.Present)
         {
-            if (locked && _away) _automaticUntil = tick + 10000;
+            if (locked && _away)
+            {
+                _automaticUntil = tick + 10000;
+                _grantId = Guid.NewGuid();
+            }
             _away = false;
         }
+    }
+
+    public void ResetObservation()
+    {
+        _physical.OnLinkStatus(DateTimeOffset.UtcNow, LinkStatus.Unavailable);
+        _away = false;
+        _automaticUntil = null;
     }
 
     public bool DepartureConfirmed => _away;
@@ -32,15 +44,30 @@ public sealed class UnlockGate
     {
         _automaticUntil = null;
         _phoneUntil = tick + durationMs;
+        _grantId = Guid.NewGuid();
     }
 
     public void Cancel() => _automaticUntil = _phoneUntil = null;
 
+    public Guid? PendingDelivery(bool locked, bool automaticAllowed, long tick)
+    {
+        if (!locked)
+        {
+            Cancel();
+            return null;
+        }
+        return PendingPhone(tick) || (automaticAllowed && PendingAutomatic(tick)) ? _grantId : null;
+    }
+
+    public void CompleteDelivery(Guid id)
+    {
+        if (_grantId == id) Cancel();
+    }
+
     public bool TryConsume(bool locked, bool automaticAllowed, long tick)
     {
-        if (!locked) { Cancel(); return false; }
-        if (!(tick < _phoneUntil || (automaticAllowed && tick < _automaticUntil))) return false;
-        Cancel();
+        if (PendingDelivery(locked, automaticAllowed, tick) is not { } id) return false;
+        CompleteDelivery(id);
         return true;
     }
 }

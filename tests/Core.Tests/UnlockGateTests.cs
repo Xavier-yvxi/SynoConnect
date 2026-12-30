@@ -8,6 +8,20 @@ public class UnlockGateTests
         gate.Observe(DateTimeOffset.UnixEpoch.AddSeconds(second), link, locked, second * 1000L);
 
     [Fact]
+    public void RetryingDeliveryKeepsIdAndDeadline()
+    {
+        gate.RequestPhone(100, 500);
+        var id = Assert.IsType<Guid>(gate.PendingDelivery(true, false, 101));
+        Assert.Equal(id, gate.PendingDelivery(true, false, 599));
+        Assert.Null(gate.PendingDelivery(true, false, 600));
+        gate.RequestPhone(700, 500);
+        gate.CompleteDelivery(id);
+        Assert.NotNull(gate.PendingDelivery(true, false, 701));
+        gate.Cancel();
+        Assert.Null(gate.PendingDelivery(true, true, 702));
+    }
+
+    [Fact]
     public void WinLWhilePresentCannotUnlockEvenAfterUnknownOrShortDrop()
     {
         Sample(0, LinkStatus.Connected, false);

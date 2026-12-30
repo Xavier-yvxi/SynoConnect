@@ -1202,6 +1202,7 @@ namespace BtProximity::CP
             IpcReplayGuard guard(5000);
             std::vector<uint8_t> frame;
             ULONGLONG lastKeyReloadMs = 0;
+            std::vector<uint8_t> lastUnlockGrant;
 
             while (WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0)
             {
@@ -1276,6 +1277,13 @@ namespace BtProximity::CP
                     switch (static_cast<IpcType>(msg.type))
                     {
                     case IpcType::DeviceNear:
+                        // Retried frames keep the same grant ID across pipe reconnects.
+                        if (!msg.payload.empty())
+                        {
+                            if (msg.payload.size() != 16 || msg.payload == lastUnlockGrant)
+                                break;
+                            lastUnlockGrant = msg.payload;
+                        }
                         syncedConnectedStatus = true;
                         NotifyChanged(session, true, L"手机已靠近,正在解锁");
                         break;

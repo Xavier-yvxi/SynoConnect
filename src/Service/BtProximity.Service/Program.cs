@@ -1,4 +1,4 @@
-﻿using BtProximity.Service;
+using BtProximity.Service;
 
 var builder = Host.CreateApplicationBuilder(args);
 var cfgPath = Path.Combine(FileLog.Dir, "config.json");
@@ -15,5 +15,7 @@ if (!FileLog.HardenFile(cfgPath))
 builder.Configuration.AddJsonFile(cfgPath, optional: true, reloadOnChange: true);
 builder.Services.Configure<ServiceConfig>(builder.Configuration);
 builder.Services.AddWindowsService(o => o.ServiceName = "BtProximity");
+if (Microsoft.Extensions.Hosting.WindowsServices.WindowsServiceHelpers.IsWindowsService())
+    builder.Services.AddSingleton<IHostLifetime, SessionAwareLifetime>();
 builder.Services.AddHostedService<ProximityWorker>();
 builder.Build().Run();

@@ -6,12 +6,63 @@ import android.content.pm.PackageManager
 import android.net.wifi.aware.WifiAwareManager
 import android.os.Build
 
+internal enum class TransportTier(val label: String) {
+    BLUETOOTH_6("蓝牙 6.0"),
+    WIFI_AWARE_NAN("Wi-Fi Aware (NAN)"),
+    WIFI_DIRECT("Wi-Fi Direct"),
+    LAN("局域网"),
+    BLE("普通 BLE"),
+}
+
+internal data class TransportAttempt<T>(
+    val ok: Boolean,
+    val tier: TransportTier,
+    val value: T? = null,
+    val stopFallback: Boolean = false,
+)
+
+internal object TransportChain {
+    val orderedTiers: List<TransportTier> = listOf(
+        TransportTier.BLUETOOTH_6,
+        TransportTier.WIFI_AWARE_NAN,
+        TransportTier.WIFI_DIRECT,
+        TransportTier.LAN,
+        TransportTier.BLE,
+    )
+
+    fun buildFallbackOrder(
+        bluetooth6Supported: Boolean,
+        wifiAwareSupported: Boolean,
+        wifiDirectActive: Boolean,
+        lanAvailable: Boolean,
+        bleAvailable: Boolean,
+    ): List<TransportTier> = buildList(5) {
+        if (bluetooth6Supported) add(TransportTier.BLUETOOTH_6)
+        if (wifiAwareSupported) add(TransportTier.WIFI_AWARE_NAN)
+        if (wifiDirectActive) add(TransportTier.WIFI_DIRECT)
+        if (lanAvailable) add(TransportTier.LAN)
+        if (bleAvailable) add(TransportTier.BLE)
+    }
+
+    fun <T> executeWithFallback(
+        tiers: List<TransportTier> = orderedTiers,
+        attempt: (TransportTier) -> TransportAttempt<T>?,
+    ): TransportAttempt<T>? {
+        var lastFailure: TransportAttempt<T>? = null
+        for (tier in tiers) {
+            val res = attempt(tier) ?: continue
+            if (res.ok || res.stopFallback) return res
+            lastFailure = res
+        }
+        return lastFailure
+    }
+}
+
 internal data class AndroidTransportCapabilities(
     val bluetooth6Supported: Boolean,
     val wifiAwareSupported: Boolean,
     val bluetoothLabel: String,
-) {
-}
+)
 
 internal object TransportCapabilityDetector {
     fun detect(context: Context): AndroidTransportCapabilities {

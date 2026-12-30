@@ -67,7 +67,7 @@ public sealed partial class MainWindow
         [
             new("CmbSource",
                 "第 1 步：选择检测源",
-                "推荐使用「P2P + BLE 混合」模式，手机需开启蓝牙和 P2P 通道；仅用蓝牙检测可选 BLE 挑战应答。",
+                "新装默认「自动」，使用 BLE 判断在场。手机遥控依次尝试已建立的 Wi-Fi Direct、局域网和普通 BLE。蓝牙 6.0 专用链路与 Wi-Fi Aware 暂未启用。",
                 "Step 1: Choose Detection Source",
                 "P2P + BLE Hybrid is recommended for best accuracy and speed. Ensure Bluetooth and P2P are enabled on your phone."),
             new("NumAwaySeconds",

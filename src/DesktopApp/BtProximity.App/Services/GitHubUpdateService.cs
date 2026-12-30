@@ -23,8 +23,8 @@ public sealed record GitHubUpdateInfo(
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.7.02.2";
-    public const string DisplayVersion = "0.7.02 Beta 2";
+    public const string CurrentVersion = "0.7.02.5";
+    public const string DisplayVersion = "0.7.02 Beta 5";
     public const bool IsCurrentPreRelease = true;
     const string GitHubReleasesApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases?per_page=100";
     const string GiteeReleasesApi = "https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases?page=1&per_page=100&direction=desc";
@@ -79,10 +79,11 @@ public static class GitHubUpdateService
         }
         if (candidates.Length != 0)
             return candidates[0] with { Ok = false, HasUpdate = false, Error = "未找到带有效 SHA-256 的安装包" };
-        return results.FirstOrDefault(x => x.Ok) ?? results[0];
+        var failure = results.FirstOrDefault(x => x.HasUpdate || x.Error == "没有可验证的更新包");
+        return failure ?? results.FirstOrDefault(x => x.Ok) ?? results[0];
     }
 
-    static JsonElement SelectRelease(JsonElement root, bool includeBeta)
+    static IEnumerable<JsonElement> SelectReleases(JsonElement root, bool includeBeta)
     {
         var releases = root.ValueKind == JsonValueKind.Array ? root.EnumerateArray().ToArray() : new[] { root };
         return releases.Where(x => x.ValueKind == JsonValueKind.Object &&
@@ -95,7 +96,7 @@ public static class GitHubUpdateService
                 x.TryGetProperty("tag_name", out var tag) ? tag.GetString() : null,
                 x.TryGetProperty("prerelease", out var pre) && pre.ValueKind == JsonValueKind.True)))
             .Where(x => x.Rank.HasValue && (includeBeta || x.Rank.Value.Stable == 1))
-            .OrderByDescending(x => x.Rank).Select(x => x.Row).First();
+            .OrderByDescending(x => x.Rank).Select(x => x.Row);
     }
 
     static async Task<GitHubUpdateInfo> CheckGiteeAsync(bool includeBeta, CancellationToken ct)
@@ -111,72 +112,86 @@ public static class GitHubUpdateService
 
             var json = await resp.Content.ReadAsStringAsync(giteeCts.Token).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
-            var root = SelectRelease(doc.RootElement, includeBeta);
-            var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
-            var cleanTag = tag.TrimStart('v', 'V');
-            if (string.IsNullOrWhiteSpace(cleanTag))
-                return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "Gitee 版本号无效");
-            var isPre = root.TryGetProperty("prerelease", out var giteePreEl) && giteePreEl.ValueKind == JsonValueKind.True;
-            var notes = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() : null;
-            var htmlUrl = $"https://gitee.com/yzsnp/SynoConnect/releases/tag/{Uri.EscapeDataString(tag)}";
-
-            string? assetName = null;
-            string? downloadUrl = null;
-            string? shaSumsUrl = null;
-            if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
+            GitHubUpdateInfo? firstCandidate = null;
+            foreach (var candidate in SelectReleases(doc.RootElement, includeBeta))
             {
-                var preferredSuffix = AppLoc.IsEnglish ? "-en-US.msi" : "-zh-CN.msi";
-                int bestRank = -1;
-                foreach (var a in assetsEl.EnumerateArray())
+                var result = await ReadCandidateAsync(candidate).ConfigureAwait(false);
+                if (result.Ok && result.HasUpdate && IsAllowedDownloadUrl(result.DownloadUrl) &&
+                    result.ExpectedSha256 is { Length: 64 } hash && hash.All(Uri.IsHexDigit))
+                    return result;
+                if (firstCandidate is null || (!firstCandidate.HasUpdate && result.HasUpdate)) firstCandidate = result;
+            }
+            return firstCandidate is { HasUpdate: false } ? firstCandidate :
+                new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "没有可验证的更新包");
+
+            async Task<GitHubUpdateInfo> ReadCandidateAsync(JsonElement root)
+            {
+                var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
+                var cleanTag = tag.TrimStart('v', 'V');
+                if (string.IsNullOrWhiteSpace(cleanTag))
+                    return new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "Gitee 版本号无效");
+                var isPre = root.TryGetProperty("prerelease", out var giteePreEl) && giteePreEl.ValueKind == JsonValueKind.True;
+                var notes = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() : null;
+                var htmlUrl = $"https://gitee.com/yzsnp/SynoConnect/releases/tag/{Uri.EscapeDataString(tag)}";
+
+                string? assetName = null;
+                string? downloadUrl = null;
+                string? shaSumsUrl = null;
+                if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
                 {
-                    var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
-                    var url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
-                    if (string.IsNullOrWhiteSpace(name) || !IsAllowedDownloadUrl(url)) continue;
-
-                    if (string.Equals(name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) && IsAllowedDownloadUrl(url))
+                    var preferredSuffix = AppLoc.IsEnglish ? "-en-US.msi" : "-zh-CN.msi";
+                    int bestRank = -1;
+                    foreach (var a in assetsEl.EnumerateArray())
                     {
-                        shaSumsUrl = url;
-                        continue;
-                    }
+                        var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                        var url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
+                        if (string.IsNullOrWhiteSpace(name) || !IsAllowedDownloadUrl(url)) continue;
 
-                    int rank = -1;
-                    if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
-                        name.EndsWith(preferredSuffix, StringComparison.OrdinalIgnoreCase))
-                        rank = 3;
-                    else if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
-                             name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
-                        rank = 2;
-                    else if (name.StartsWith("SynoConnect-Setup-", StringComparison.OrdinalIgnoreCase) &&
-                             name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                        rank = 1;
+                        if (string.Equals(name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) && IsAllowedDownloadUrl(url))
+                        {
+                            shaSumsUrl = url;
+                            continue;
+                        }
 
-                    if (rank > bestRank && IsAllowedDownloadUrl(url))
-                    {
-                        bestRank = rank;
-                        assetName = name;
-                        downloadUrl = url;
+                        int rank = -1;
+                        if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
+                            name.EndsWith(preferredSuffix, StringComparison.OrdinalIgnoreCase))
+                            rank = 3;
+                        else if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
+                                 name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+                            rank = 2;
+                        else if (name.StartsWith("SynoConnect-Setup-", StringComparison.OrdinalIgnoreCase) &&
+                                 name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                            rank = 1;
+
+                        if (rank > bestRank && IsAllowedDownloadUrl(url))
+                        {
+                            bestRank = rank;
+                            assetName = name;
+                            downloadUrl = url;
+                        }
                     }
                 }
-            }
 
-            string? expectedSha256 = null;
-            if (!string.IsNullOrWhiteSpace(assetName) && !string.IsNullOrWhiteSpace(shaSumsUrl))
-            {
-                try
+                string? expectedSha256 = null;
+                if (!string.IsNullOrWhiteSpace(assetName) && !string.IsNullOrWhiteSpace(shaSumsUrl))
                 {
-                    var sumsText = await Http.GetStringAsync(shaSumsUrl, giteeCts.Token).ConfigureAwait(false);
-                    var m = Regex.Match(sumsText, $@"([0-9a-fA-F]{{64}})\s+\*?{Regex.Escape(assetName)}\b");
-                    if (m.Success) expectedSha256 = m.Groups[1].Value.ToLowerInvariant();
+                    try
+                    {
+                        var sumsText = await Http.GetStringAsync(shaSumsUrl, giteeCts.Token).ConfigureAwait(false);
+                        var m = Regex.Match(sumsText, $@"([0-9a-fA-F]{{64}})\s+\*?{Regex.Escape(assetName)}\b");
+                        if (m.Success) expectedSha256 = m.Groups[1].Value.ToLowerInvariant();
+                    }
+                    catch { }
                 }
-                catch { }
-            }
 
-            bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion, isPre);
-            if (hasUpdate && string.IsNullOrWhiteSpace(expectedSha256))
-                return new GitHubUpdateInfo(false, false, CurrentVersion, cleanTag, null, assetName, null, null, htmlUrl, "Gitee 缺少 SHA-256 校验文件");
-            if (hasUpdate && string.IsNullOrWhiteSpace(notes))
-                notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
-            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null, isPre);
+                bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion, isPre);
+                if (hasUpdate && string.IsNullOrWhiteSpace(expectedSha256))
+                    return new GitHubUpdateInfo(false, true, CurrentVersion, cleanTag, null, assetName, null, null, htmlUrl, "Gitee 缺少 SHA-256 校验文件", isPre);
+                if (hasUpdate && string.IsNullOrWhiteSpace(notes))
+                    notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
+                return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null, isPre);
+            }
         }
         catch (Exception ex)
         {
@@ -203,57 +218,71 @@ public static class GitHubUpdateService
 
             var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
-            var root = SelectRelease(doc.RootElement, includeBeta);
-            var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
-            var cleanTag = tag.TrimStart('v', 'V');
-            var isPre = root.TryGetProperty("prerelease", out var ghPreEl) && ghPreEl.ValueKind == JsonValueKind.True;
-            var notes = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() : null;
-            var htmlUrl = root.TryGetProperty("html_url", out var htmlEl) ? htmlEl.GetString() : null;
-
-            string? assetName = null;
-            string? downloadUrl = null;
-            string? expectedSha256 = null;
-            if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
+            GitHubUpdateInfo? firstCandidate = null;
+            foreach (var candidate in SelectReleases(doc.RootElement, includeBeta))
             {
-                var preferredSuffix = AppLoc.IsEnglish ? "-en-US.msi" : "-zh-CN.msi";
-                int bestRank = -1;
-                foreach (var a in assetsEl.EnumerateArray())
+                var result = await ReadCandidateAsync(candidate).ConfigureAwait(false);
+                if (result.Ok && result.HasUpdate && IsAllowedDownloadUrl(result.DownloadUrl) &&
+                    result.ExpectedSha256 is { Length: 64 } hash && hash.All(Uri.IsHexDigit))
+                    return result;
+                if (firstCandidate is null || (!firstCandidate.HasUpdate && result.HasUpdate)) firstCandidate = result;
+            }
+            return firstCandidate is { HasUpdate: false } ? firstCandidate :
+                new GitHubUpdateInfo(false, false, CurrentVersion, CurrentVersion, null, null, null, null, null, "没有可验证的更新包");
+
+            async Task<GitHubUpdateInfo> ReadCandidateAsync(JsonElement root)
+            {
+                var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
+                var cleanTag = tag.TrimStart('v', 'V');
+                var isPre = root.TryGetProperty("prerelease", out var ghPreEl) && ghPreEl.ValueKind == JsonValueKind.True;
+                var notes = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() : null;
+                var htmlUrl = root.TryGetProperty("html_url", out var htmlEl) ? htmlEl.GetString() : null;
+
+                string? assetName = null;
+                string? downloadUrl = null;
+                string? expectedSha256 = null;
+                if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
                 {
-                    var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
-                    var url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
-                    if (string.IsNullOrWhiteSpace(name) || !IsAllowedDownloadUrl(url)) continue;
-
-                    int rank = -1;
-                    if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
-                        name.EndsWith(preferredSuffix, StringComparison.OrdinalIgnoreCase))
-                        rank = 3;
-                    else if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
-                             name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
-                        rank = 2;
-                    else if (name.StartsWith("SynoConnect-Setup-", StringComparison.OrdinalIgnoreCase) &&
-                             name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                        rank = 1;
-
-                    if (rank > bestRank)
+                    var preferredSuffix = AppLoc.IsEnglish ? "-en-US.msi" : "-zh-CN.msi";
+                    int bestRank = -1;
+                    foreach (var a in assetsEl.EnumerateArray())
                     {
-                        bestRank = rank;
-                        assetName = name;
-                        downloadUrl = url;
-                        expectedSha256 = null;
-                        if (a.TryGetProperty("digest", out var dEl))
+                        var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                        var url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
+                        if (string.IsNullOrWhiteSpace(name) || !IsAllowedDownloadUrl(url)) continue;
+
+                        int rank = -1;
+                        if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
+                            name.EndsWith(preferredSuffix, StringComparison.OrdinalIgnoreCase))
+                            rank = 3;
+                        else if (name.StartsWith("SynoConnect-", StringComparison.OrdinalIgnoreCase) &&
+                                 name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+                            rank = 2;
+                        else if (name.StartsWith("SynoConnect-Setup-", StringComparison.OrdinalIgnoreCase) &&
+                                 name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                            rank = 1;
+
+                        if (rank > bestRank)
                         {
-                            var dig = dEl.GetString()?.Trim();
-                            if (!string.IsNullOrWhiteSpace(dig) && dig.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-                                expectedSha256 = dig[7..].Trim();
+                            bestRank = rank;
+                            assetName = name;
+                            downloadUrl = url;
+                            expectedSha256 = null;
+                            if (a.TryGetProperty("digest", out var dEl))
+                            {
+                                var dig = dEl.GetString()?.Trim();
+                                if (!string.IsNullOrWhiteSpace(dig) && dig.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                                    expectedSha256 = dig[7..].Trim();
+                            }
                         }
                     }
                 }
-            }
 
-            bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion, isPre);
-            if (hasUpdate && string.IsNullOrWhiteSpace(notes))
-                notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
-            return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null, isPre);
+                bool hasUpdate = IsNewerVersion(cleanTag, CurrentVersion, isPre);
+                if (hasUpdate && string.IsNullOrWhiteSpace(notes))
+                    notes = await ReadTaggedNotesAsync(tag, cleanTag, ct).ConfigureAwait(false);
+                return new GitHubUpdateInfo(true, hasUpdate, CurrentVersion, cleanTag, notes, assetName, downloadUrl, expectedSha256, htmlUrl, null, isPre);
+            }
         }
         catch (Exception ex)
         {
