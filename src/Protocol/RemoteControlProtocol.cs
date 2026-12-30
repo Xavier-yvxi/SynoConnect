@@ -14,7 +14,8 @@ public enum RemoteCommand : byte
     KeepAlive15m = 3,
     UnlockOnce = 4,
     LowBatteryPause = 5,
-    LowBatteryResume = 6
+    LowBatteryResume = 6,
+    RequestWifiDirect = 7
 }
 
 public sealed record RemoteStatusSnapshot(

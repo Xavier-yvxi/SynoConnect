@@ -1,11 +1,31 @@
 package com.btproximity
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.net.wifi.aware.AttachCallback
+import android.net.wifi.aware.DiscoverySessionCallback
+import android.net.wifi.aware.PeerHandle
+import android.net.wifi.aware.PublishConfig
+import android.net.wifi.aware.PublishDiscoverySession
+import android.net.wifi.aware.SubscribeConfig
+import android.net.wifi.aware.SubscribeDiscoverySession
+import android.net.wifi.aware.WifiAwareManager
+import android.net.wifi.aware.WifiAwareNetworkInfo
+import android.net.wifi.aware.WifiAwareNetworkSpecifier
+import android.net.wifi.aware.WifiAwareSession
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.EOFException
 import java.io.File
@@ -42,6 +62,8 @@ data class SynoSharePeer(
     val platform: String,
     val ip: String,
     val port: Int,
+    val transport: String = "局域网",
+    val nanPeerHandle: PeerHandle? = null,
 )
 
 data class SynoShareOffer(
@@ -68,10 +90,17 @@ object SynoShareManager {
     private const val KEY_VIS = "visibility"
     private const val KEY_UNTIL = "everyone_until_ms"
     private const val KEY_DEVICE_ID = "device_id"
+    private const val NAN_SERVICE_NAME = "synoshare"
 
     private val running = AtomicBoolean(false)
     private var tcpServer: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
+    @Volatile private var nanSession: WifiAwareSession? = null
+    @Volatile private var nanPublishSession: PublishDiscoverySession? = null
+    @Volatile private var nanSubscribeSession: SubscribeDiscoverySession? = null
+    @Volatile private var nanSubCallback: ((PeerHandle, String) -> Unit)? = null
+    @Volatile private var nanSubAckFuture: CompletableFuture<Boolean>? = null
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val receiveSlot = java.util.concurrent.Semaphore(1)
     @Volatile var pendingOffer: SynoShareOffer? = null
     @Volatile var onIncomingOfferChanged: ((SynoShareOffer?) -> Unit)? = null
@@ -167,10 +196,86 @@ object SynoShareManager {
             } catch (_: Exception) {
             }
         }
+
+        ensureNanAttached(appCtx)
+    }
+
+    fun isWifiAwareAvailable(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 26) return false
+        val pm = ctx.packageManager
+        if (!runCatching { pm.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE) }.getOrDefault(false)) return false
+        val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
+        if (ContextCompat.checkSelfPermission(ctx, perm) != PackageManager.PERMISSION_GRANTED) return false
+        return runCatching { ctx.getSystemService(WifiAwareManager::class.java)?.isAvailable == true }.getOrDefault(false)
+    }
+
+    private fun ensureNanAttached(ctx: Context) {
+        if (Build.VERSION.SDK_INT < 26 || !isWifiAwareAvailable(ctx) || nanSession != null) return
+        val mgr = ctx.getSystemService(WifiAwareManager::class.java) ?: return
+        val selfId = deviceId(ctx)
+        runCatching {
+            mgr.attach(object : AttachCallback() {
+                override fun onAttached(session: WifiAwareSession) {
+                    if (!running.get()) {
+                        runCatching { session.close() }
+                        return
+                    }
+                    nanSession = session
+                    val info = JSONObject().apply {
+                        put("id", selfId)
+                        put("name", InterconnectClient.phoneDisplayName(ctx))
+                    }.toString().toByteArray(Charsets.UTF_8)
+                    val cfg = PublishConfig.Builder()
+                        .setServiceName(NAN_SERVICE_NAME)
+                        .setPublishType(PublishConfig.PUBLISH_TYPE_UNSOLICITED)
+                        .setServiceSpecificInfo(info)
+                        .build()
+                    session.publish(cfg, object : DiscoverySessionCallback() {
+                        override fun onPublishStarted(pub: PublishDiscoverySession) {
+                            nanPublishSession = pub
+                        }
+
+                        override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
+                            val msg = String(message, Charsets.UTF_8)
+                            if (msg == "SYNO_NAN_REQ") {
+                                val pub = nanPublishSession ?: return
+                                val (vis, _) = getVisibility(ctx)
+                                if (vis != ShareVisibility.EVERYONE_10MIN) {
+                                    runCatching { pub.sendMessage(peerHandle, 1, "SYNO_NAN_DENY".toByteArray()) }
+                                    return
+                                }
+                                if (Build.VERSION.SDK_INT >= 29) {
+                                    val cm = ctx.getSystemService(ConnectivityManager::class.java)
+                                    val spec = WifiAwareNetworkSpecifier.Builder(pub, peerHandle)
+                                        .setPort(DEFAULT_PORT)
+                                        .build()
+                                    val req = NetworkRequest.Builder()
+                                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                                        .setNetworkSpecifier(spec)
+                                        .build()
+                                    val cb = object : ConnectivityManager.NetworkCallback() {}
+                                    runCatching {
+                                        cm?.requestNetwork(req, cb)
+                                        mainHandler.postDelayed({ runCatching { cm?.unregisterNetworkCallback(cb) } }, 60_000L)
+                                    }
+                                }
+                                runCatching { pub.sendMessage(peerHandle, 1, "SYNO_NAN_OK".toByteArray()) }
+                            }
+                        }
+                    }, mainHandler)
+                }
+            }, mainHandler)
+        }
     }
 
     fun stop() {
         running.set(false)
+        runCatching { nanPublishSession?.close() }
+        runCatching { nanSubscribeSession?.close() }
+        runCatching { nanSession?.close() }
+        nanPublishSession = null
+        nanSubscribeSession = null
+        nanSession = null
         runCatching { tcpServer?.close() }
         runCatching { udpSocket?.close() }
         tcpServer = null
@@ -311,6 +416,56 @@ object SynoShareManager {
             put("port", DEFAULT_PORT)
         }.toString().toByteArray(Charsets.UTF_8)
 
+        val nanPeers = LinkedHashMap<String, SynoSharePeer>()
+        val nanDone = java.util.concurrent.CountDownLatch(1)
+        if (Build.VERSION.SDK_INT >= 26 && isWifiAwareAvailable(ctx)) {
+            ensureNanAttached(ctx)
+            val session = nanSession
+            if (session != null) {
+                runCatching {
+                    nanSubscribeSession?.close()
+                    nanSubscribeSession = null
+                    val cfg = SubscribeConfig.Builder()
+                        .setServiceName(NAN_SERVICE_NAME)
+                        .setSubscribeType(SubscribeConfig.SUBSCRIBE_TYPE_PASSIVE)
+                        .build()
+                    session.subscribe(cfg, object : DiscoverySessionCallback() {
+                        override fun onSubscribeStarted(sub: SubscribeDiscoverySession) {
+                            nanSubscribeSession = sub
+                        }
+
+                        override fun onServiceDiscovered(
+                            peerHandle: PeerHandle,
+                            serviceSpecificInfo: ByteArray,
+                            matchFilter: MutableList<ByteArray>,
+                        ) {
+                            val obj = runCatching { JSONObject(String(serviceSpecificInfo, Charsets.UTF_8)) }.getOrNull() ?: return
+                            val id = obj.optString("id")
+                            if (id.isBlank() || id == selfId) return
+                            val name = obj.optString("name").ifBlank { "附近设备" }
+                            synchronized(nanPeers) {
+                                nanPeers[id] = SynoSharePeer(
+                                    deviceId = id,
+                                    deviceName = name,
+                                    platform = "Android",
+                                    ip = "",
+                                    port = DEFAULT_PORT,
+                                    transport = "Wi-Fi Aware",
+                                    nanPeerHandle = peerHandle,
+                                )
+                            }
+                        }
+
+                        override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
+                            val msg = String(message, Charsets.UTF_8)
+                            if (msg == "SYNO_NAN_OK") nanSubAckFuture?.complete(true)
+                            else if (msg == "SYNO_NAN_DENY") nanSubAckFuture?.complete(false)
+                        }
+                    }, mainHandler)
+                }
+            }
+        }
+
         DatagramSocket().use { sock ->
             sock.broadcast = true
             val targets = LinkedHashSet<InetAddress>()
@@ -348,6 +503,10 @@ object SynoShareManager {
                 }
             }
         }
+        synchronized(nanPeers) {
+            nanPeers.forEach { (id, peer) -> peers[id] = peer }
+        }
+        nanDone.countDown()
         return peers.values.toList()
     }
 
@@ -364,41 +523,105 @@ object SynoShareManager {
         } ?: return false to "无法读取所选文件"
         val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
 
+        if (peer.nanPeerHandle != null && Build.VERSION.SDK_INT >= 29) {
+            val sub = nanSubscribeSession
+            if (sub != null) {
+                val cm = ctx.getSystemService(ConnectivityManager::class.java)
+                val ackFuture = CompletableFuture<Boolean>()
+                nanSubAckFuture = ackFuture
+                sub.sendMessage(peer.nanPeerHandle, 1, "SYNO_NAN_REQ".toByteArray())
+                val accepted = runCatching { ackFuture.get(4, TimeUnit.SECONDS) }.getOrDefault(false)
+                nanSubAckFuture = null
+                if (!accepted) return false to "对方当前未开启所有人可见"
+
+                val endpointFuture = CompletableFuture<Pair<Network, InetAddress>?>()
+                val spec = WifiAwareNetworkSpecifier.Builder(sub, peer.nanPeerHandle).build()
+                val req = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                    .setNetworkSpecifier(spec)
+                    .build()
+                var netRef: Network? = null
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        netRef = network
+                    }
+
+                    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                        val info = networkCapabilities.transportInfo as? WifiAwareNetworkInfo
+                        val addr = info?.peerIpv6Addr
+                        if (addr != null) endpointFuture.complete(network to addr)
+                    }
+
+                    override fun onUnavailable() {
+                        endpointFuture.complete(null)
+                    }
+                }
+                return try {
+                    cm?.requestNetwork(req, cb)
+                    val ep = runCatching { endpointFuture.get(8, TimeUnit.SECONDS) }.getOrNull()
+                        ?: return false to "Wi-Fi Aware 直连建链超时"
+                    Socket().use { sock ->
+                        sock.tcpNoDelay = true
+                        ep.first.bindSocket(sock)
+                        sock.connect(InetSocketAddress(ep.second, peer.port), 5000)
+                        sock.soTimeout = 45000
+                        performStreamSend(ctx, sock, uri, fileName, fileSize, sha256, buf)
+                    }
+                } catch (e: Exception) {
+                    false to (e.message ?: "Wi-Fi Aware 发送失败")
+                } finally {
+                    runCatching { cm?.unregisterNetworkCallback(cb) }
+                }
+            }
+        }
+
         return try {
             Socket().use { sock ->
                 sock.tcpNoDelay = true
                 sock.connect(InetSocketAddress(peer.ip, peer.port), 5000)
                 sock.soTimeout = 45000
-                val out = sock.getOutputStream()
-                val input = sock.getInputStream()
-                val offer = JSONObject().apply {
-                    put("senderId", deviceId(ctx))
-                    put("senderName", InterconnectClient.phoneDisplayName(ctx))
-                    put("senderPlatform", "Android")
-                    put("fileName", fileName)
-                    put("fileSize", fileSize)
-                    put("sha256", sha256)
-                }
-                writeFrameJson(out, offer)
-                val reply = JSONObject(readFrameString(input, 16384))
-                if (!reply.optBoolean("accepted", false)) {
-                    return false to reply.optString("reason", "对方未接受")
-                }
-                resolver.openInputStream(uri)?.use { fileIn ->
-                    while (true) {
-                        val n = fileIn.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                    }
-                } ?: return false to "文件读取中断"
-                out.flush()
-                val fin = JSONObject(readFrameString(input, 16384))
-                if (fin.optBoolean("saved", false)) true to "已发送 $fileName"
-                else false to fin.optString("message", "对方保存失败")
+                performStreamSend(ctx, sock, uri, fileName, fileSize, sha256, buf)
             }
         } catch (e: Exception) {
             false to (e.message ?: "发送失败")
         }
+    }
+
+    private fun performStreamSend(
+        ctx: Context,
+        sock: Socket,
+        uri: Uri,
+        fileName: String,
+        fileSize: Long,
+        sha256: String,
+        buf: ByteArray,
+    ): Pair<Boolean, String> {
+        val out = sock.getOutputStream()
+        val input = sock.getInputStream()
+        val offer = JSONObject().apply {
+            put("senderId", deviceId(ctx))
+            put("senderName", InterconnectClient.phoneDisplayName(ctx))
+            put("senderPlatform", "Android")
+            put("fileName", fileName)
+            put("fileSize", fileSize)
+            put("sha256", sha256)
+        }
+        writeFrameJson(out, offer)
+        val reply = JSONObject(readFrameString(input, 16384))
+        if (!reply.optBoolean("accepted", false)) {
+            return false to reply.optString("reason", "对方未接受")
+        }
+        ctx.contentResolver.openInputStream(uri)?.use { fileIn ->
+            while (true) {
+                val n = fileIn.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+        } ?: return false to "文件读取中断"
+        out.flush()
+        val fin = JSONObject(readFrameString(input, 16384))
+        return if (fin.optBoolean("saved", false)) true to "已发送 $fileName"
+        else false to fin.optString("message", "对方保存失败")
     }
 
     private fun readFrameString(input: InputStream, maxLen: Int): String {

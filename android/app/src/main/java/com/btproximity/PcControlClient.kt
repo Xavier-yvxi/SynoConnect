@@ -17,7 +17,8 @@ enum class RemoteCommand(val code: Byte, val wireName: String) {
     KEEP_ALIVE_15M(3, "keep_alive_15m"),
     UNLOCK_ONCE(4, "unlock_once"),
     LOW_BATTERY_PAUSE(5, "low_battery_pause"),
-    LOW_BATTERY_RESUME(6, "low_battery_resume");
+    LOW_BATTERY_RESUME(6, "low_battery_resume"),
+    REQUEST_WIFI_DIRECT(7, "request_wifi_direct");
 
     companion object {
         fun fromWireName(name: String?): RemoteCommand? {
@@ -29,6 +30,7 @@ enum class RemoteCommand(val code: Byte, val wireName: String) {
                 "unlock_once", "unlock", "unlockonce" -> UNLOCK_ONCE
                 "low_battery_pause" -> LOW_BATTERY_PAUSE
                 "low_battery_resume" -> LOW_BATTERY_RESUME
+                "request_wifi_direct" -> REQUEST_WIFI_DIRECT
                 else -> null
             }
         }

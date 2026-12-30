@@ -13,6 +13,10 @@ public sealed class ProximityWorker : BackgroundService
     int _latestState = (int)PresenceState.Unknown;
     int _latestRssiRaw = int.MinValue;
     volatile string _latestSource = "hybrid";
+    readonly object _directGate = new();
+    Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher? _serviceDirectPublisher;
+    string? _serviceDirectCode;
+    long _serviceDirectExpiresTickMs;
 
     public ProximityWorker(IOptionsMonitor<ServiceConfig> cfg) => _cfg = cfg;
 
@@ -32,6 +36,83 @@ public sealed class ProximityWorker : BackgroundService
         double.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
 
     bool IsKeepAliveActive() => Environment.TickCount64 < Volatile.Read(ref _keepAliveUntilTickMs);
+
+    (bool Ok, string Value) EnsureServiceWifiDirect()
+    {
+        lock (_directGate)
+        {
+            if (_serviceDirectPublisher is not null &&
+                _serviceDirectCode is not null &&
+                Environment.TickCount64 < _serviceDirectExpiresTickMs &&
+                _serviceDirectPublisher.Status == Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Started)
+            {
+                return (true, _serviceDirectCode);
+            }
+            StopServiceWifiDirectLocked();
+            try
+            {
+                var publisher = new Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher();
+                var ad = publisher.Advertisement;
+                ad.IsAutonomousGroupOwnerEnabled = true;
+                var settings = ad.LegacySettings;
+                settings.IsEnabled = true;
+                settings.Ssid = "DIRECT-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(1)) + "-Syno-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4));
+                settings.Passphrase = new Windows.Security.Credentials.PasswordCredential
+                    { Password = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)) };
+                using var started = new ManualResetEventSlim(false);
+                Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus? finalStatus = null;
+                Windows.Devices.WiFiDirect.WiFiDirectError? finalError = null;
+                void OnStatus(Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher p, Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatusChangedEventArgs e)
+                {
+                    if (e.Status is Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Started
+                        or Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Aborted
+                        or Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Stopped)
+                    {
+                        finalStatus = e.Status;
+                        finalError = e.Error;
+                        started.Set();
+                    }
+                }
+                publisher.StatusChanged += OnStatus;
+                try
+                {
+                    publisher.Start();
+                    started.Wait(TimeSpan.FromSeconds(5));
+                }
+                finally
+                {
+                    publisher.StatusChanged -= OnStatus;
+                }
+                if (finalStatus != Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Started)
+                {
+                    try { publisher.Stop(); } catch { }
+                    return (false, $"无法开启无线直连（{finalError?.ToString() ?? "超时"}）");
+                }
+                var code = $"SCW1:{settings.Ssid}:{settings.Passphrase.Password}";
+                _serviceDirectPublisher = publisher;
+                _serviceDirectCode = code;
+                _serviceDirectExpiresTickMs = Environment.TickCount64 + 30L * 60 * 1000;
+                FileLog.Write("远程指令: 已通过蓝牙协商开启 Wi-Fi Direct 临时通道（30分钟有效）");
+                return (true, code);
+            }
+            catch (Exception ex)
+            {
+                return (false, $"无法建立直连（{ex.HResult:X8}）");
+            }
+        }
+    }
+
+    void StopServiceWifiDirectLocked()
+    {
+        var prev = _serviceDirectPublisher;
+        _serviceDirectPublisher = null;
+        _serviceDirectCode = null;
+        _serviceDirectExpiresTickMs = 0;
+        if (prev is not null)
+        {
+            try { prev.Stop(); } catch { }
+        }
+    }
 
     int GetKeepAliveSeconds()
     {
@@ -292,6 +373,12 @@ public sealed class ProximityWorker : BackgroundService
                     Volatile.Write(ref _lowBatteryLockPaused, 0);
                     FileLog.Write("手机电量已恢复: 已自动恢复断联后锁屏");
                     return BuildSnapshot(ok: true, message: "电量已恢复，已开启断联锁屏");
+
+                case RemoteCommand.RequestWifiDirect:
+                {
+                    var (ok, val) = EnsureServiceWifiDirect();
+                    return BuildSnapshot(ok: ok, message: val);
+                }
 
                 default:
                     return BuildSnapshot(ok: false, message: $"未知指令: {(byte)cmd}");

@@ -58,6 +58,7 @@ object InterconnectClient {
     const val OP_CHECK_APP_UPDATE: Byte = 7
     const val OP_DOWNLOAD_APP_UPDATE: Byte = 8
     const val OP_MIRROR_STREAM: Byte = 9
+    const val OP_REQUEST_WIFI_DIRECT: Byte = 20
     const val OP_SEND_FILE_START: Byte = 10
     const val OP_SEND_FILE_CHUNK: Byte = 11
     const val OP_SEND_FILE_FINISH: Byte = 12
@@ -1286,6 +1287,21 @@ object InterconnectClient {
             put("fileName", fileName)
         }.toString()
         return execute(context, host, OP_CLIPBOARD_IMAGE, meta, imageBytes, timeoutMs = 15000)
+    }
+
+    fun requestWifiDirectCode(context: Context, host: String?): Pair<Boolean, String> {
+        val cleanHost = host?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanHost != null) {
+            val lanRes = execute(context, cleanHost, OP_REQUEST_WIFI_DIRECT, null, null, timeoutMs = 8000)
+            if (lanRes.ok && !lanRes.jsonMeta.isNullOrBlank()) {
+                val code = runCatching { JSONObject(lanRes.jsonMeta).optString("code", "") }.getOrNull().orEmpty()
+                if (DirectWifi.accepts(code)) return true to code
+            }
+        }
+        val bleSnap = PcControlClient.execute(context, cleanHost ?: "", RemoteCommand.REQUEST_WIFI_DIRECT)
+        val msg = bleSnap.message.orEmpty()
+        if (bleSnap.ok && DirectWifi.accepts(msg)) return true to msg
+        return false to (msg.ifBlank { "无法从电脑获取直连凭证，请确认已配对且电脑端运行中" })
     }
 
     fun buildUdpKeyInput(pcId: ByteArray): ByteArray =

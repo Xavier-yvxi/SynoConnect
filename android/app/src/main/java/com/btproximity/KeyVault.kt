@@ -1011,6 +1011,8 @@ object KeyVault {
         val manuallyNamed: Boolean = false,
         val generatedName: Boolean = false,
         val suggestedModel: String? = null,
+        val detectedModel: String? = null,
+        val rejectedSuggestedModel: String? = null,
     )
 
     private fun savePcProfilesLocked(ctx: Context, list: List<SavedPcProfile>) {
@@ -1026,6 +1028,8 @@ object KeyVault {
                     .put("manuallyNamed", p.manuallyNamed)
                     .put("generatedName", p.generatedName)
                     .put("suggestedModel", p.suggestedModel)
+                    .put("detectedModel", p.detectedModel)
+                    .put("rejectedSuggestedModel", p.rejectedSuggestedModel)
             )
         }
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("savedPcsJson", arr.toString()).apply()
@@ -1036,10 +1040,10 @@ object KeyVault {
         val existingIdx = list.indexOfFirst { it.pcIdB64 == pcIdB64 }
         if (existingIdx >= 0) {
             val prev = list.removeAt(existingIdx)
-            list.add(0, prev.copy(unboundByPc = false))
+            list.add(0, prev.copy(unboundByPc = false, detectedModel = computerModel ?: prev.detectedModel))
         } else {
             val name = computerModel ?: "电脑 ${list.size + 1}"
-            list.add(0, SavedPcProfile(pcIdB64.take(8), name, pcIdB64, null, generatedName = computerModel == null))
+            list.add(0, SavedPcProfile(pcIdB64.take(8), name, pcIdB64, null, generatedName = computerModel == null, detectedModel = computerModel))
         }
         savePcProfilesLocked(ctx, list)
     }
@@ -1051,15 +1055,48 @@ object KeyVault {
         val clean = model.trim()
         if (clean.length !in 1..80 || clean.any { it.isISOControl() } || !isBindingCurrent(ctx, binding)) return false
         val list = listSavedPcs(ctx).toMutableList()
-        val idx = list.indexOfFirst { it.pcIdB64 == binding.pcIdB64 && !it.unboundByPc && !it.manuallyNamed }
-        if (idx < 0 || list[idx].name == clean) return false
+        val idx = list.indexOfFirst { it.pcIdB64 == binding.pcIdB64 && !it.unboundByPc }
+        if (idx < 0) return false
         val current = list[idx]
-        val updated = if (current.generatedName)
-            current.copy(name = clean, generatedName = false, suggestedModel = null)
-        else
-            current.copy(suggestedModel = clean)
+        val updated = when {
+            current.name == clean -> current.copy(
+                generatedName = false,
+                suggestedModel = null,
+                detectedModel = clean,
+            )
+            current.generatedName -> current.copy(
+                name = clean,
+                generatedName = false,
+                suggestedModel = null,
+                detectedModel = clean,
+                rejectedSuggestedModel = null,
+            )
+            current.rejectedSuggestedModel == clean -> current.copy(
+                suggestedModel = null,
+                detectedModel = clean,
+            )
+            else -> current.copy(
+                suggestedModel = clean,
+                detectedModel = clean,
+            )
+        }
         if (updated == current) return false
         list[idx] = updated
+        savePcProfilesLocked(ctx, list)
+        return true
+    }
+
+    @Synchronized
+    fun rejectSuggestedModel(ctx: Context, pcIdB64: String): Boolean {
+        val list = listSavedPcs(ctx).toMutableList()
+        val idx = list.indexOfFirst { it.pcIdB64 == pcIdB64 }
+        if (idx < 0) return false
+        val current = list[idx]
+        val rejected = current.suggestedModel ?: current.detectedModel ?: return false
+        list[idx] = current.copy(
+            suggestedModel = null,
+            rejectedSuggestedModel = rejected,
+        )
         savePcProfilesLocked(ctx, list)
         return true
     }
@@ -1098,6 +1135,8 @@ object KeyVault {
                     manuallyNamed = o.optBoolean("manuallyNamed", false),
                     generatedName = o.optBoolean("generatedName", false),
                     suggestedModel = o.optString("suggestedModel", "").takeIf { it.isNotBlank() },
+                    detectedModel = o.optString("detectedModel", "").takeIf { it.isNotBlank() },
+                    rejectedSuggestedModel = o.optString("rejectedSuggestedModel", "").takeIf { it.isNotBlank() },
                 )
             }
         } catch (_: Exception) {
@@ -1125,7 +1164,15 @@ object KeyVault {
         val list = listSavedPcs(ctx).toMutableList()
         val idx = list.indexOfFirst { it.pcIdB64 == pcIdB64 }
         if (idx < 0) return false
-        list[idx] = list[idx].copy(name = clean, manuallyNamed = true, generatedName = false, suggestedModel = null)
+        val cur = list[idx]
+        val usedSuggested = cur.suggestedModel == clean || cur.detectedModel == clean
+        list[idx] = cur.copy(
+            name = clean,
+            manuallyNamed = true,
+            generatedName = false,
+            suggestedModel = if (usedSuggested) null else cur.suggestedModel,
+            rejectedSuggestedModel = if (usedSuggested) null else cur.rejectedSuggestedModel,
+        )
         savePcProfilesLocked(ctx, list)
         return true
     }

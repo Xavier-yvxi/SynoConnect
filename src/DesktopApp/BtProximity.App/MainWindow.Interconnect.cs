@@ -1063,6 +1063,21 @@ public sealed partial class MainWindow : Window
                 }
                 return new InterconnectResponse(InterconnectStatus.Ok, null, null);
             }
+            case InterconnectOp.RequestWifiDirect:
+            {
+                var (ok, val) = EnsureDirectStartedAsync().GetAwaiter().GetResult();
+                if (!ok)
+                {
+                    return new InterconnectResponse(
+                        InterconnectStatus.Rejected,
+                        JsonSerializer.Serialize(new { error = val }),
+                        null);
+                }
+                return new InterconnectResponse(
+                    InterconnectStatus.Ok,
+                    JsonSerializer.Serialize(new { code = val, expiresInSec = 1800 }),
+                    null);
+            }
             default:
                 return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
         }

@@ -29,6 +29,7 @@ public enum InterconnectOp : byte
     RemoteInput = 17,
     AckPcFileSaved = 18,
     PhoneUnbound = 19,
+    RequestWifiDirect = 20,
 }
 
 public enum InterconnectStatus : byte

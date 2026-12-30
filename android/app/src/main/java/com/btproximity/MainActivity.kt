@@ -151,6 +151,7 @@ data class HomeUiState(
     val clipboardStatusText: String? = null,
     val clipboardPreview: String? = null,
     val ringing: Boolean = false,
+    val activeSuggestedPc: KeyVault.SavedPcProfile? = null,
 )
 
 @Immutable
@@ -1293,6 +1294,12 @@ class MainActivity : ComponentActivity() {
                             refreshState(includeKeystore = false)
                         }
                     },
+                    onRejectSuggestedModel = { profile ->
+                        if (KeyVault.rejectSuggestedModel(this, profile.pcIdB64)) {
+                            toast("已保留「${profile.name}」")
+                            refreshState(includeKeystore = false)
+                        }
+                    },
                     onUnbindPcProfile = { profile ->
                         bgRefreshExecutor.execute {
                             val pcNotified = KeyVault.captureUnbindSnapshot(applicationContext, profile)?.let { InterconnectClient.notifyPcBeforeUnbinding(applicationContext, it) } ?: false
@@ -1666,6 +1673,9 @@ class MainActivity : ComponentActivity() {
                             clipboardStatusText = clipStatus,
                             clipboardPreview = clipPreview,
                             ringing = ProximityService.isRinging,
+                            activeSuggestedPc = savedPcs.firstOrNull {
+                                it.pcIdB64 == activePcIdB64 && !it.unboundByPc && !it.suggestedModel.isNullOrBlank()
+                            },
                         )
                     }
                     uiStore.interconnect.updateIfChanged { cur ->
@@ -2058,6 +2068,7 @@ private fun BtProximityApp(
     onSavePcProfile: (String) -> Unit,
     onSwitchPcProfile: (KeyVault.SavedPcProfile) -> Unit,
     onRenamePcProfile: (KeyVault.SavedPcProfile, String) -> Unit,
+    onRejectSuggestedModel: (KeyVault.SavedPcProfile) -> Unit,
     onUnbindPcProfile: (KeyVault.SavedPcProfile) -> Unit,
     onShowOnboarding: () -> Unit,
     onDismissOnboarding: () -> Unit,
@@ -2247,6 +2258,8 @@ private fun BtProximityApp(
                             onRemoteCommand = onRemoteCommand,
                             onSyncClipboard = onSyncClipboard,
                             onSavePcIp = onSavePcIp,
+                            onRenamePcProfile = onRenamePcProfile,
+                            onRejectSuggestedModel = onRejectSuggestedModel,
                             onGoPair = { selectTab(AppTab.Pair) },
                             onGoSettings = { selectTab(AppTab.Settings) },
                         )
@@ -2261,6 +2274,7 @@ private fun BtProximityApp(
                             onSendTestNotification = onSendTestNotification,
                             onRebindNotifListener = onRebindNotifListener,
                             onToggleMirror = onToggleMirror,
+                            onScanDirectQr = onScanQr,
                         )
                         AppTab.Pair -> PairScreen(
                             stateHolder = store.pair,
@@ -2273,6 +2287,7 @@ private fun BtProximityApp(
                             onSavePcProfile = onSavePcProfile,
                             onSwitchPcProfile = onSwitchPcProfile,
                             onRenamePcProfile = onRenamePcProfile,
+                            onRejectSuggestedModel = onRejectSuggestedModel,
                             onUnbindPcProfile = onUnbindPcProfile,
                         )
                         AppTab.Settings -> SettingsScreen(
@@ -2880,6 +2895,8 @@ private fun HomeScreen(
     onRemoteCommand: (RemoteCommand) -> Unit,
     onSyncClipboard: (Boolean) -> Unit,
     onSavePcIp: (String) -> Unit,
+    onRenamePcProfile: (KeyVault.SavedPcProfile, String) -> Unit,
+    onRejectSuggestedModel: (KeyVault.SavedPcProfile) -> Unit,
     onGoPair: () -> Unit,
     onGoSettings: () -> Unit,
 ) {
@@ -2954,6 +2971,34 @@ private fun HomeScreen(
         state.serviceRunning && !state.btOn -> "请打开系统蓝牙，广播将自动恢复"
         state.serviceRunning -> "正在初始化 BLE GATT 服务…"
         else -> "点击下方按钮开始广播"
+    }
+
+    state.activeSuggestedPc?.let { suggestedPc ->
+        val recModel = suggestedPc.suggestedModel
+        if (!recModel.isNullOrBlank()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "检测到电脑型号：$recModel，是否替换当前名称「${suggestedPc.name}」？",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = { onRenamePcProfile(suggestedPc, recModel) }) {
+                            Text("使用推荐型号")
+                        }
+                        TextButton(onClick = { onRejectSuggestedModel(suggestedPc) }) {
+                            Text("保留名称")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Card(
@@ -3398,6 +3443,7 @@ private fun InterconnectScreen(
     onSendTestNotification: () -> Unit,
     onRebindNotifListener: () -> Unit,
     onToggleMirror: () -> Unit,
+    onScanDirectQr: () -> Unit,
 ) {
     val state = stateHolder.value
     var urlDraft by remember { mutableStateOf("") }
@@ -3628,6 +3674,74 @@ private fun InterconnectScreen(
             }
         }
     }
+
+    if (android.os.Build.VERSION.SDK_INT >= 29 && state.savedPcs.isNotEmpty()) {
+        val ctx = LocalContext.current
+        val scope = rememberCoroutineScope()
+        var directConnecting by remember { mutableStateOf(false) }
+        var directError by remember { mutableStateOf<String?>(null) }
+        SectionTitle("Wi-Fi Direct 无线直连（无共同局域网备用）")
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "已配对设备支持通过局域网或蓝牙自动协商临时直连（免扫码），仅在没有共同 Wi-Fi 时备用。可能暂时断开原 Wi-Fi，30 分钟后自动结束。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (DirectWifi.status.value.isNotBlank()) {
+                    Text(DirectWifi.status.value, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                }
+                if (!directError.isNullOrBlank()) {
+                    Text(directError!!, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                }
+                Button(
+                    onClick = {
+                        if (DirectWifi.active.value) {
+                            DirectWifi.stop()
+                            directError = null
+                        } else {
+                            directConnecting = true
+                            directError = null
+                            scope.launch(Dispatchers.IO) {
+                                val (ok, res) = InterconnectClient.requestWifiDirectCode(ctx, state.lastPcIp)
+                                withContext(Dispatchers.Main) {
+                                    directConnecting = false
+                                    if (ok) {
+                                        DirectWifi.start(ctx, res)
+                                    } else {
+                                        directError = res
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    enabled = !directConnecting,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text(
+                        when {
+                            directConnecting -> "正在向电脑申请直连…"
+                            DirectWifi.active.value -> "断开无线直连"
+                            else -> "一键无线直连（免扫码）"
+                        }
+                    )
+                }
+                if (!DirectWifi.active.value) {
+                    TextButton(
+                        onClick = onScanDirectQr,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("扫码连接直连码（备用）")
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -3642,6 +3756,7 @@ private fun PairScreen(
     onSavePcProfile: (String) -> Unit,
     onSwitchPcProfile: (KeyVault.SavedPcProfile) -> Unit,
     onRenamePcProfile: (KeyVault.SavedPcProfile, String) -> Unit,
+    onRejectSuggestedModel: (KeyVault.SavedPcProfile) -> Unit,
     onUnbindPcProfile: (KeyVault.SavedPcProfile) -> Unit,
 ) {
     val state = stateHolder.value
@@ -3653,17 +3768,29 @@ private fun PairScreen(
     var unbindTarget by remember { mutableStateOf<KeyVault.SavedPcProfile?>(null) }
 
     renameTarget?.let { target ->
+        val recModel = target.suggestedModel ?: target.detectedModel
         AlertDialog(
             onDismissRequest = { renameTarget = null },
             title = { Text("重命名电脑") },
             text = {
-                OutlinedTextField(
-                    value = renameDraft,
-                    onValueChange = { renameDraft = it },
-                    singleLine = true,
-                    label = { Text("电脑名称") },
-                    placeholder = { Text("例如：家里电脑 / 公司电脑") },
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it },
+                        singleLine = true,
+                        label = { Text("电脑名称") },
+                        placeholder = { Text("例如：家里电脑 / 公司电脑") },
+                    )
+                    if (!recModel.isNullOrBlank() && recModel != renameDraft.trim()) {
+                        FilledTonalButton(
+                            onClick = { renameDraft = recModel },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("填入推荐型号：$recModel")
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
@@ -3751,13 +3878,6 @@ private fun PairScreen(
                 Text(if (state.paired) "扫码绑定新电脑（保留已有电脑）" else "扫码配对电脑", fontWeight = FontWeight.Medium)
             }
             if (state.paired) {
-                if (android.os.Build.VERSION.SDK_INT >= 29) {
-                    Text("Wi-Fi Direct · 在电脑「设备互联」开启直连后扫码。可能暂时断开原 Wi-Fi，30 分钟后自动结束。")
-                    if (DirectWifi.status.value.isNotBlank()) Text(DirectWifi.status.value)
-                    OutlinedButton(onClick = { if (DirectWifi.active.value) DirectWifi.stop() else onScanQr() }) {
-                        Text(if (DirectWifi.active.value) "断开无线直连" else "扫描电脑直连码")
-                    }
-                }
                 TextButton(onClick = onRequestUnpair) {
                     Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                     Spacer(Modifier.width(6.dp))
@@ -3870,7 +3990,7 @@ private fun PairScreen(
                                 Text("检测到电脑型号：$suggestedModel。是否替换「${pc.name}」？")
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = { onRenamePcProfile(pc, suggestedModel) }) { Text("使用型号") }
-                                    TextButton(onClick = { onRenamePcProfile(pc, pc.name) }) { Text("保留名称") }
+                                    TextButton(onClick = { onRejectSuggestedModel(pc) }) { Text("保留名称") }
                                 }
                             }
                             Row(
@@ -4744,7 +4864,12 @@ private fun SynoShareSection() {
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(peer.deviceName, fontWeight = FontWeight.Medium)
-                        Text("${peer.platform} · ${peer.ip}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val detail = listOfNotNull(
+                            peer.platform.takeIf { it.isNotBlank() },
+                            peer.transport.takeIf { it.isNotBlank() },
+                            peer.ip.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ")
+                        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     FilledTonalButton(onClick = {
                         if (peer.deviceId == "self-pc") {
