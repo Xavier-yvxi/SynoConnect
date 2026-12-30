@@ -1,6 +1,6 @@
 # SynoConnect v0.7.02 / Android v3.39
 
-Windows 内部构建 12（MSI 0.7.212），Android Build 68。正式发布标签为 `v0.7.02.12`，应用内显示版本仍为 v0.7.02 和 v3.39。
+Windows 内部构建 12（MSI 0.7.212），Android Build 69。正式发布标签为 `v0.7.02.12`，应用内显示版本仍为 v0.7.02 和 v3.39。
 
 ## 触摸板与投屏
 
@@ -27,6 +27,6 @@ Windows 内部构建 12（MSI 0.7.212），Android Build 68。正式发布标签
 ## 升级与下载
 
 - **Windows**：覆盖安装与旧版相同语言的 MSI。Beta 10 的内部版本为 0.7.210，本版为 0.7.212。安装器保留已有配对。发布后，也可通过正式更新渠道获取。
-- **Android**：可检查正式更新，或覆盖安装同签名的 APK。两份 MSI 均内置 Build 68，已配对电脑也可提供配套 APK。
+- **Android**：可检查正式更新，或覆盖安装同签名的 APK。两份 MSI 均内置 Build 69，已配对电脑也可提供配套 APK。
 - 发布附件包括 `SynoConnect-0.7.02.12-zh-CN.msi`、`SynoConnect-0.7.02.12-en-US.msi`、`SynoConnect-3.39.apk`、`android-update.json` 和 `SHA256SUMS.txt`。
 - APK 为正式签名版。Windows MSI 未签名。安装前可用随附的 SHA-256 校验文件核对下载内容。
