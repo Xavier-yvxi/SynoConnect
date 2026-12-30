@@ -1051,8 +1051,7 @@ object KeyVault {
         val clean = model.trim()
         if (clean.length !in 1..80 || clean.any { it.isISOControl() } || !isBindingCurrent(ctx, binding)) return false
         val list = listSavedPcs(ctx).toMutableList()
-        val idx = list.indexOfFirst { it.pcIdB64 == binding.pcIdB64 && !it.unboundByPc &&
-            !it.manuallyNamed && isDefaultPcName(it.name) }
+        val idx = list.indexOfFirst { it.pcIdB64 == binding.pcIdB64 && !it.unboundByPc && !it.manuallyNamed }
         if (idx < 0 || list[idx].name == clean) return false
         val current = list[idx]
         val updated = if (current.generatedName)
