@@ -33,6 +33,8 @@ public sealed partial class TrayFlyoutWindow : Window
     readonly Action _onOpenReceivedDir;
     readonly Func<IReadOnlyList<string>> _getClipboardHistory;
     readonly Action<string> _onCopyClipboardItem;
+    readonly Func<string>? _getShareVisibilityText;
+    readonly Func<string>? _onCycleShareVisibility;
     long _shownAtTick;
     long _autoHiddenAtTick;
     bool _wasClipBeforeAutoHide;
@@ -46,7 +48,9 @@ public sealed partial class TrayFlyoutWindow : Window
         Action onSyncClipboard,
         Action onOpenReceivedDir,
         Func<IReadOnlyList<string>> getClipboardHistory,
-        Action<string> onCopyClipboardItem)
+        Action<string> onCopyClipboardItem,
+        Func<string>? getShareVisibilityText = null,
+        Func<string>? onCycleShareVisibility = null)
     {
         _onOpenMain = onOpenMain;
         _onMirror = onMirror;
@@ -57,6 +61,8 @@ public sealed partial class TrayFlyoutWindow : Window
         _onOpenReceivedDir = onOpenReceivedDir;
         _getClipboardHistory = getClipboardHistory;
         _onCopyClipboardItem = onCopyClipboardItem;
+        _getShareVisibilityText = getShareVisibilityText;
+        _onCycleShareVisibility = onCycleShareVisibility;
 
         InitializeComponent();
 
@@ -66,7 +72,7 @@ public sealed partial class TrayFlyoutWindow : Window
         var winId = Win32Interop.GetWindowIdFromWindow(_hwnd);
         _appWindow = AppWindow.GetFromWindowId(winId);
         _width = (int)Math.Round(340 * _scale);
-        _height = (int)Math.Round(390 * _scale);
+        _height = (int)Math.Round(438 * _scale);
         _appWindow.Resize(new SizeInt32(_width, _height));
 
         if (_appWindow.Presenter is OverlappedPresenter presenter)
@@ -96,6 +102,20 @@ public sealed partial class TrayFlyoutWindow : Window
                 }
             }
         };
+    }
+
+    public void UpdateShareVisibility(string text)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            TxtFlyoutShareVis.Text = text;
+        });
+    }
+
+    void BtnFlyoutShareVis_Click(object sender, RoutedEventArgs e)
+    {
+        if (_onCycleShareVisibility is not null)
+            TxtFlyoutShareVis.Text = _onCycleShareVisibility();
     }
 
     public void ApplyLanguage()

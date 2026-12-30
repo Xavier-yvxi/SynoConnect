@@ -36,6 +36,8 @@ public sealed class BleLinkMonitor : IDisposable
     public long? LastLatencyMs { get; private set; }
     public string? LastAuthText { get; private set; }
 
+    public long? AuthenticatedRssiSampleTick { get; private set; }
+
     public int? LastRssi
     {
         get
@@ -112,7 +114,7 @@ public sealed class BleLinkMonitor : IDisposable
             scanTimeoutSec = Math.Min(scanTimeoutSec, 2.5);
         }
         var scanTimeout = TimeSpan.FromSeconds(scanTimeoutSec);
-        TimeSpan? rssiMaxAge = filter is not null ? TimeSpan.FromSeconds(Math.Clamp(pollSeconds, 2.0, 10.0)) : TimeSpan.FromSeconds(10);
+        TimeSpan? rssiMaxAge = filter is not null || cfg.PreDisconnectLockEnabled ? TimeSpan.FromSeconds(Math.Clamp(pollSeconds, 2.0, 10.0)) : TimeSpan.FromSeconds(10);
 
         try
         {
@@ -128,6 +130,7 @@ public sealed class BleLinkMonitor : IDisposable
             _nextPollTick = Environment.TickCount64 + (long)(pollSeconds * 1000.0);
             Volatile.Write(ref _rssiExpires, Environment.TickCount64 + 10000);
             Volatile.Write(ref _lastRssiRaw, res.Rssi ?? int.MinValue);
+            AuthenticatedRssiSampleTick = res.Authenticated && res.Rssi.HasValue ? _session.LastRssiSampleTick : null;
             Rejected = !res.Authenticated && (res.Verify != null || res.ProtocolRejected);
             if (!res.Authenticated)
             {
@@ -383,6 +386,7 @@ public sealed class BleLinkMonitor : IDisposable
     public void ResetState()
     {
         _lastStatus = LinkStatus.Unavailable;
+        AuthenticatedRssiSampleTick = null;
         Rejected = false;
         Volatile.Write(ref _lastRssiRaw, int.MinValue);
         LastLatencyMs = null;

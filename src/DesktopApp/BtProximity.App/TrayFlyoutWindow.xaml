@@ -91,6 +91,22 @@
                 </Grid>
             </Border>
 
+            <!-- 状态栏快捷开关：Syno互传可见性 -->
+            <Button x:Name="BtnFlyoutShareVis" HorizontalAlignment="Stretch" CornerRadius="12" Padding="12,8"
+                    Background="#1EFFFFFF" BorderBrush="#26FFFFFF" BorderThickness="1"
+                    HorizontalContentAlignment="Stretch" Click="BtnFlyoutShareVis_Click">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon Glyph="&#xE701;" FontSize="14" Foreground="#56C8FF" VerticalAlignment="Center" />
+                    <TextBlock Text="互传可见性" local:AppLoc.En="Share Visibility" FontSize="12.5" Foreground="White" VerticalAlignment="Center" Grid.Column="1" />
+                    <TextBlock x:Name="TxtFlyoutShareVis" Text="仅自己" FontSize="12" FontWeight="SemiBold" Foreground="#7FD4FF" VerticalAlignment="Center" Grid.Column="2" />
+                </Grid>
+            </Button>
+
             <!-- 3x2 圆形快捷工具网格 -->
             <Grid RowSpacing="14" ColumnSpacing="8">
                 <Grid.RowDefinitions>

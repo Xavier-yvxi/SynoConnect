@@ -33,6 +33,7 @@ public sealed class BleChallengeSession : IDisposable
     int _protocolErrors;
     int? _lastRssi;
     long? _lastRssiTickMs;
+    public long? LastRssiSampleTick => _lastRssiTickMs;
     long _lastIpSyncTickMs;
     string? _lastSyncedPcIp;
     byte? _lastSyncedPcState;

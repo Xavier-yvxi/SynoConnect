@@ -118,6 +118,17 @@
         </service>
 
         <service
+            android:name=".ShareVisibilityTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_menu_send"
+            android:label="互传可见性"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
             android:name=".SynoNotificationService"
             android:exported="true"
             android:label="SynoConnect 通知镜像"

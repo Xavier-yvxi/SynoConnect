@@ -96,6 +96,11 @@ object InterconnectClient {
     private val rng = SecureRandom()
     private val udpLock = Any()
     private var udpSocket: java.net.DatagramSocket? = null
+    private var cachedUdpEpoch: Long = -1L
+    private var cachedUdpPcId: ByteArray? = null
+    private var cachedUdpKey: ByteArray? = null
+    private var cachedUdpHost: String? = null
+    private var cachedUdpAddr: java.net.InetAddress? = null
 
     fun buildServerChallengeMacInput(pcId: ByteArray, challenge: ByteArray): ByteArray =
         ByteArray(SERVER_LABEL.size + pcId.size + challenge.size).apply {
@@ -150,6 +155,8 @@ object InterconnectClient {
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
         binding: KeyVault.BindingSnapshot? = null,
         retryDiscovery: Boolean = true,
+        allowDirectFallback: Boolean = true,
+        shouldSend: () -> Boolean = { true },
     ): InterconnectResult {
         val snap = binding ?: KeyVault.captureBindingSnapshot(context, host)
             ?: return InterconnectResult(ok = false, message = "尚未配对")
@@ -160,11 +167,11 @@ object InterconnectClient {
         val initialHost = host.trim().ifEmpty { snap.host }.ifEmpty {
             KeyVault.discoverPcIpThrottledForBinding(context, snap).orEmpty()
         }
-        val first = executeOnce(context, initialHost, op, jsonMeta, binaryPayload, port, timeoutMs, snap)
+        val first = executeOnce(context, initialHost, op, jsonMeta, binaryPayload, port, timeoutMs, snap, shouldSend)
         if (!KeyVault.isBindingCurrent(context, snap)) {
             return InterconnectResult(ok = false, message = "配对状态已变更")
         }
-        if (!first.ok && directHost != null && initialHost == directHost) {
+        if (allowDirectFallback && !first.ok && directHost != null && initialHost == directHost) {
             val lanHost = KeyVault.resolveLanPcIp(context)
             if (!lanHost.isNullOrBlank() && lanHost != initialHost) {
                 val lanResult = executeOnce(context, lanHost, op, jsonMeta, binaryPayload, port, timeoutMs, snap)
@@ -198,6 +205,7 @@ object InterconnectClient {
         port: Int = DEFAULT_PORT,
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
         binding: KeyVault.BindingSnapshot? = null,
+        shouldSend: () -> Boolean = { true },
     ): InterconnectResult {
         val trimmed = host.trim()
         if (trimmed.isEmpty()) return InterconnectResult(ok = false, message = "未发现电脑 IP")
@@ -257,6 +265,7 @@ object InterconnectClient {
                 reqBuf.putInt(cipherAndTag.size)
                 reqBuf.put(cipherAndTag)
                 reqBuf.put(reqMac)
+                if (!shouldSend()) return InterconnectResult(ok = false, message = "输入已过期")
                 output.write(reqBuf.array())
                 output.flush()
 
@@ -526,7 +535,7 @@ object InterconnectClient {
         return execute(context, host, OP_OPEN_URL, meta, null, timeoutMs = 3500)
     }
 
-    private fun phoneDisplayName(context: Context): String = try {
+    internal fun phoneDisplayName(context: Context): String = try {
             val market = android.provider.Settings.Global.getString(context.contentResolver, "market_name")?.trim()
             val custom = android.provider.Settings.Global.getString(context.contentResolver, "device_name")?.trim()
             val model = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
@@ -1261,7 +1270,15 @@ object InterconnectClient {
             put("wifiAwareSupported", caps.wifiAwareSupported)
             put("bluetoothVersion", caps.bluetoothLabel)
         }.toString()
-        return execute(context, host, OP_DEVICE_STATUS, meta, null, timeoutMs = 4000)
+        val binding = KeyVault.captureBindingSnapshot(context, host)
+            ?: return InterconnectResult(ok = false, message = "尚未配对")
+        val result = execute(context, host, OP_DEVICE_STATUS, meta, null, timeoutMs = 4000, binding = binding)
+        if (result.ok) {
+            val model = result.jsonMeta?.let { runCatching { JSONObject(it).optString("computerModel", "") }.getOrNull() }
+            if (!model.isNullOrBlank() && KeyVault.updateDefaultPcName(context, binding, model))
+                ProximityService.notifyPairedPcNameChanged()
+        }
+        return result
     }
 
     fun sendClipboardImage(context: Context, host: String, fileName: String, imageBytes: ByteArray): InterconnectResult {
@@ -1338,10 +1355,23 @@ object InterconnectClient {
         if (cleanHost.isEmpty()) return false
         val snap = KeyVault.captureBindingSnapshot(context, cleanHost) ?: return false
         if (!KeyVault.isBindingCurrent(context, snap)) return false
-        val udpKey = KeyVault.deriveUdpTouchpadKey(context, snap) ?: return false
+        val udpKey: ByteArray
+        val addr: java.net.InetAddress
+        synchronized(udpLock) {
+            if (cachedUdpKey == null || cachedUdpEpoch != snap.epoch || cachedUdpPcId?.contentEquals(snap.pcId) != true) {
+                cachedUdpKey = KeyVault.deriveUdpTouchpadKey(context, snap) ?: return false
+                cachedUdpPcId = snap.pcId
+                cachedUdpEpoch = snap.epoch
+            }
+            udpKey = cachedUdpKey!!
+            if (cachedUdpAddr == null || cachedUdpHost != cleanHost) {
+                cachedUdpAddr = runCatching { java.net.InetAddress.getByName(cleanHost) }.getOrNull() ?: return false
+                cachedUdpHost = cleanHost
+            }
+            addr = cachedUdpAddr!!
+        }
         return try {
             val packetBytes = buildUdpRemoteMovePacketWithDerivedKey(snap.pcId, udpKey, sessionId, seq, dx, dy)
-            val addr = java.net.InetAddress.getByName(cleanHost)
             val pkt = java.net.DatagramPacket(packetBytes, packetBytes.size, addr, port)
             synchronized(udpLock) {
                 val sock = udpSocket?.takeIf { !it.isClosed } ?: java.net.DatagramSocket().also { udpSocket = it }
@@ -1363,6 +1393,7 @@ object InterconnectClient {
         delta: Int = 0,
         button: String? = null,
         action: String? = null,
+        shouldSend: () -> Boolean = { true },
     ): InterconnectResult {
         val meta = JSONObject().apply {
             put("kind", kind)
@@ -1372,7 +1403,8 @@ object InterconnectClient {
             if (!button.isNullOrBlank()) put("button", button)
             if (!action.isNullOrBlank()) put("action", action)
         }.toString()
-        return execute(context, host, OP_REMOTE_INPUT, meta, null, timeoutMs = 800, retryDiscovery = false)
+        return execute(context, host, OP_REMOTE_INPUT, meta, null, timeoutMs = 800,
+            retryDiscovery = false, allowDirectFallback = kind != "scroll", shouldSend = shouldSend)
     }
 
     /** 发送局域网 Wake-on-LAN Magic Packet (UDP 端口 9)。 */

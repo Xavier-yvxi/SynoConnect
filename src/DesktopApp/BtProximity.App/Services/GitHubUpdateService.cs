@@ -23,9 +23,9 @@ public sealed record GitHubUpdateInfo(
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.7.02.5";
-    public const string DisplayVersion = "0.7.02 Beta 5";
-    public const bool IsCurrentPreRelease = true;
+    public const string CurrentVersion = "0.7.02.12";
+    public const string DisplayVersion = "0.7.02";
+    public const bool IsCurrentPreRelease = false;
     const string GitHubReleasesApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases?per_page=100";
     const string GiteeReleasesApi = "https://gitee.com/api/v5/repos/yzsnp/SynoConnect/releases?page=1&per_page=100&direction=desc";
     const string GitHubDownloadPrefix = "https://github.com/Xavier-yvxi/SynoConnect/releases/download/";

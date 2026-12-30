@@ -113,6 +113,22 @@ public sealed class ProximityWorker : BackgroundService
         PresenceState latestMachineState = PresenceState.Unknown;
         bool suppressAutoUnlockAfterRemoteLock = false;
         long remoteLockEpoch = 0;
+        long lastLockReceiptUtcMs = 0;
+        var lockReceipts = new Queue<long>();
+        long lastConsoleLocks = SessionAwareLifetime.ConsoleLocks;
+        string? lastLockReceiptReason = null;
+        int consecutiveWeakRssi = 0;
+        long? lastWeakSampleTick = null;
+        long nextEarlyLockAttempt = 0;
+        ConsoleSessionState? prevConsoleState = null;
+
+        void RecordLockReceipt(string reason)
+        {
+            lastLockReceiptReason = reason;
+            lastLockReceiptUtcMs = Math.Max(lastLockReceiptUtcMs + 1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            lockReceipts.Enqueue(lastLockReceiptUtcMs);
+            while (lockReceipts.Count > 16) lockReceipts.Dequeue();
+        }
 
         bool IsAutoUnlockSuppressed()
         {
@@ -301,7 +317,13 @@ public sealed class ProximityWorker : BackgroundService
                 keepAliveActive = IsKeepAliveActive();
                 SyncIpcStateLocked(ch.To, latestRealLink, keepAliveActive);
             }
-            if (ch.To == PresenceState.Present) wasConfirmedPresent = true;
+            if (ch.To == PresenceState.Present)
+            {
+                wasConfirmedPresent = true;
+                lastWeakSampleTick = null;
+                nextEarlyLockAttempt = 0;
+                consecutiveWeakRssi = 0;
+            }
             if (ch.To == PresenceState.Away && wasConfirmedPresent)
             {
                 wasConfirmedPresent = false;
@@ -313,8 +335,11 @@ public sealed class ProximityWorker : BackgroundService
                 {
                     var curCfg = _cfg.CurrentValue;
                     var (lockedOk, _) = TryLock(curCfg, manual: false);
-                    if (lockedOk && curCfg.PauseMediaOnAwayLock)
-                        TryControlSessionMedia(pause: true);
+                    if (lockedOk)
+                    {
+                        if (curCfg.PauseMediaOnAwayLock)
+                            TryControlSessionMedia(pause: true);
+                    }
                 }
             }
             else if (ch is { From: PresenceState.Away, To: PresenceState.Present })
@@ -386,6 +411,9 @@ public sealed class ProximityWorker : BackgroundService
                             _latestSource = activeSource;
                             latestRealLink = LinkStatus.Unavailable;
                             wasConfirmedPresent = false;
+                            consecutiveWeakRssi = 0;
+                            lastWeakSampleTick = Environment.TickCount64;
+                            nextEarlyLockAttempt = 0;
                             ipc.ResetUnlockObservation();
                             ipc.UpdateState(PresenceState.Unknown);
                         }
@@ -403,6 +431,22 @@ public sealed class ProximityWorker : BackgroundService
 
                     var now = DateTimeOffset.UtcNow;
                     var consoleState = SessionState.QueryConsole();
+                    var consoleLocks = SessionAwareLifetime.ConsoleLocks;
+                    if (SessionAwareLifetime.TracksSessionEvents)
+                    {
+                        for (long i = Math.Max(lastConsoleLocks, consoleLocks - 16); i < consoleLocks; i++)
+                            RecordLockReceipt("电脑已锁屏");
+                        lastConsoleLocks = consoleLocks;
+                    }
+                    else if (consoleState == ConsoleSessionState.Locked && prevConsoleState == ConsoleSessionState.Unlocked)
+                        RecordLockReceipt("电脑已锁屏");
+                    if (consoleState == ConsoleSessionState.Unlocked && prevConsoleState == ConsoleSessionState.Locked)
+                    {
+                        consecutiveWeakRssi = 0;
+                        lastWeakSampleTick = Environment.TickCount64;
+                        nextEarlyLockAttempt = 0;
+                    }
+                    if (consoleState != ConsoleSessionState.Unknown) prevConsoleState = consoleState;
                     bool? pcLocked = consoleState switch
                     {
                         ConsoleSessionState.Locked => true,
@@ -578,6 +622,40 @@ public sealed class ProximityWorker : BackgroundService
                     var effectiveLink = keepAliveActive ? LinkStatus.Connected : ReturnRecovery.ForUnlock(st, rejected);
                     machine.OnLinkStatus(tickNow, effectiveLink);
                     machine.Tick(tickNow);
+                    var sampleTick = bleMonitor.AuthenticatedRssiSampleTick;
+                    var nowTick = Environment.TickCount64;
+                    bool eligible = c.PreDisconnectLockEnabled && c.LockEnabled && !c.DryRun &&
+                        !keepAliveActive && Volatile.Read(ref _lowBatteryLockPaused) == 0 &&
+                        machine.State == PresenceState.Present && consoleState == ConsoleSessionState.Unlocked &&
+                        rssi.HasValue && sampleTick.HasValue && nowTick - sampleTick.Value < 10_000;
+                    if (!eligible)
+                    {
+                        consecutiveWeakRssi = 0;
+                        lastWeakSampleTick = nowTick;
+                    }
+                    if (eligible && nowTick >= nextEarlyLockAttempt &&
+                        sampleTick.GetValueOrDefault() > (lastWeakSampleTick ?? long.MinValue))
+                    {
+                        lastWeakSampleTick = sampleTick;
+                        if (PreDisconnectLock.ShouldTrigger(
+                            c.PreDisconnectLockEnabled,
+                            machine.State == PresenceState.Present,
+                            c.LockEnabled,
+                            c.DryRun,
+                            keepAliveActive,
+                            Volatile.Read(ref _lowBatteryLockPaused) == 1,
+                            false,
+                            rssi,
+                            (int)Math.Round(c.RssiFarThreshold),
+                                ref consecutiveWeakRssi))
+                        {
+                            nextEarlyLockAttempt = nowTick + 5000;
+                            FileLog.Write($"连续两次新信号达到远距阈值 (RSSI {rssi})，请求提前锁屏");
+                            var (preOk, _) = TryLock(c, manual: false);
+                            if (preOk && c.PauseMediaOnAwayLock)
+                                TryControlSessionMedia(pause: true);
+                        }
+                    }
                     string unlockStatus;
                     lock (ipcSyncGate)
                     {
@@ -611,7 +689,10 @@ public sealed class ProximityWorker : BackgroundService
                             ? bleMonitor.LastAuthText ?? "等待检测" : activeSource == "hybrid" ? "备用" : "未启用",
                         P2pDiagnostic: activeSource is "hybrid" or "p2p" ? p2pMonitor.LastAuthText ?? "等待检测" : "未启用",
                         UnlockDiagnostic: unlockStatus,
-                        UpdatedAtUtcMs: tickNow.ToUnixTimeMilliseconds()));
+                        UpdatedAtUtcMs: tickNow.ToUnixTimeMilliseconds(),
+                        LastLockReceiptUtcMs: Volatile.Read(ref lastLockReceiptUtcMs),
+                        LastLockReceiptReason: lastLockReceiptReason,
+                        LockReceiptTimes: lockReceipts.ToArray()));
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {

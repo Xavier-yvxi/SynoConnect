@@ -428,6 +428,20 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- 自定义菜单栏（排序与显示） -->
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="10" Padding="20">
+                            <StackPanel Spacing="10">
+                                <Grid>
+                                    <TextBlock Text="自定义左侧菜单栏（排序与显示）" local:AppLoc.En="Customize Navigation Menu" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
+                                    <Button x:Name="BtnResetNavCustom" Content="恢复默认" local:AppLoc.En="Reset" HorizontalAlignment="Right" Click="BtnResetNavCustom_Click" />
+                                </Grid>
+                                <TextBlock Text="可调整菜单按钮顺序，或隐藏不常用的页面（总览与规则页始终保留）。" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                <StackPanel x:Name="NavCustomPanel" Spacing="6" />
+                            </StackPanel>
+                        </Border>
+
                         <StackPanel Orientation="Horizontal" Spacing="10">
                             <Button x:Name="BtnSaveRules" Content="保存规则" Style="{StaticResource AccentButtonStyle}" Click="BtnSaveRules_Click" />
                             <Button x:Name="BtnReloadRules" Content="重新加载" Click="BtnReloadRules_Click" />
@@ -726,6 +740,26 @@
                                            HorizontalAlignment="Left"
                                            Width="280"
                                            ValueChanged="NumTransferAutoCloseSec_ValueChanged" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Syno互传（跨用户附近文件互传） -->
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="10" Padding="20">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Syno互传（跨用户附近文件互传）" local:AppLoc.En="SynoShare (Nearby Share)" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                <TextBlock Text="同一局域网内任意安装 SynoConnect 的设备均可互传文件；接收前需确认，默认仅对自己设备可见。" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                    <ComboBox x:Name="CmbShareVisibility" Header="设备可见性" SelectedIndex="0" Width="240" SelectionChanged="CmbShareVisibility_SelectionChanged">
+                                        <ComboBoxItem Content="仅对自己设备可见（默认）" Tag="self" />
+                                        <ComboBoxItem Content="所有人可见（10分钟）" Tag="everyone" />
+                                        <ComboBoxItem Content="关闭" Tag="off" />
+                                    </ComboBox>
+                                    <Button x:Name="BtnScanSharePeers" Content="扫描附近设备" VerticalAlignment="Bottom" Click="BtnScanSharePeers_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="TxtShareStatus" Text="当前可见性：仅对自己设备可见" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <StackPanel x:Name="SharePeersPanel" Spacing="6" />
                             </StackPanel>
                         </Border>
 

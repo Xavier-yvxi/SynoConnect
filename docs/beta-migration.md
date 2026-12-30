@@ -1,14 +1,14 @@
 # 旧 Beta 迁移
 
-当前包的标签为 `v0.7.02-beta.5`，Windows 内部版本为 `0.7.205`，Android 版本为 `3.39`，versionCode 为 62。保持五个附件的文件名不变。
+当前包的标签为 `v0.7.02-beta.7`，Windows 内部版本为 `0.7.207`，Android 版本为 `3.39`，versionCode 为 64。保持五个附件的文件名不变。
 
 ## 发布策略（仅 Pre-release）
 
 - 手机端的 Beta 版**仅通过已配对的 Windows 电脑直接传输**，不从 GitHub / Gitee 拉取（只有电脑端先更新到 Beta 版，手机端才需要更新到配套的 Beta 版与其互联）。
-- 因此在 GitHub 与 Gitee 上，本版本直接以 **Pre-release（预发布）** 形式发布 `v0.7.02-beta.5`，**不要**设为 Latest，避免影响正式版用户。
-- 开启「接收 Beta 更新」的 Windows 桌面端会自动发现并升级到 `v0.7.02-beta.5`，随后已配对的 Android 端即可直接从电脑端拉取内置的 `SynoConnect-3.39.apk`（Build 62）。
+- 因此在 GitHub 与 Gitee 上，本版本直接以 **Pre-release（预发布）** 形式发布 `v0.7.02-beta.7`，**不要**设为 Latest，避免影响正式版用户。
+- 开启「接收 Beta 更新」的 Windows 桌面端会自动发现并升级到 `v0.7.02-beta.7`，随后已配对的 Android 端即可直接从电脑端拉取内置的 `SynoConnect-3.39.apk`（Build 64）。
 
-早期 Windows 客户端只查询 GitHub Latest，首次需要手动覆盖安装。之后可用 Beta 通道。Windows 安装器从此使用参与比较的三段版本，v0.7.02 系列采用 0.7.200 加内部构建号，例如本版 0.7.205。此后同一基础版本的 MSI 必须继续递增第三段，下一基础版本使用对应的新百位区间。
+早期 Windows 客户端只查询 GitHub Latest，首次需要手动覆盖安装。之后可用 Beta 通道。Windows 安装器从此使用参与比较的三段版本，v0.7.02 系列采用 0.7.200 加内部构建号，例如本版 0.7.207。此后同一基础版本的 MSI 必须继续递增第三段，下一基础版本使用对应的新百位区间。
 
 ## 发布前测试
 

@@ -109,6 +109,7 @@ class ProximityService : Service() {
     private var savedAlarmVolume: Int = -1
     @Volatile
     private var lastDeviceStatusPushMs: Long = 0L
+    @Volatile private var confirmedLockReceipt: KeyVault.BindingSnapshot? = null
     @Volatile
     private var torchBlinkThread: Thread? = null
     private var phoneStateReceiverRegistered = false
@@ -203,6 +204,7 @@ class ProximityService : Service() {
         foregroundStarted = false
         isRunning = true
         activeInstance = this
+        SynoShareManager.start(this)
         registerBtStateReceiver()
         registerBatteryReceiver()
         registerClipboardObserver()
@@ -732,6 +734,13 @@ class ProximityService : Service() {
                 }
                 "ring" -> {
                     startFindPhoneRing()
+                }
+                "lock_receipt" -> {
+                    val pcName = KeyVault.activePcDisplayName(applicationContext)
+                    confirmedLockReceipt = snap
+                    updatePcLockState(true, pcName = pcName, detail = item.url ?: "电脑已锁屏")
+                    showInboxNotification("电脑已锁屏", "$pcName · ${item.url ?: "已收到锁屏回执"}",
+                        Intent(this, MainActivity::class.java))
                 }
                 "file" -> {
                     itemHandled = handleInboxFileItem(snap, targetHost, item, isDeferredRetry = false)
@@ -2082,12 +2091,37 @@ class ProximityService : Service() {
         }
     }
 
+    private fun hasConfirmedLockReceipt(): Boolean = confirmedLockReceipt?.let {
+        KeyVault.isBindingCurrent(applicationContext, it)
+    } == true
+
     private fun formatPcNotificationText(bleConnected: Boolean): String {
-        val state = lastKnownPcLockState
+        val state = if (hasConfirmedLockReceipt()) BtpProtocol.PC_STATE_LOCKED else lastKnownPcLockState
+        val activeName = KeyVault.activePcDisplayName(applicationContext)
+        val multiPc = KeyVault.listSavedPcs(applicationContext).count { !it.unboundByPc } > 1
+        val bleSuffix = if (bleConnected) " · BLE 已连接" else ""
+        if (multiPc) {
+            val unlocked = lastUnlockedPcName ?: if (state == BtpProtocol.PC_STATE_UNLOCKED) activeName else null
+            val locked = lastLockedPcName ?: if (state == BtpProtocol.PC_STATE_LOCKED) activeName else null
+            val parts = buildList {
+                if (state == BtpProtocol.PC_STATE_LOCKED) {
+                    add("${locked ?: activeName} 已锁定")
+                    if (unlocked != null) add("上台解锁：$unlocked")
+                } else if (state == BtpProtocol.PC_STATE_UNLOCKED) {
+                    add("${unlocked ?: activeName} 已解锁")
+                    if (locked != null) add("上台锁定：$locked")
+                } else if (unlocked != null || locked != null) {
+                    add("上台解锁：${unlocked ?: "—"} · 上台锁定：${locked ?: "—"}")
+                } else {
+                    add(if (bleConnected) "已连接 $activeName · 等待同步状态" else "正在广播，电脑可通过蓝牙确认手机在附近")
+                }
+            }
+            return parts.joinToString(" · ") + bleSuffix
+        }
         return when (state) {
-            BtpProtocol.PC_STATE_UNLOCKED -> if (bleConnected) "电脑已解锁 · BLE 已连接" else "电脑已解锁"
-            BtpProtocol.PC_STATE_LOCKED -> if (bleConnected) "电脑已锁屏 · BLE 已连接" else "电脑已锁屏"
-            else -> if (bleConnected) "已连接电脑 · 等待同步电脑状态" else "正在广播，电脑可通过蓝牙确认手机在附近"
+            BtpProtocol.PC_STATE_UNLOCKED -> "$activeName 已解锁$bleSuffix"
+            BtpProtocol.PC_STATE_LOCKED -> "$activeName 已锁定$bleSuffix"
+            else -> if (bleConnected) "已连接 $activeName · 等待同步电脑状态" else "正在广播，电脑可通过蓝牙确认手机在附近"
         }
     }
 
@@ -2103,7 +2137,8 @@ class ProximityService : Service() {
 
         val pollHost = KeyVault.resolvePcIp(this) ?: KeyVault.discoverPcIpThrottled(applicationContext)
         if (pollHost.isNullOrBlank()) {
-            updateNotification("未检测到电脑（可能已远离或已锁屏）")
+            if (hasConfirmedLockReceipt() || lastKnownPcLockState == BtpProtocol.PC_STATE_LOCKED) refreshPcNotification()
+            else updateNotification("未检测到电脑")
             return
         }
         val snap = try {
@@ -2114,7 +2149,8 @@ class ProximityService : Service() {
         if (snap != null && snap.ok) {
             updatePcLockState(snap.locked)
         } else {
-            updateNotification("未检测到电脑（可能已远离或已锁屏）")
+            if (hasConfirmedLockReceipt() || lastKnownPcLockState == BtpProtocol.PC_STATE_LOCKED) refreshPcNotification()
+            else updateNotification("未检测到电脑")
         }
     }
 
@@ -2141,11 +2177,16 @@ class ProximityService : Service() {
         ) {
             val state = KeyVault.verifyPcStateSync(this, data) ?: return false
             authenticatedBleDevices.add(deviceAddress)
-            lastKnownPcLockState = state
-            lastPcSyncMs = System.currentTimeMillis()
+            if (state == BtpProtocol.PC_STATE_UNLOCKED) confirmedLockReceipt = null
             Log.i(TAG, "已通过 BLE GATT 同步电脑锁屏状态: ${formatPcLockStateLabel(state)}")
-            updateNotification(formatPcNotificationText(bleConnected = true))
-            notifyStateChanged()
+            updatePcLockState(
+                locked = when (state) {
+                    BtpProtocol.PC_STATE_LOCKED -> true
+                    BtpProtocol.PC_STATE_UNLOCKED -> false
+                    else -> null
+                },
+                detail = "BLE 状态同步",
+            )
             return true
         }
         val pcIp = KeyVault.verifyPcIpSync(this, data) ?: return false
@@ -2389,6 +2430,7 @@ class ProximityService : Service() {
         destroyed = true
         foregroundStarted = false
         isRunning = false
+        SynoShareManager.stop()
         cancelPendingStart()
         unregisterBtStateReceiver()
         unregisterBatteryReceiver()
@@ -2509,6 +2551,89 @@ class ProximityService : Service() {
             private set
 
         @Volatile
+        var lastUnlockedPcName: String? = null
+            private set
+
+        @Volatile
+        var lastLockedPcName: String? = null
+            private set
+
+        data class LockLogEntry(
+            val timeMs: Long,
+            val pcName: String,
+            val locked: Boolean,
+            val detail: String,
+        )
+
+        private const val LOCK_LOG_PREFS = "lock_history"
+        private const val KEY_LOCK_LOGS = "entries_json"
+        private const val KEY_LAST_UNLOCKED = "last_unlocked_pc"
+        private const val KEY_LAST_LOCKED = "last_locked_pc"
+        private val lockLogLock = Any()
+
+        fun getLockLogs(ctx: Context): List<LockLogEntry> {
+            synchronized(lockLogLock) {
+                val prefs = ctx.applicationContext.getSharedPreferences(LOCK_LOG_PREFS, 0)
+                if (lastUnlockedPcName == null) lastUnlockedPcName = prefs.getString(KEY_LAST_UNLOCKED, null)
+                if (lastLockedPcName == null) lastLockedPcName = prefs.getString(KEY_LAST_LOCKED, null)
+                val raw = prefs.getString(KEY_LOCK_LOGS, null) ?: return emptyList()
+                return runCatching {
+                    val arr = org.json.JSONArray(raw)
+                    (0 until arr.length()).mapNotNull { i ->
+                        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                        LockLogEntry(
+                            timeMs = o.optLong("t"),
+                            pcName = o.optString("n").ifBlank { "电脑" },
+                            locked = o.optBoolean("l"),
+                            detail = o.optString("d"),
+                        )
+                    }
+                }.getOrDefault(emptyList())
+            }
+        }
+
+        fun clearLockLogs(ctx: Context) {
+            synchronized(lockLogLock) {
+                ctx.applicationContext.getSharedPreferences(LOCK_LOG_PREFS, 0).edit()
+                    .remove(KEY_LOCK_LOGS)
+                    .apply()
+            }
+        }
+
+        private fun appendLockLog(ctx: Context, pcName: String, locked: Boolean, detail: String) {
+            synchronized(lockLogLock) {
+                val appCtx = ctx.applicationContext
+                val now = System.currentTimeMillis()
+                val existing = getLockLogs(appCtx)
+                val head = existing.firstOrNull()
+                if (head != null && head.pcName == pcName && head.locked == locked && (now - head.timeMs) < 3000L) {
+                    return
+                }
+                val updated = (listOf(LockLogEntry(now, pcName, locked, detail)) + existing).take(100)
+                val arr = org.json.JSONArray()
+                updated.forEach { e ->
+                    arr.put(
+                        org.json.JSONObject()
+                            .put("t", e.timeMs)
+                            .put("n", e.pcName)
+                            .put("l", e.locked)
+                            .put("d", e.detail)
+                    )
+                }
+                val ed = appCtx.getSharedPreferences(LOCK_LOG_PREFS, 0).edit()
+                    .putString(KEY_LOCK_LOGS, arr.toString())
+                if (locked) {
+                    lastLockedPcName = pcName
+                    ed.putString(KEY_LAST_LOCKED, pcName)
+                } else {
+                    lastUnlockedPcName = pcName
+                    ed.putString(KEY_LAST_UNLOCKED, pcName)
+                }
+                ed.apply()
+            }
+        }
+
+        @Volatile
         var lastPcSyncMs: Long = 0L
             private set
 
@@ -2521,7 +2646,9 @@ class ProximityService : Service() {
             else -> "电脑状态未知"
         }
 
-        internal fun updatePcLockState(locked: Boolean?) {
+        internal fun updatePcLockState(locked: Boolean?, pcName: String? = null, detail: String? = null) {
+            if (locked == false) activeInstance?.confirmedLockReceipt = null
+            val prev = lastKnownPcLockState
             val next = when (locked) {
                 true -> BtpProtocol.PC_STATE_LOCKED
                 false -> BtpProtocol.PC_STATE_UNLOCKED
@@ -2529,6 +2656,14 @@ class ProximityService : Service() {
             }
             lastKnownPcLockState = next
             lastPcSyncMs = System.currentTimeMillis()
+            val ctx = activeInstance?.applicationContext
+            if (ctx != null && locked != null) {
+                val resolvedName = pcName?.takeIf { it.isNotBlank() } ?: KeyVault.activePcDisplayName(ctx)
+                if (locked) lastLockedPcName = resolvedName else lastUnlockedPcName = resolvedName
+                if (prev != next || detail != null) {
+                    appendLockLog(ctx, resolvedName, locked, detail ?: if (locked) "电脑已锁定" else "电脑已解锁")
+                }
+            }
             activeInstance?.refreshPcNotification()
             notifyStateChanged()
         }
@@ -2540,6 +2675,8 @@ class ProximityService : Service() {
             lastError = message
             notifyStateChanged()
         }
+
+        internal fun notifyPairedPcNameChanged() = notifyStateChanged()
 
         private fun notifyStateChanged() {
             onStateChanged?.invoke()

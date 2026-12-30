@@ -2087,6 +2087,41 @@ private fun BtProximityApp(
     }
 
     val ctx = LocalContext.current
+    val uiPrefs = remember(ctx) { ctx.getSharedPreferences("ui_prefs", 0) }
+    var dockTabOrder by remember {
+        val saved = uiPrefs.getString("tab_order", null)?.split(",")?.mapNotNull { name ->
+            AppTab.entries.firstOrNull { it.name == name }
+        }.orEmpty()
+        val full = (saved + AppTab.entries).distinct()
+        mutableStateOf(full)
+    }
+    var dockHiddenTabs by remember {
+        val hidden = uiPrefs.getStringSet("hidden_tabs", emptySet()).orEmpty()
+            .mapNotNull { name -> AppTab.entries.firstOrNull { it.name == name } }
+            .filter { it != AppTab.Home && it != AppTab.Settings }
+            .toSet()
+        mutableStateOf(hidden)
+    }
+    val visibleDockTabs by remember(dockTabOrder, dockHiddenTabs) {
+        derivedStateOf {
+            dockTabOrder.filter { it == AppTab.Home || it == AppTab.Settings || it !in dockHiddenTabs }
+        }
+    }
+    fun persistDockPrefs(order: List<AppTab>, hidden: Set<AppTab>) {
+        uiPrefs.edit()
+            .putString("tab_order", order.joinToString(",") { it.name })
+            .putStringSet("hidden_tabs", hidden.map { it.name }.toSet())
+            .apply()
+    }
+    var incomingShareOffer by remember { mutableStateOf(SynoShareManager.pendingOffer) }
+    DisposableEffect(Unit) {
+        SynoShareManager.onIncomingOfferChanged = { offer ->
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                incomingShareOffer = offer
+            }
+        }
+        onDispose { SynoShareManager.onIncomingOfferChanged = null }
+    }
     var activePageGuide by rememberSaveable { mutableStateOf<AppTab?>(null) }
     var showCompleteGuide by rememberSaveable { mutableStateOf(false) }
     val showOnboarding = store.chrome.value.showOnboarding
@@ -2261,6 +2296,13 @@ private fun BtProximityApp(
                             onRootGrantClipboard = onRootGrantClipboard,
                             onShowOnboarding = onShowOnboarding,
                             onShowCompleteGuide = { showCompleteGuide = true },
+                            dockTabOrder = dockTabOrder,
+                            dockHiddenTabs = dockHiddenTabs,
+                            onUpdateDockPrefs = { order, hidden ->
+                                dockTabOrder = order
+                                dockHiddenTabs = hidden
+                                persistDockPrefs(order, hidden)
+                            },
                         )
                     }
                     Spacer(modifier = Modifier.navigationBarsPadding().height(if (guiding) androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp else 104.dp))
@@ -2269,6 +2311,7 @@ private fun BtProximityApp(
         }
 
         if (tourTab == null) FloatingDockBar(
+            tabs = visibleDockTabs,
             currentTab = currentTab,
             onSelect = selectTab,
             modifier = Modifier
@@ -2276,6 +2319,24 @@ private fun BtProximityApp(
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 14.dp)
         )
+        incomingShareOffer?.let { offer ->
+            val sizeText = if (offer.fileSize >= 1024 * 1024) {
+                "%.2f MB".format(offer.fileSize / (1024.0 * 1024.0))
+            } else {
+                "%.1f KB".format(maxOf(1L, offer.fileSize) / 1024.0)
+            }
+            AlertDialog(
+                onDismissRequest = { SynoShareManager.respondToOffer(offer.id, false) },
+                title = { Text("Syno互传 · 接收文件") },
+                text = { Text("来自「${offer.senderName}」(${offer.senderPlatform} · ${offer.remoteIp})\n文件：${offer.fileName}\n大小：$sizeText\n\n是否接收并保存到 Downloads/SynoConnect？") },
+                confirmButton = {
+                    Button(onClick = { SynoShareManager.respondToOffer(offer.id, true) }) { Text("接收") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { SynoShareManager.respondToOffer(offer.id, false) }) { Text("拒绝") }
+                }
+            )
+        }
         if (tourTab != null) {
             GuideSpotlight(tour, pageGuideTopics.getValue(tourTab.name).filterNot { it.anchor == "desktop" }) {
                 KeyVault.markPageGuideSeen(ctx, tourTab.name)
@@ -2287,21 +2348,22 @@ private fun BtProximityApp(
 
 @Composable
 private fun FloatingDockBar(
+    tabs: List<AppTab>,
     currentTab: AppTab,
     onSelect: (AppTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tabs = AppTab.entries
-    val count = tabs.size
+    val count = tabs.size.coerceAtLeast(1)
+    val currentIndex = tabs.indexOf(currentTab).let { if (it >= 0) it else 0 }
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val currentOnSelect by rememberUpdatedState(onSelect)
 
     var isPressed by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf<Float?>(null) }
-    var lastHapticIdx by remember { mutableStateOf(currentTab.ordinal) }
+    var lastHapticIdx by remember { mutableStateOf(currentIndex) }
 
-    val targetFraction = dragFraction ?: currentTab.ordinal.toFloat()
+    val targetFraction = dragFraction ?: currentIndex.toFloat()
     val animatedFractionState = animateFloatAsState(
         targetValue = targetFraction,
         animationSpec = if (dragFraction != null) {
@@ -2344,7 +2406,7 @@ private fun FloatingDockBar(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 6.dp, vertical = 6.dp)
-                .pointerInput(Unit) {
+                .pointerInput(count, tabs) {
                     awaitEachGesture {
                         val widthPx = size.width.toFloat().coerceAtLeast(1f)
                         val segWidth = widthPx / count
@@ -3104,8 +3166,87 @@ private fun HomeScreen(
                         Text("保持15分", fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                     }
                 }
-                TextButton(onClick = { onRemoteCommand(RemoteCommand.STATUS) }, enabled = !state.remoteBusy) {
-                    Text(if (state.remoteBusy) "正在连接…" else "查询状态 · 局域网优先，蓝牙备用")
+                var showLockLogDialog by remember { mutableStateOf(false) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = { onRemoteCommand(RemoteCommand.STATUS) }, enabled = !state.remoteBusy) {
+                        Text(if (state.remoteBusy) "正在连接…" else "查询状态 · 局域网优先")
+                    }
+                    TextButton(onClick = { showLockLogDialog = true }) {
+                        Text("锁定/解锁日志")
+                    }
+                }
+                val lastUnlocked = ProximityService.lastUnlockedPcName
+                val lastLocked = ProximityService.lastLockedPcName
+                if (lastUnlocked != null || lastLocked != null) {
+                    Text(
+                        text = "上台解锁：${lastUnlocked ?: "暂无"}  ·  上台锁定：${lastLocked ?: "暂无"}",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (showLockLogDialog) {
+                    val homeCtx = LocalContext.current
+                    var logs by remember { mutableStateOf(ProximityService.getLockLogs(homeCtx)) }
+                    val fmt = remember { java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault()) }
+                    AlertDialog(
+                        onDismissRequest = { showLockLogDialog = false },
+                        title = { Text("锁定与解锁日志") },
+                        text = {
+                            if (logs.isEmpty()) {
+                                Text("暂无锁定或解锁记录。")
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 360.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    logs.forEach { entry ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    "${if (entry.locked) "🔒" else "🔓"} ${entry.pcName} · ${if (entry.locked) "已锁定" else "已解锁"}",
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 13.sp
+                                                )
+                                                Text(
+                                                    entry.detail,
+                                                    fontSize = 11.5.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Text(
+                                                fmt.format(java.util.Date(entry.timeMs)),
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showLockLogDialog = false }) { Text("关闭") }
+                        },
+                        dismissButton = {
+                            if (logs.isNotEmpty()) {
+                                TextButton(onClick = {
+                                    ProximityService.clearLockLogs(homeCtx)
+                                    logs = emptyList()
+                                }) { Text("清空") }
+                            }
+                        }
+                    )
                 }
                 if (state.remoteStatusText != null) {
                     Text(
@@ -3399,6 +3540,8 @@ private fun InterconnectScreen(
             }
         }
     }
+
+    SynoShareSection()
 
     SynoTouchpadAndExtrasSection(pcHost = state.lastPcIp)
 
@@ -3722,6 +3865,14 @@ private fun PairScreen(
                                     )
                                 }
                             }
+                            val suggestedModel = pc.suggestedModel
+                            if (!pc.unboundByPc && suggestedModel != null) {
+                                Text("检测到电脑型号：$suggestedModel。是否替换「${pc.name}」？")
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { onRenamePcProfile(pc, suggestedModel) }) { Text("使用型号") }
+                                    TextButton(onClick = { onRenamePcProfile(pc, pc.name) }) { Text("保留名称") }
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End,
@@ -4014,6 +4165,9 @@ private fun SettingsScreen(
     onRootGrantClipboard: () -> Unit,
     onShowOnboarding: () -> Unit,
     onShowCompleteGuide: () -> Unit,
+    dockTabOrder: List<AppTab>,
+    dockHiddenTabs: Set<AppTab>,
+    onUpdateDockPrefs: (List<AppTab>, Set<AppTab>) -> Unit,
 ) {
     val state = stateHolder.value
     SectionTitle("外观")
@@ -4318,6 +4472,56 @@ private fun SettingsScreen(
                 Spacer(Modifier.width(8.dp))
                 Text(if (state.updateBusy) "正在检查 / 下载…" else "检查更新")
             }
+            SectionTitle("自定义底部菜单栏")
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                dockTabOrder.forEachIndexed { idx, tab ->
+                    val lockedVisible = tab == AppTab.Home || tab == AppTab.Settings
+                    val isVisible = lockedVisible || tab !in dockHiddenTabs
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Checkbox(
+                            checked = isVisible,
+                            enabled = !lockedVisible,
+                            onCheckedChange = { checked ->
+                                val nextHidden = if (checked) dockHiddenTabs - tab else dockHiddenTabs + tab
+                                onUpdateDockPrefs(dockTabOrder, nextHidden)
+                            }
+                        )
+                        Text(tab.label, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                        IconButton(
+                            enabled = idx > 0,
+                            onClick = {
+                                if (idx <= 0) return@IconButton
+                                val next = dockTabOrder.toMutableList()
+                                val tmp = next[idx - 1]
+                                next[idx - 1] = next[idx]
+                                next[idx] = tmp
+                                onUpdateDockPrefs(next, dockHiddenTabs)
+                            }
+                        ) { Text("↑") }
+                        IconButton(
+                            enabled = idx < dockTabOrder.lastIndex,
+                            onClick = {
+                                if (idx >= dockTabOrder.lastIndex) return@IconButton
+                                val next = dockTabOrder.toMutableList()
+                                val tmp = next[idx + 1]
+                                next[idx + 1] = next[idx]
+                                next[idx] = tmp
+                                onUpdateDockPrefs(next, dockHiddenTabs)
+                            }
+                        ) { Text("↓") }
+                    }
+                }
+                TextButton(onClick = {
+                    onUpdateDockPrefs(AppTab.entries, emptySet())
+                }) {
+                    Text("恢复默认菜单顺序")
+                }
+            }
+
             OutlinedButton(
                 onClick = onShowOnboarding,
                 modifier = Modifier.fillMaxWidth().height(42.dp),
@@ -4398,6 +4602,170 @@ private fun SettingsScreen(
 }
 
 @Composable
+private fun SynoShareSection() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var visState by remember { mutableStateOf(SynoShareManager.getVisibility(ctx)) }
+    var scanning by remember { mutableStateOf(false) }
+    var peers by remember { mutableStateOf<List<SynoSharePeer>>(emptyList()) }
+    var shareTip by remember { mutableStateOf<String?>(null) }
+    var targetPeer by remember { mutableStateOf<SynoSharePeer?>(null) }
+
+    val pickFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val peer = targetPeer
+        if (uri == null || peer == null) return@rememberLauncherForActivityResult
+        var fileName = "shared_file.bin"
+        var fileSize = 0L
+        ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val nIdx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                val sIdx = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                if (nIdx >= 0) fileName = c.getString(nIdx) ?: fileName
+                if (sIdx >= 0) fileSize = c.getLong(sIdx)
+            }
+        }
+        shareTip = "正在等待 ${peer.deviceName} 确认接收 $fileName…"
+        scope.launch(Dispatchers.IO) {
+            val (_, msg) = SynoShareManager.sendUri(ctx, peer, uri, fileName, fileSize)
+            withContext(Dispatchers.Main) { shareTip = msg }
+        }
+    }
+
+    LaunchedEffect(visState.first) {
+        while (visState.first == ShareVisibility.EVERYONE_10MIN) {
+            delay(1000)
+            visState = SynoShareManager.getVisibility(ctx)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        SynoShareManager.onVisibilityChanged = {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                visState = SynoShareManager.getVisibility(ctx)
+            }
+        }
+        onDispose { SynoShareManager.onVisibilityChanged = null }
+    }
+
+    SectionTitle("Syno互传（附近跨设备互传）")
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                "同一局域网内任意安装 SynoConnect 的设备均可互传文件；默认仅对自己设备可见，状态栏快捷磁贴也可一键切换。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ShareVisibility.entries.forEach { mode ->
+                    val selected = visState.first == mode
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            SynoShareManager.setVisibility(ctx, mode)
+                            visState = SynoShareManager.getVisibility(ctx)
+                        },
+                        label = {
+                            Text(
+                                when (mode) {
+                                    ShareVisibility.SELF_ONLY -> "仅自己"
+                                    ShareVisibility.EVERYONE_10MIN -> if (selected && visState.second > 0) {
+                                        "所有人 ${visState.second / 60}:${"%02d".format(visState.second % 60)}"
+                                    } else {
+                                        "所有人10分"
+                                    }
+                                    ShareVisibility.OFF -> "关闭"
+                                },
+                                maxLines = 1
+                            )
+                        }
+                    )
+                }
+            }
+            Button(
+                onClick = {
+                    if (scanning) return@Button
+                    val curMode = SynoShareManager.getVisibility(ctx).first
+                    if (curMode == ShareVisibility.OFF) {
+                        peers = emptyList()
+                        shareTip = "Syno互传已关闭，请先切换为「仅自己」或「所有人10分」"
+                        return@Button
+                    }
+                    if (curMode == ShareVisibility.SELF_ONLY) {
+                        scanning = true
+                        shareTip = "当前为「仅自己」，正在查找已配对的自有设备（不扫描陌生人）…"
+                        scope.launch(Dispatchers.IO) {
+                            val ownIp = KeyVault.resolvePcIp(ctx) ?: KeyVault.discoverPcIpThrottled(ctx)
+                            val ownList = if (!ownIp.isNullOrBlank()) {
+                                listOf(
+                                    SynoSharePeer(
+                                        deviceId = "self-pc",
+                                        deviceName = "我的设备 · 已配对电脑",
+                                        platform = "我的电脑",
+                                        ip = ownIp,
+                                        port = InterconnectClient.DEFAULT_PORT,
+                                    )
+                                )
+                            } else {
+                                emptyList()
+                            }
+                            withContext(Dispatchers.Main) {
+                                peers = ownList
+                                scanning = false
+                                shareTip = if (ownList.isEmpty()) "未发现已配对的在线电脑" else "已找到 ${ownList.size} 台自有设备"
+                            }
+                        }
+                        return@Button
+                    }
+                    scanning = true
+                    shareTip = "正在扫描开启「所有人可见」的附近设备…"
+                    scope.launch(Dispatchers.IO) {
+                        val found = SynoShareManager.discoverPeers(ctx)
+                        withContext(Dispatchers.Main) {
+                            peers = found
+                            scanning = false
+                            shareTip = if (found.isEmpty()) "未发现开启「所有人可见」的附近设备" else "发现 ${found.size} 台设备"
+                        }
+                    }
+                },
+                enabled = !scanning,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (scanning) "正在扫描…" else "扫描附近设备")
+            }
+            peers.forEach { peer ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(peer.deviceName, fontWeight = FontWeight.Medium)
+                        Text("${peer.platform} · ${peer.ip}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    FilledTonalButton(onClick = {
+                        if (peer.deviceId == "self-pc") {
+                            shareTip = "请使用上方「发文件到电脑」或系统分享直接传输至已配对电脑"
+                        } else {
+                            targetPeer = peer
+                            pickFileLauncher.launch(arrayOf("*/*"))
+                        }
+                    }) {
+                        Text("发文件")
+                    }
+                }
+            }
+            if (!shareTip.isNullOrBlank()) {
+                Text(shareTip!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            }
+        }
+    }
+}
+
+@Composable
 private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -4418,6 +4786,15 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
     var pendingDy by remember(pcHost) { mutableStateOf(0f) }
     val moveReady = remember(pcHost) { Channel<Unit>(Channel.CONFLATED) }
     val cmdChannel = remember(pcHost) { Channel<TouchpadInput>(capacity = 32) }
+    val scrollReady = remember(pcHost) { Channel<Unit>(Channel.CONFLATED) }
+    data class ScrollBatch(val delta: Int, val updatedAt: Long, val gestureId: Long?)
+    val pendingScroll = remember(pcHost) { java.util.concurrent.atomic.AtomicReference<ScrollBatch?>() }
+    val activeScrollGesture = remember(pcHost) { java.util.concurrent.atomic.AtomicLong(0) }
+    val scrollGestureSequence = remember(pcHost) { java.util.concurrent.atomic.AtomicLong(0) }
+    fun endScrollGesture() {
+        activeScrollGesture.set(0)
+        pendingScroll.updateAndGet { if (it?.gestureId != null) null else it }
+    }
     val udpSessionId = remember(pcHost) { java.security.SecureRandom().nextInt() }
     val udpSeq = remember(pcHost) { java.util.concurrent.atomic.AtomicLong(0L) }
     var permTick by remember { mutableIntStateOf(0) }
@@ -4490,7 +4867,6 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
                         }
                     }
                 }
-                delay(8)
             }
         }
     }
@@ -4511,7 +4887,30 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
         }
     }
 
-    fun sendRemote(kind: String, dx: Float = 0f, dy: Float = 0f, delta: Int = 0, button: String? = null, action: String? = null) {
+    LaunchedEffect(ctx, pcHost, scrollReady) {
+        for (signal in scrollReady) {
+            val batch = pendingScroll.getAndSet(null) ?: continue
+            val host = KeyVault.resolvePcIp(ctx) ?: pcHost
+            if (host.isNullOrBlank()) {
+                statusTip = "未发现已配对电脑 IP"
+                continue
+            }
+            val result = withContext(Dispatchers.IO) {
+                val fresh = {
+                    if (batch.gestureId != null) batch.gestureId == activeScrollGesture.get()
+                    else android.os.SystemClock.elapsedRealtime() - batch.updatedAt <= 300
+                }
+                if (!fresh()) null
+                else InterconnectClient.sendRemoteInput(ctx, host, "scroll", delta = batch.delta, shouldSend = fresh)
+                    .takeUnless { it.message == "输入已过期" }
+            }
+            if (result != null && !result.ok) {
+                statusTip = "滚动发送失败：${result.message ?: "电脑未响应"}"
+            }
+        }
+    }
+
+    fun sendRemote(kind: String, dx: Float = 0f, dy: Float = 0f, delta: Int = 0, button: String? = null, action: String? = null, scrollGesture: Boolean = false) {
         if (kind == "move") {
             synchronized(moveLock) {
                 pendingDx += dx
@@ -4520,10 +4919,25 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
             moveReady.trySend(Unit)
             return
         }
+        if (kind == "scroll") {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val gestureId = if (scrollGesture) activeScrollGesture.get().takeIf { it != 0L } ?: return else null
+            pendingScroll.updateAndGet { previous ->
+                val carry = if (previous != null && (previous.delta > 0) == (delta > 0) &&
+                    previous.gestureId == gestureId && (gestureId != null || now - previous.updatedAt <= 300)) previous.delta else 0
+                ScrollBatch((carry + delta).coerceIn(-480, 480), now, gestureId)
+            }
+            scrollReady.trySend(Unit)
+            return
+        }
         if (cmdChannel.trySend(TouchpadInput(kind, 0f, 0f, delta, button, action)).isFailure) {
             statusTip = "触控板连接繁忙，请稍后重试"
         }
     }
+
+    var fullScreenTouchpad by rememberSaveable { mutableStateOf(false) }
+    var previousTouchpadOrientation by rememberSaveable { mutableIntStateOf(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) }
+    val touchpadActivity = ctx as? android.app.Activity
 
     SectionTitle("无线触控板 & 快捷宏")
     Card(
@@ -4532,6 +4946,17 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    previousTouchpadOrientation = touchpadActivity?.requestedOrientation
+                        ?: android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    fullScreenTouchpad = true
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text("进入全屏触控板（仿电脑触控板）")
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -4653,6 +5078,220 @@ private fun SynoTouchpadAndExtrasSection(pcHost: String?) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
                 )
+            }
+        }
+    }
+
+    if (fullScreenTouchpad) {
+        DisposableEffect(touchpadActivity, previousTouchpadOrientation) {
+            touchpadActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            onDispose {
+                if (touchpadActivity?.isChangingConfigurations == false)
+                    touchpadActivity.requestedOrientation = previousTouchpadOrientation
+            }
+        }
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { fullScreenTouchpad = false },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            val dialogView = androidx.compose.ui.platform.LocalView.current
+            val touchpadWindow = (dialogView.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+            SideEffect {
+                touchpadWindow?.let { window ->
+                    window.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+                    if (android.os.Build.VERSION.SDK_INT >= 28) {
+                        window.attributes = window.attributes.apply {
+                            layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        }
+                    }
+                    androidx.core.view.WindowInsetsControllerCompat(window, dialogView).apply {
+                        systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+            }
+            var drawerExpanded by rememberSaveable { mutableStateOf(false) }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surface)
+            ) {
+                // 全屏仿笔记本触控板手势区：单指移动/轻触左键、双指轻触右键/双指上下滑动滚轮
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                val downTime = System.currentTimeMillis()
+                                var maxPointers = 1
+                                var totalMove = 0f
+                                var scrollAccum = 0f
+                                var didScroll = false
+                                endScrollGesture()
+                                try {
+                                val prevPositions = mutableMapOf(firstDown.id to firstDown.position)
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val active = event.changes.filter { it.pressed }
+                                    if (active.size > maxPointers) maxPointers = active.size
+                                    if (active.isEmpty()) break
+                                    if (active.size < 2 && activeScrollGesture.get() != 0L) endScrollGesture()
+
+                                    if (active.size == 1) {
+                                        val c = active[0]
+                                        val prev = prevPositions[c.id]
+                                        if (prev != null) {
+                                            val dx = c.position.x - prev.x
+                                            val dy = c.position.y - prev.y
+                                            totalMove += kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                            if (maxPointers == 1 && (dx != 0f || dy != 0f)) {
+                                                sendRemote("move", dx = dx * 1.6f, dy = dy * 1.6f)
+                                            }
+                                        }
+                                        prevPositions[c.id] = c.position
+                                    } else if (active.size >= 2) {
+                                        var sumDy = 0f
+                                        var cnt = 0
+                                        for (c in active) {
+                                            val prev = prevPositions[c.id]
+                                            if (prev != null) {
+                                                val dx = c.position.x - prev.x
+                                                val dy = c.position.y - prev.y
+                                                totalMove += kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                                sumDy += dy
+                                                cnt++
+                                            }
+                                            prevPositions[c.id] = c.position
+                                        }
+                                        if (cnt > 0) {
+                                            scrollAccum += sumDy / cnt
+                                            val step = (scrollAccum * 2.5f).roundToInt()
+                                            if (kotlin.math.abs(step) >= 22) {
+                                                if (activeScrollGesture.get() == 0L)
+                                                    activeScrollGesture.set(scrollGestureSequence.incrementAndGet())
+                                                sendRemote("scroll", delta = -step, scrollGesture = true)
+                                                scrollAccum -= step / 2.5f
+                                                didScroll = true
+                                            }
+                                        }
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                }
+
+                                } finally { endScrollGesture() }
+                                val duration = System.currentTimeMillis() - downTime
+                                if (!didScroll && duration < 280L && totalMove < 22f) {
+                                    if (maxPointers >= 2) {
+                                        sendRemote("click", button = "right")
+                                    } else {
+                                        sendRemote("click", button = "left")
+                                    }
+                                }
+                            }
+                        }
+                ) {
+                    Text(
+                        text = "单指滑动控制鼠标 · 单指轻触左键\n双指轻触右键 · 双指上下滑动滚轮",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .displayCutoutPadding()
+                            .padding(16.dp)
+                    )
+                }
+
+                TextButton(onClick = { fullScreenTouchpad = false }, modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding()) {
+                    Text("退出全屏")
+                }
+
+                // 右侧可缩起/展开的功能区
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .displayCutoutPadding()
+                        .padding(end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        onClick = { drawerExpanded = !drawerExpanded },
+                        shape = RoundedCornerShape(topStart = 14.dp, bottomStart = 14.dp, topEnd = 6.dp, bottomEnd = 6.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.92f),
+                        shadowElevation = 4.dp
+                    ) {
+                        Text(
+                            text = if (drawerExpanded) "›\n收\n起" else "‹\n展\n开",
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp)
+                        )
+                    }
+                    AnimatedVisibility(visible = drawerExpanded) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.95f),
+                            shadowElevation = 6.dp,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .width(96.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FilledTonalButton(onClick = { sendRemote("click", button = "left") }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("左键", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(onClick = { sendRemote("click", button = "right") }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("右键", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(onClick = { sendRemote("scroll", delta = 240) }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("上滚", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(onClick = { sendRemote("scroll", delta = -240) }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("下滚", fontSize = 12.sp, maxLines = 1)
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                FilledTonalButton(onClick = { sendRemote("action", action = "screenshot") }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("截图", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(onClick = { sendRemote("action", action = "task_mgr") }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("任务", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(onClick = { sendRemote("action", action = "play_pause") }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("播放", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(onClick = { sendRemote("action", action = "vol_up") }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("音量+", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(onClick = { sendRemote("action", action = "vol_down") }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("音量-", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(onClick = { sendRemote("action", action = "vol_mute") }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
+                                    Text("静音", fontSize = 12.sp, maxLines = 1)
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                Button(
+                                    onClick = { fullScreenTouchpad = false },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                                ) {
+                                    Text("退出", fontSize = 12.sp, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

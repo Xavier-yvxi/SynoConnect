@@ -13,6 +13,16 @@ class BtpProtocolTest {
 
     private fun hex(b: ByteArray) = b.joinToString("") { "%02X".format(it) }
 
+    @Test fun pairingAcceptsOptionalComputerModel() {
+        val payload = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(byteArrayOf(1) + pcId + key)
+        val old = BtpProtocol.parsePairing("btp1:$payload")!!
+        val named = BtpProtocol.parsePairing("btp1:$payload\npc-model: ThinkPad T14 Gen 5")!!
+        assertNull(old.computerModel)
+        assertEquals("ThinkPad T14 Gen 5", named.computerModel)
+        assertArrayEquals(old.pcId, named.pcId)
+        assertArrayEquals(old.key, named.key)
+    }
+
     @Test fun matchesCSharpVector() {
         // 该向量由 PC 端(C#/PowerShell)独立计算得到,保证两端实现一致
         val r = BtpProtocol.respond(hmac, pcId, challenge, true)!!

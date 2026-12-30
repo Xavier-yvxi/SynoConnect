@@ -69,7 +69,8 @@ public sealed partial class MainWindow : Window
                 HandleInterconnectRequest,
                 port,
                 msg => AppendInterconnectFeed($"[互联] {msg}"),
-                HandleMirrorStreamAsync);
+                HandleMirrorStreamAsync,
+                onUdpMove: RemoteInputExecutor.MoveMouse);
             try { srv.Start(); }
             catch { srv.Dispose(); throw; }
             _interconnectServer = srv;
@@ -985,7 +986,9 @@ public sealed partial class MainWindow : Window
                         }
                     });
                 }
-                return new InterconnectResponse(InterconnectStatus.Ok, null, null);
+                var model = SystemBridge.GetComputerModel();
+                return new InterconnectResponse(InterconnectStatus.Ok,
+                    model is null ? null : JsonSerializer.Serialize(new { computerModel = model }), null);
             }
             case InterconnectOp.ClipboardImage:
             {

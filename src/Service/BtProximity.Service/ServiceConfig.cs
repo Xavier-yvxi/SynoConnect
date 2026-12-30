@@ -44,6 +44,9 @@ public sealed class ServiceConfig
     public string? IpcRequireProcessName { get; set; } = "LogonUI.exe";
     /// <summary>是否启用远程遥控 TCP 服务(手机/手表发指令查询状态、立即锁屏、临时保持15分钟)。</summary>
     public bool RemoteControlEnabled { get; set; } = true;
+    /// <summary>RSSI 持续低于远距阈值或链路即将断开时提前锁屏并回传锁屏回执。</summary>
+    public bool PreDisconnectLockEnabled { get; set; } = true;
+
     /// <summary>远程遥控 TCP 监听端口(默认 47822)。</summary>
     public int RemoteControlPort { get; set; } = 47822;
     /// <summary>防中继开关: 在 hybrid 模式下即使 P2P TCP 认证成功，也同时要求 BLE 近场认证通过(防止局域网/Wi-Fi 远程中继)。</summary>

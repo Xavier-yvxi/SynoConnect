@@ -69,7 +69,15 @@ public sealed class AppServiceConfig
 
 public sealed record DiagnosticCheckItem(string Name, string Status, string Detail);
 
-public sealed record LogSummary(string LinkText, string StateText, string LastAuthText, string RssiText, string LatencyText);
+public sealed record LogSummary(
+    string LinkText,
+    string StateText,
+    string LastAuthText,
+    string RssiText,
+    string LatencyText,
+    long LastLockReceiptUtcMs = 0,
+    string? LastLockReceiptReason = null,
+    long[]? LockReceiptTimes = null);
 
 public static partial class SystemBridge
 {
@@ -315,7 +323,7 @@ public static partial class SystemBridge
         if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - snap.UpdatedAtUtcMs > 30000)
             return new LogSummary("状态过期", "等待刷新", "服务状态超过 30 秒未刷新", "—", "—");
         var latency = snap.LatencyMs is long ms ? $"{ms} ms" : "—";
-        return new LogSummary(linkZh, stateZh, lastAuth, rssi, latency);
+        return new LogSummary(linkZh, stateZh, lastAuth, rssi, latency, snap.LastLockReceiptUtcMs, snap.LastLockReceiptReason, snap.LockReceiptTimes);
     }
 
     public static bool IsCredentialProviderRegistered()
@@ -386,10 +394,36 @@ public static partial class SystemBridge
         }
     }
 
-    public static bool HasUnlockCredentials()
+    public enum UnlockCredentialStatus { Saved, NotSaved, Unconfirmed }
+
+    public static UnlockCredentialStatus GetUnlockCredentialStatus()
     {
-        try { return new CredentialStore().Exists; }
-        catch { return false; }
+        bool lsaChecked;
+        try
+        {
+            lsaChecked = LsaCredentialStore.TryExists(out var lsaExists, out _);
+            if (lsaChecked && lsaExists) return UnlockCredentialStatus.Saved;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            lsaChecked = false;
+        }
+
+        try
+        {
+            // Check readability without decrypting or reading the credential file.
+            using var file = File.Open(new CredentialStore().Path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            return UnlockCredentialStatus.Saved;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return lsaChecked ? UnlockCredentialStatus.NotSaved : UnlockCredentialStatus.Unconfirmed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return UnlockCredentialStatus.Unconfirmed;
+        }
     }
 
     public static (bool Ok, string Message) SaveUnlockCredentials(string? domain, string username, string password)
@@ -436,6 +470,32 @@ public static partial class SystemBridge
         }
     }
 
+    static string AddComputerModelToPairingCode(string code) => GetComputerModel() is { } model
+        ? code + "\npc-model: " + model
+        : code;
+
+    internal static string? GetComputerModel()
+    {
+        try
+        {
+            const string biosKey = @"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS";
+            if (Microsoft.Win32.Registry.GetValue(biosKey, "SystemProductName", null) is not string raw)
+                return null;
+            var model = raw.Trim();
+            if (model.Length is 0 or > 80 || model.Any(char.IsControl) ||
+                model.Equals("System Product Name", StringComparison.OrdinalIgnoreCase) ||
+                model.Equals("Default string", StringComparison.OrdinalIgnoreCase) ||
+                model.Equals("To Be Filled By O.E.M.", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            return model;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
     public static (bool Ok, string Code, string Message) GenerateNewPairing()
     {
         byte[]? key = null;
@@ -449,7 +509,7 @@ public static partial class SystemBridge
             RevokedPcIdStore.ClearIfMatches(id);
             // 同步清除旧设备的 v2 公钥，避免 BLE/P2P 继续认可已吊销的旧手机
             new PairingV2Store().Delete();
-            var code = PairingCode.Encode(id, key);
+            var code = AddComputerModelToPairingCode(PairingCode.Encode(id, key));
             return (true, code, "已生成新配对密钥（旧手机已失效，下次靠近将收到提醒）");
         }
         catch (Exception e)
@@ -470,7 +530,7 @@ public static partial class SystemBridge
             return (false, "", "无权读取配对密钥（请以管理员身份运行）");
         try
         {
-            var code = PairingCode.Encode(id, key);
+            var code = AddComputerModelToPairingCode(PairingCode.Encode(id, key));
             return (true, code, "已读取当前配对二维码");
         }
         finally

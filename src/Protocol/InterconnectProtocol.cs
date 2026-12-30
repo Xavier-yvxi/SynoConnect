@@ -258,8 +258,8 @@ public static class InterconnectProtocol
         }
     }
 
-    public static bool TryDecryptUdpRemoteMove(
-        byte[] key,
+    public static bool TryDecryptUdpRemoteMoveWithDerivedKey(
+        byte[] udpKey,
         byte[] pcId,
         ReadOnlySpan<byte> datagram,
         out uint sessionId,
@@ -278,7 +278,6 @@ public static class InterconnectProtocol
         var ivSpan = datagram.Slice(4 + ChallengeProtocol.PcIdLen, IvLen);
         var cipherOffset = 4 + ChallengeProtocol.PcIdLen + IvLen;
         var aad = datagram.Slice(0, cipherOffset);
-        var udpKey = DeriveUdpKey(key, pcId);
         try
         {
             Span<byte> plain = stackalloc byte[9];
@@ -294,6 +293,22 @@ public static class InterconnectProtocol
         catch (CryptographicException)
         {
             return false;
+        }
+    }
+
+    public static bool TryDecryptUdpRemoteMove(
+        byte[] key,
+        byte[] pcId,
+        ReadOnlySpan<byte> datagram,
+        out uint sessionId,
+        out long seq,
+        out int dx,
+        out int dy)
+    {
+        var udpKey = DeriveUdpKey(key, pcId);
+        try
+        {
+            return TryDecryptUdpRemoteMoveWithDerivedKey(udpKey, pcId, datagram, out sessionId, out seq, out dx, out dy);
         }
         finally
         {
@@ -387,7 +402,9 @@ public sealed class InterconnectServer : IDisposable
     readonly byte[] _pcId;
     readonly Func<InterconnectRequest, InterconnectResponse> _handler;
     readonly Func<NetworkStream, byte[], CancellationToken, Task>? _mirrorHandler;
+    readonly Action<int, int>? _onUdpMove;
     readonly Action<string>? _onLog;
+    readonly byte[] _udpKey;
     readonly TcpListener _listener;
     readonly int _configuredPort;
     readonly object _gate = new();
@@ -412,7 +429,8 @@ public sealed class InterconnectServer : IDisposable
         Func<InterconnectRequest, InterconnectResponse> handler,
         int port = InterconnectProtocol.DefaultPort,
         Action<string>? onLog = null,
-        Func<NetworkStream, byte[], CancellationToken, Task>? mirrorHandler = null)
+        Func<NetworkStream, byte[], CancellationToken, Task>? mirrorHandler = null,
+        Action<int, int>? onUdpMove = null)
     {
         if (key.Length != ChallengeProtocol.KeyLen)
             throw new ArgumentException($"key 必须为 {ChallengeProtocol.KeyLen} 字节", nameof(key));
@@ -421,8 +439,10 @@ public sealed class InterconnectServer : IDisposable
 
         _key = (byte[])key.Clone();
         _pcId = (byte[])pcId.Clone();
+        _udpKey = InterconnectProtocol.DeriveUdpKey(_key, _pcId);
         _handler = handler ?? throw new ArgumentNullException(nameof(handler));
         _mirrorHandler = mirrorHandler;
+        _onUdpMove = onUdpMove;
         _onLog = onLog;
         _configuredPort = port;
         _listener = new TcpListener(IPAddress.Any, port);
@@ -513,19 +533,8 @@ public sealed class InterconnectServer : IDisposable
                 continue;
             }
 
-            if (!TryCopyKey(out var keyCopy) || keyCopy is null) continue;
-            bool valid;
-            uint sessionId;
-            long seq;
-            int dx, dy;
-            try
-            {
-                valid = InterconnectProtocol.TryDecryptUdpRemoteMove(keyCopy, _pcId, pkt.Buffer, out sessionId, out seq, out dx, out dy);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(keyCopy);
-            }
+            if (_disposed) continue;
+            bool valid = InterconnectProtocol.TryDecryptUdpRemoteMoveWithDerivedKey(_udpKey, _pcId, pkt.Buffer, out var sessionId, out var seq, out var dx, out var dy);
             if (!valid || seq <= 0) continue;
 
             lock (_udpSeqGate)
@@ -539,11 +548,18 @@ public sealed class InterconnectServer : IDisposable
 
             try
             {
-                var remoteIp = pkt.RemoteEndPoint.Address.IsIPv4MappedToIPv6
-                    ? pkt.RemoteEndPoint.Address.MapToIPv4().ToString()
-                    : pkt.RemoteEndPoint.Address.ToString();
-                var meta = JsonSerializer.Serialize(new RemoteInputMeta("move", dx, dy, 0, null, null), InterconnectProtocol.JsonOptions);
-                _handler(new InterconnectRequest(InterconnectOp.RemoteInput, meta, null, remoteIp));
+                if (_onUdpMove is not null)
+                {
+                    _onUdpMove(dx, dy);
+                }
+                else
+                {
+                    var remoteIp = pkt.RemoteEndPoint.Address.IsIPv4MappedToIPv6
+                        ? pkt.RemoteEndPoint.Address.MapToIPv4().ToString()
+                        : pkt.RemoteEndPoint.Address.ToString();
+                    var meta = JsonSerializer.Serialize(new RemoteInputMeta("move", dx, dy, 0, null, null), InterconnectProtocol.JsonOptions);
+                    _handler(new InterconnectRequest(InterconnectOp.RemoteInput, meta, null, remoteIp));
+                }
             }
             catch { }
         }
@@ -851,6 +867,7 @@ public sealed class InterconnectServer : IDisposable
             if (_disposed) return;
             _disposed = true;
             CryptographicOperations.ZeroMemory(_key);
+            CryptographicOperations.ZeroMemory(_udpKey);
             loop = _acceptTask;
             udpLoop = _udpTask;
             udp = _udpListener;

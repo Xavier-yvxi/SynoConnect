@@ -268,9 +268,9 @@ extern "C" __declspec(dllexport) UINT __stdcall ConfigureServiceRecovery(MSIHAND
         {
             const wchar_t* cmds[] = {
                 L"advfirewall firewall delete rule name=\"SynoConnect Inbound\"",
-                L"advfirewall firewall add rule name=\"SynoConnect Inbound\" dir=in action=allow protocol=TCP localport=47822,47823,47824,47825 profile=any",
+                L"advfirewall firewall add rule name=\"SynoConnect Inbound\" dir=in action=allow protocol=TCP localport=47822,47823,47824,47825,47826 profile=any",
                 L"advfirewall firewall delete rule name=\"SynoConnect Inbound UDP\"",
-                L"advfirewall firewall add rule name=\"SynoConnect Inbound UDP\" dir=in action=allow protocol=UDP localport=47822,47824 profile=any",
+                L"advfirewall firewall add rule name=\"SynoConnect Inbound UDP\" dir=in action=allow protocol=UDP localport=47822,47824,47826 profile=any",
                 L"advfirewall firewall delete rule name=\"SynoConnect LocalSend TCP\"",
                 L"advfirewall firewall add rule name=\"SynoConnect LocalSend TCP\" dir=in action=allow protocol=TCP localport=53317 remoteip=localsubnet profile=any",
                 L"advfirewall firewall delete rule name=\"SynoConnect LocalSend UDP\"",

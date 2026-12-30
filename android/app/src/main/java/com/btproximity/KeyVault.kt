@@ -211,7 +211,7 @@ object KeyVault {
             }
             ProximityService.updateLastPeerIp(null)
             // 自动加入「已绑定电脑列表」，支持一台手机同时绑定家/公司多台电脑而互不覆盖
-            ensurePcProfileSavedLocked(ctx, newIdB64)
+            ensurePcProfileSavedLocked(ctx, newIdB64, p.computerModel)
         } finally {
             p.key.fill(0) // 无论成功或异常都清零内存中的明文密钥
         }
@@ -479,6 +479,16 @@ object KeyVault {
         return candidates.firstOrNull { !it.isNullOrBlank() && it != directHost }
     }
 
+    fun activePcDisplayName(ctx: Context): String {
+        val id = pcId(ctx)
+        if (id != null) {
+            val b64 = android.util.Base64.encodeToString(id, android.util.Base64.NO_WRAP)
+            val saved = listSavedPcs(ctx).firstOrNull { it.pcIdB64 == b64 && !it.unboundByPc }
+            if (saved != null && saved.name.isNotBlank()) return saved.name
+        }
+        return resolvePcIp(ctx) ?: "电脑"
+    }
+
     /**
      * 记录经双向 HMAC 认证的电脑 IP（来自 BLE IP_SYNC_UUID、P2P 挑战或 UDP 发现），
      * 更新自动发现结果，保留手动设置。
@@ -535,7 +545,7 @@ object KeyVault {
         if (idx >= 0) {
             val existing = list[idx]
             list[idx] = existing.copy(
-                name = if (existing.name.startsWith("电脑 ") && remoteMachineName.isNotBlank()) remoteMachineName else existing.name,
+                name = if (existing.generatedName && !existing.manuallyNamed && isDefaultPcName(existing.name) && remoteMachineName.isNotBlank()) remoteMachineName else existing.name,
                 unboundByPc = true,
             )
             savePcProfilesLocked(ctx, list)
@@ -998,6 +1008,9 @@ object KeyVault {
         val pcIdB64: String,
         val ip: String?,
         val unboundByPc: Boolean = false,
+        val manuallyNamed: Boolean = false,
+        val generatedName: Boolean = false,
+        val suggestedModel: String? = null,
     )
 
     private fun savePcProfilesLocked(ctx: Context, list: List<SavedPcProfile>) {
@@ -1010,22 +1023,46 @@ object KeyVault {
                     .put("pcIdB64", p.pcIdB64)
                     .put("ip", p.ip)
                     .put("unboundByPc", p.unboundByPc)
+                    .put("manuallyNamed", p.manuallyNamed)
+                    .put("generatedName", p.generatedName)
+                    .put("suggestedModel", p.suggestedModel)
             )
         }
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("savedPcsJson", arr.toString()).apply()
     }
 
-    private fun ensurePcProfileSavedLocked(ctx: Context, pcIdB64: String) {
+    private fun ensurePcProfileSavedLocked(ctx: Context, pcIdB64: String, computerModel: String?) {
         val list = listSavedPcs(ctx).toMutableList()
         val existingIdx = list.indexOfFirst { it.pcIdB64 == pcIdB64 }
         if (existingIdx >= 0) {
             val prev = list.removeAt(existingIdx)
             list.add(0, prev.copy(unboundByPc = false))
         } else {
-            val name = "电脑 ${list.size + 1}"
-            list.add(0, SavedPcProfile(pcIdB64.take(8), name, pcIdB64, null, unboundByPc = false))
+            val name = computerModel ?: "电脑 ${list.size + 1}"
+            list.add(0, SavedPcProfile(pcIdB64.take(8), name, pcIdB64, null, generatedName = computerModel == null))
         }
         savePcProfilesLocked(ctx, list)
+    }
+
+    private fun isDefaultPcName(name: String) = name.matches(Regex("""电脑\s*[1-9][0-9]*"""))
+
+    @Synchronized
+    fun updateDefaultPcName(ctx: Context, binding: BindingSnapshot, model: String): Boolean {
+        val clean = model.trim()
+        if (clean.length !in 1..80 || clean.any { it.isISOControl() } || !isBindingCurrent(ctx, binding)) return false
+        val list = listSavedPcs(ctx).toMutableList()
+        val idx = list.indexOfFirst { it.pcIdB64 == binding.pcIdB64 && !it.unboundByPc &&
+            !it.manuallyNamed && isDefaultPcName(it.name) }
+        if (idx < 0 || list[idx].name == clean) return false
+        val current = list[idx]
+        val updated = if (current.generatedName)
+            current.copy(name = clean, generatedName = false, suggestedModel = null)
+        else
+            current.copy(suggestedModel = clean)
+        if (updated == current) return false
+        list[idx] = updated
+        savePcProfilesLocked(ctx, list)
+        return true
     }
 
     private fun updateSavedPcIpLocked(ctx: Context, pcIdB64: String, ip: String) {
@@ -1059,6 +1096,9 @@ object KeyVault {
                     pcIdB64 = o.optString("pcIdB64"),
                     ip = o.optString("ip").takeIf { it.isNotBlank() && it != "null" },
                     unboundByPc = o.optBoolean("unboundByPc", false),
+                    manuallyNamed = o.optBoolean("manuallyNamed", false),
+                    generatedName = o.optBoolean("generatedName", false),
+                    suggestedModel = o.optString("suggestedModel", "").takeIf { it.isNotBlank() },
                 )
             }
         } catch (_: Exception) {
@@ -1074,7 +1114,7 @@ object KeyVault {
         val list = listSavedPcs(ctx).toMutableList()
         list.removeAll { it.pcIdB64 == pcIdB64 }
         val cleanName = name.trim().ifEmpty { "电脑 ${list.size + 1}" }
-        list.add(0, SavedPcProfile(pcIdB64.take(8), cleanName, pcIdB64, ip, unboundByPc = false))
+        list.add(0, SavedPcProfile(pcIdB64.take(8), cleanName, pcIdB64, ip, unboundByPc = false, manuallyNamed = name.isNotBlank(), generatedName = name.isBlank()))
         savePcProfilesLocked(ctx, list)
         return true
     }
@@ -1086,7 +1126,7 @@ object KeyVault {
         val list = listSavedPcs(ctx).toMutableList()
         val idx = list.indexOfFirst { it.pcIdB64 == pcIdB64 }
         if (idx < 0) return false
-        list[idx] = list[idx].copy(name = clean)
+        list[idx] = list[idx].copy(name = clean, manuallyNamed = true, generatedName = false, suggestedModel = null)
         savePcProfilesLocked(ctx, list)
         return true
     }

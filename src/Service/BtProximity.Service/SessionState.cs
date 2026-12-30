@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 
 namespace BtProximity.Service;
 
@@ -12,6 +12,8 @@ public static class SessionState
     const int WTS_SESSIONSTATE_LOCK = 0;
     const int WTS_SESSIONSTATE_UNLOCK = 1;
     const int WTS_SESSIONSTATE_UNKNOWN = -1;
+
+    public static uint ActiveConsoleId => WTSGetActiveConsoleSessionId();
 
     public static ConsoleSessionState QueryConsole()
     {

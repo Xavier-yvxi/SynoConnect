@@ -239,7 +239,7 @@ object BtpProtocol {
         return byteArrayOf(VERSION, flags) + mac
     }
 
-    class Pairing(val pcId: ByteArray, val key: ByteArray)
+    class Pairing(val pcId: ByteArray, val key: ByteArray, val computerModel: String? = null)
 
     /** 文本是否包含 btp1: 配对串（内含明文 32 字节配对密钥），这类文本不得同步到电脑剪贴板或预览。 */
     fun isPairingSecretText(text: String?): Boolean =
@@ -301,7 +301,11 @@ object BtpProtocol {
         }
         return try {
             if (raw.size != 1 + 16 + 32 || raw[0] != VERSION) return null
-            Pairing(raw.copyOfRange(1, 17), raw.copyOfRange(17, 49))
+            val computerModel = text.lineSequence()
+                .firstOrNull { it.startsWith("pc-model: ") }
+                ?.removePrefix("pc-model: ")?.trim()
+                ?.takeIf { it.length in 1..80 && it.none { ch -> ch.isISOControl() } }
+            Pairing(raw.copyOfRange(1, 17), raw.copyOfRange(17, 49), computerModel)
         } finally {
             raw.fill(0)
         }

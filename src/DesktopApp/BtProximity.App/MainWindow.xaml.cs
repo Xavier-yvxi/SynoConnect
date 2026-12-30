@@ -82,6 +82,8 @@ public sealed partial class MainWindow : Window
     bool _dialogOpen;
     int _refreshingStatus;
     long _lastRecentLogPollTick;
+    long _lastSeenLockReceiptUtcMs;
+    int _pollingLockReceipts;
     LogSummary? _lastLiveSummary;
     bool _usedLogFallbackForOverview;
     SolidColorBrush? _heroGreenBrush;
@@ -132,6 +134,7 @@ public sealed partial class MainWindow : Window
         InitInterconnect();
         RefreshInterconnectTargets();
         InitTrayIcon();
+        InitSynoShareAndNav();
         InitWindowsNotifications();
         ApplyLanguage();
         if (!_config.OnboardingCompleted && !App.LaunchedMinimized)
@@ -149,6 +152,17 @@ public sealed partial class MainWindow : Window
             if (AppWindow.IsVisible)
             {
                 RefreshStatusAndLogs();
+                UpdateSynoShareUi();
+            }
+            else
+            {
+                _ = PollLockReceiptsInBackgroundAsync();
+                if (_synoShareHost is not null)
+                {
+                    var (vis, _) = _synoShareHost.GetVisibility();
+                    if (vis == ShareVisibility.Everyone10Min)
+                        _trayFlyout?.UpdateShareVisibility(GetShareVisibilityShortText());
+                }
             }
             var now = Environment.TickCount64;
             if (now >= _nextDesktopListenerRetry)
@@ -183,6 +197,7 @@ public sealed partial class MainWindow : Window
             var tf = _trayFlyout;
             _trayFlyout = null;
             try { tf?.Close(); } catch { }
+            DisposeSynoShare();
             _taskbarWidget?.Dispose();
             _taskbarWidget = null;
             _toastService?.Dispose();
@@ -322,7 +337,9 @@ public sealed partial class MainWindow : Window
                 onCopyClipboardItem: text =>
                 {
                     TrySetWin32ClipboardText(text, hwnd, out _);
-                });
+                },
+                getShareVisibilityText: GetShareVisibilityShortText,
+                onCycleShareVisibility: CycleShareVisibilityFromFlyout);
 
             _trayIcon = new TrayIconService(
                 hwnd,
@@ -508,6 +525,39 @@ public sealed partial class MainWindow : Window
             $"检测源：{modeText}\n离开锁屏：断开 {awaySec:0.###} 秒后触发\n靠近判定：{presentSec:0.###} 秒\n锁屏模式：{dryText}\n最近认证：{_lastPolicyAuth}";
     }
 
+    void ProcessLockReceipts(LogSummary liveSummary)
+    {
+        var receiptTimes = liveSummary.LockReceiptTimes ?? new[] { liveSummary.LastLockReceiptUtcMs };
+        var firstRead = _lastSeenLockReceiptUtcMs == 0;
+        foreach (var receiptTime in receiptTimes)
+        {
+            if (receiptTime <= _lastSeenLockReceiptUtcMs) continue;
+            var ageMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - receiptTime;
+            if (!firstRead || ageMs is >= -16 and <= 30_000)
+                EnqueuePcInbox("lock_receipt", url: liveSummary.LastLockReceiptReason ?? "电脑已锁屏");
+            _lastSeenLockReceiptUtcMs = receiptTime;
+        }
+    }
+
+    async Task PollLockReceiptsInBackgroundAsync()
+    {
+        if (_closed) return;
+        if (Interlocked.CompareExchange(ref _pollingLockReceipts, 1, 0) != 0) return;
+        try
+        {
+            var svc = await Task.Run(() => SystemBridge.GetServiceStatus()).ConfigureAwait(false);
+            if (svc != "运行中") return;
+            var liveSummary = await SystemBridge.TryReadLiveSummaryAsync(_windowCts.Token).ConfigureAwait(false);
+            if (liveSummary is not null)
+                ProcessLockReceipts(liveSummary);
+        }
+        catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _pollingLockReceipts, 0);
+        }
+    }
+
     void RefreshStatusAndLogs(bool forceLogRead = false)
     {
         if (_closed) return;
@@ -534,6 +584,7 @@ public sealed partial class MainWindow : Window
                 if (liveSummary is not null)
                 {
                     _usedLogFallbackForOverview = false;
+                    ProcessLockReceipts(liveSummary);
                     if (!Equals(liveSummary, _lastLiveSummary))
                     {
                         _lastLiveSummary = liveSummary;
@@ -826,9 +877,14 @@ public sealed partial class MainWindow : Window
     void RefreshSecurityStatus()
     {
         var registered = SystemBridge.IsCredentialProviderRegistered();
-        var hasCred = SystemBridge.HasUnlockCredentials();
+        var credentialStatus = SystemBridge.GetUnlockCredentialStatus();
         SecCpStatus.Text = registered ? "已注册（生效中）" : "未注册";
-        SecCredStatus.Text = hasCred ? "已保存（DPAPI 加密保护）" : "未保存（请先在下方填写并保存）";
+        SecCredStatus.Text = credentialStatus switch
+        {
+            SystemBridge.UnlockCredentialStatus.Saved => AppLoc.T("已保存（Windows 本机保护）", "Saved (protected by Windows)"),
+            SystemBridge.UnlockCredentialStatus.NotSaved => AppLoc.T("未保存", "Not saved"),
+            _ => AppLoc.T("无法确认（权限不足或存储不可读）", "Unable to verify (insufficient access or unreadable storage)")
+        };
         SecProcName.Text = string.IsNullOrWhiteSpace(_config.IpcRequireProcessName) ? "未限制" : _config.IpcRequireProcessName;
         BtnRegisterCp.IsEnabled = _isAdmin && !registered;
         BtnUnregisterCp.IsEnabled = _isAdmin && registered;
