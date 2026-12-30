@@ -189,6 +189,16 @@ public sealed partial class MainWindow
         UpdateSynoShareUi();
     }
 
+    static Border WrapSharePeerCard(UIElement child) => new()
+    {
+        Background = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SubtleFillColorSecondaryBrush"],
+        BorderBrush = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
+        BorderThickness = new Thickness(1),
+        CornerRadius = new CornerRadius(8),
+        Padding = new Thickness(14, 10, 14, 10),
+        Child = child,
+    };
+
     async void BtnScanSharePeers_Click(object sender, RoutedEventArgs e)
     {
         if (_synoShareHost is null) return;
@@ -216,13 +226,14 @@ public sealed partial class MainWindow
             }
             foreach (var dev in ownDevices)
             {
-                var row = new Grid { ColumnSpacing = 8 };
+                var row = new Grid { ColumnSpacing = 10 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 var label = new TextBlock
                 {
                     Text = $"我的设备 · {dev.Value.DeviceName} ({dev.Key})",
                     VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
                 };
                 var sendBtn = new Button { Content = "发送文件" };
                 sendBtn.Click += (_, _) => BtnSendFileToPhone_Click(this, new RoutedEventArgs());
@@ -230,7 +241,7 @@ public sealed partial class MainWindow
                 Grid.SetColumn(sendBtn, 1);
                 row.Children.Add(label);
                 row.Children.Add(sendBtn);
-                SharePeersPanel.Children.Add(row);
+                SharePeersPanel.Children.Add(WrapSharePeerCard(row));
             }
             return;
         }
@@ -249,13 +260,14 @@ public sealed partial class MainWindow
             }
             foreach (var peer in peers)
             {
-                var row = new Grid { ColumnSpacing = 8 };
+                var row = new Grid { ColumnSpacing = 10 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 var label = new TextBlock
                 {
                     Text = $"{peer.DeviceName} ({peer.Platform} · {peer.Ip})",
                     VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
                 };
                 var sendBtn = new Button { Content = "发送文件" };
                 sendBtn.Click += async (_, _) => await SendFileToSharePeerAsync(peer);
@@ -263,7 +275,7 @@ public sealed partial class MainWindow
                 Grid.SetColumn(sendBtn, 1);
                 row.Children.Add(label);
                 row.Children.Add(sendBtn);
-                SharePeersPanel.Children.Add(row);
+                SharePeersPanel.Children.Add(WrapSharePeerCard(row));
             }
         }
         finally

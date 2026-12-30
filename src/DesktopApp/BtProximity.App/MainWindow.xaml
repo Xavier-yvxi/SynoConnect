@@ -759,7 +759,7 @@
                                     <Button x:Name="BtnScanSharePeers" Content="扫描附近设备" VerticalAlignment="Bottom" Click="BtnScanSharePeers_Click" />
                                 </StackPanel>
                                 <TextBlock x:Name="TxtShareStatus" Text="当前可见性：仅对自己设备可见" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <StackPanel x:Name="SharePeersPanel" Spacing="6" />
+                                <StackPanel x:Name="SharePeersPanel" Spacing="8" Margin="0,4,0,0" />
                             </StackPanel>
                         </Border>
 
