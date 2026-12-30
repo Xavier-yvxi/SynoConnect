@@ -479,16 +479,11 @@ public static partial class SystemBridge
         try
         {
             const string biosKey = @"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS";
-            if (Microsoft.Win32.Registry.GetValue(biosKey, "SystemProductName", null) is not string raw)
-                return null;
-            var model = raw.Trim();
-            if (model.Length is 0 or > 80 || model.Any(char.IsControl) ||
-                model.Equals("System Product Name", StringComparison.OrdinalIgnoreCase) ||
-                model.Equals("Default string", StringComparison.OrdinalIgnoreCase) ||
-                model.Equals("To Be Filled By O.E.M.", StringComparison.OrdinalIgnoreCase))
-                return null;
-
-            return model;
+            var manufacturer = Microsoft.Win32.Registry.GetValue(biosKey, "SystemManufacturer", null) as string;
+            var productName = Microsoft.Win32.Registry.GetValue(biosKey, "SystemProductName", null) as string;
+            var family = Microsoft.Win32.Registry.GetValue(biosKey, "SystemFamily", null) as string;
+            var version = Microsoft.Win32.Registry.GetValue(biosKey, "SystemVersion", null) as string;
+            return ComputerModelSelector.SelectMarketingName(manufacturer, productName, family, version);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
