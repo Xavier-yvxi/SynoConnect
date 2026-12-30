@@ -560,6 +560,45 @@ private object KeystoreWorker {
         if (snapshot.remoteBusy) return
         updateSnapshot { it.copy(remoteBusy = true) }
         runNet {
+            val boundPcs = KeyVault.listSavedPcs(appCtx).filter { !it.unboundByPc }
+            val activeB64 = KeyVault.pcId(appCtx)?.let { android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) }
+            val broadcastMulti = boundPcs.size > 1 && command in setOf(
+                RemoteCommand.LOCK_NOW,
+                RemoteCommand.UNLOCK_ONCE,
+                RemoteCommand.KEEP_ALIVE_15M,
+                RemoteCommand.STATUS,
+            )
+            if (broadcastMulti) {
+                val futures = boundPcs.map { pc ->
+                    java.util.concurrent.CompletableFuture.supplyAsync {
+                        val isActive = pc.pcIdB64 == activeB64
+                        val snap = try {
+                            if (isActive) {
+                                PcControlClient.execute(appCtx, KeyVault.resolvePcIp(appCtx).orEmpty(), command, approval = approval)
+                            } else {
+                                PcControlClient.executeForPc(appCtx, pc, command, allowBle = false, approval = approval)
+                            }
+                        } catch (e: Exception) {
+                            RemoteStatusSnapshot.failure("${e.javaClass.simpleName}: ${e.message ?: "未知错误"}")
+                        }
+                        if (snap.ok) {
+                            ProximityService.updatePcLockState(snap.locked, pcName = pc.name, pcIdB64 = pc.pcIdB64)
+                        }
+                        pc to snap
+                    }
+                }
+                val results = futures.map { it.join() }
+                val okCount = results.count { it.second.ok }
+                val summary = results.joinToString(" · ") { (pc, res) ->
+                    val tag = if (res.ok) (if (res.locked) "已锁定" else "已解锁") else (res.message ?: "失败")
+                    "${pc.name}:$tag"
+                }
+                val feedback = if (okCount > 0) "已同步 $okCount/${results.size} 台电脑（$summary）" else "多台电脑指令失败（$summary）"
+                updateSnapshot(KeystoreEvent.ToastMessage(feedback)) {
+                    it.copy(remoteBusy = false, remoteStatusText = feedback)
+                }
+                return@runNet
+            }
             val snap = try {
                 PcControlClient.execute(appCtx, KeyVault.resolvePcIp(appCtx).orEmpty(), command, approval = approval)
             } catch (e: Exception) {

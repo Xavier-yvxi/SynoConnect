@@ -33,6 +33,8 @@ class P2pChallengeServer(
     private val clientTimeoutMs: Int = CLIENT_TIMEOUT_MS,
     private val discoveryResponder: ((ByteArray, ByteArray, ByteArray, ByteArray) -> ByteArray?)? = null,
     private val onPeerAuthenticated: ((String) -> Unit)? = null,
+    private val responderWithPeer: ((ByteArray, String?) -> ByteArray?)? = null,
+    private val discoveryResponderWithPeer: ((ByteArray, ByteArray, ByteArray, ByteArray, String?) -> ByteArray?)? = null,
 ) {
     companion object {
         const val DEFAULT_PORT = 47821
@@ -360,8 +362,10 @@ class P2pChallengeServer(
             }
             val tsBytes = buf.copyOfRange(off + 41, off + 49)
             val pcMac = buf.copyOfRange(off + 49, off + 81)
+            val remoteIp = (dest as? InetSocketAddress)?.address?.hostAddress
             val mac = try {
-                responderFn(pcId, nonce, tsBytes, pcMac)
+                discoveryResponderWithPeer?.invoke(pcId, nonce, tsBytes, pcMac, remoteIp)
+                    ?: responderFn(pcId, nonce, tsBytes, pcMac)
             } catch (_: Exception) {
                 null
             } ?: continue
@@ -404,7 +408,8 @@ class P2pChallengeServer(
                 if (System.nanoTime() >= deadlineNanos || !running.get() || session !== s) {
                     return
                 }
-                val resp = responder(req)
+                val remoteIp = (client.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress
+                val resp = responderWithPeer?.invoke(req, remoteIp) ?: responder(req)
                 if (resp != null && resp.size in MIN_RESPONSE_LEN..MAX_RESPONSE_LEN && System.nanoTime() < deadlineNanos) {
                     val out = client.getOutputStream()
                     out.write(resp)

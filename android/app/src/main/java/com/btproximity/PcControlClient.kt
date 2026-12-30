@@ -231,6 +231,46 @@ object PcControlClient {
         val appCtx = context.applicationContext
         val binding = approval?.binding ?: KeyVault.captureBindingSnapshot(appCtx)
             ?: return RemoteStatusSnapshot.failure("请先配对电脑")
+        return executeWithBinding(appCtx, binding, host, command, port, timeoutMs, allowBle, approval, pcName = null)
+    }
+
+    /** 向指定的已保存电脑发送远程控制指令（用于多电脑同时锁屏/解锁/状态同步）。 */
+    fun executeForPc(
+        context: Context,
+        profile: KeyVault.SavedPcProfile,
+        command: RemoteCommand,
+        port: Int = DEFAULT_PORT,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        allowBle: Boolean = false,
+        approval: UnlockApproval? = null,
+    ): RemoteStatusSnapshot {
+        val appCtx = context.applicationContext
+        val binding = KeyVault.captureBindingSnapshotForPc(appCtx, profile)
+            ?: return RemoteStatusSnapshot.failure("${profile.name} 密钥缺失，请重新配对")
+        return executeWithBinding(
+            appCtx = appCtx,
+            binding = binding,
+            host = binding.host,
+            command = command,
+            port = port,
+            timeoutMs = timeoutMs,
+            allowBle = allowBle,
+            approval = approval,
+            pcName = profile.name,
+        )
+    }
+
+    private fun executeWithBinding(
+        appCtx: Context,
+        binding: KeyVault.BindingSnapshot,
+        host: String,
+        command: RemoteCommand,
+        port: Int,
+        timeoutMs: Int,
+        allowBle: Boolean,
+        approval: UnlockApproval?,
+        pcName: String?,
+    ): RemoteStatusSnapshot {
         fun allowed(): Boolean {
             if (!KeyVault.isBindingCurrent(appCtx, binding)) return false
             if (command != RemoteCommand.UNLOCK_ONCE) return true
@@ -241,11 +281,11 @@ object PcControlClient {
         if (!allowed()) return RemoteStatusSnapshot.failure("身份验证已失效，请重新验证")
         val auth = object : HandshakeAuth {
             override fun verifyServerChallenge(challenge: ByteArray, serverMac: ByteArray): Boolean =
-                KeyVault.verifyServerChallenge(appCtx, challenge, serverMac)
+                KeyVault.verifyServerChallengeForPc(appCtx, binding.pcId, challenge, serverMac)
 
             override fun signCommand(cmd: Byte, challenge: ByteArray): ByteArray? =
                 synchronized(KeyVault) {
-                    if (allowed()) KeyVault.signRemoteCommand(appCtx, cmd, challenge) else null
+                    if (allowed()) KeyVault.signRemoteCommandForPc(appCtx, binding.pcId, cmd, challenge) else null
                 }
 
             override fun verifyServerResponse(
@@ -253,7 +293,7 @@ object PcControlClient {
                 cmd: Byte,
                 jsonBytes: ByteArray,
                 respMac: ByteArray,
-            ): Boolean = KeyVault.verifyServerResponse(appCtx, challenge, cmd, jsonBytes, respMac)
+            ): Boolean = KeyVault.verifyServerResponseForPc(appCtx, binding.pcId, challenge, cmd, jsonBytes, respMac)
         }
         val caps = TransportCapabilityDetector.detect(appCtx)
         val directHost = DirectWifi.host(appCtx)

@@ -1558,6 +1558,7 @@ class ProximityService : Service() {
         return Notification.Builder(this, CHANNEL)
             .setContentTitle("SynoConnect 运行中")
             .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(openMainPi)
             .setOngoing(true)
@@ -2098,25 +2099,29 @@ class ProximityService : Service() {
     private fun formatPcNotificationText(bleConnected: Boolean): String {
         val state = if (hasConfirmedLockReceipt()) BtpProtocol.PC_STATE_LOCKED else lastKnownPcLockState
         val activeName = KeyVault.activePcDisplayName(applicationContext)
-        val multiPc = KeyVault.listSavedPcs(applicationContext).count { !it.unboundByPc } > 1
+        val boundPcs = KeyVault.listSavedPcs(applicationContext).filter { !it.unboundByPc }
+        val multiPc = boundPcs.size > 1
         val bleSuffix = if (bleConnected) " · BLE 已连接" else ""
         if (multiPc) {
+            val activeB64 = KeyVault.pcId(applicationContext)?.let {
+                android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+            }
+            val perPcParts = boundPcs.mapNotNull { pc ->
+                val locked = pcLockStates[pc.pcIdB64]?.locked
+                    ?: if (pc.pcIdB64 == activeB64 && state != BtpProtocol.PC_STATE_UNKNOWN) {
+                        state == BtpProtocol.PC_STATE_LOCKED
+                    } else null
+                if (locked != null) "${pc.name}：${if (locked) "已锁定" else "已解锁"}" else null
+            }
+            if (perPcParts.isNotEmpty()) {
+                return perPcParts.joinToString(" · ") + bleSuffix
+            }
             val unlocked = lastUnlockedPcName ?: if (state == BtpProtocol.PC_STATE_UNLOCKED) activeName else null
             val locked = lastLockedPcName ?: if (state == BtpProtocol.PC_STATE_LOCKED) activeName else null
-            val parts = buildList {
-                if (state == BtpProtocol.PC_STATE_LOCKED) {
-                    add("${locked ?: activeName} 已锁定")
-                    if (unlocked != null) add("上台解锁：$unlocked")
-                } else if (state == BtpProtocol.PC_STATE_UNLOCKED) {
-                    add("${unlocked ?: activeName} 已解锁")
-                    if (locked != null) add("上台锁定：$locked")
-                } else if (unlocked != null || locked != null) {
-                    add("上台解锁：${unlocked ?: "—"} · 上台锁定：${locked ?: "—"}")
-                } else {
-                    add(if (bleConnected) "已连接 $activeName · 等待同步状态" else "正在广播，电脑可通过蓝牙确认手机在附近")
-                }
+            if (unlocked != null || locked != null) {
+                return "上台解锁：${unlocked ?: "—"} · 上台锁定：${locked ?: "—"}$bleSuffix"
             }
-            return parts.joinToString(" · ") + bleSuffix
+            return (if (bleConnected) "已连接 $activeName · 等待同步状态" else "正在广播，电脑可通过蓝牙确认手机在附近") + bleSuffix
         }
         return when (state) {
             BtpProtocol.PC_STATE_UNLOCKED -> "$activeName 已解锁$bleSuffix"
@@ -2233,13 +2238,13 @@ class ProximityService : Service() {
     }
 
     /** 根据挑战版本号自动分发 v1 (HMAC-SHA256) 或 v2 (ECDSA P-256) 应答。 */
-    private fun signChallengeByVersion(challenge: ByteArray, unlocked: Boolean): SignedResponse {
+    private fun signChallengeByVersion(challenge: ByteArray, unlocked: Boolean, remoteIp: String? = null): SignedResponse {
         if (challenge.size != BtpProtocol.CHALLENGE_LEN) {
             return SignedResponse.Declined("失败(挑战格式无效)")
         }
         return when (challenge[0]) {
             BtpProtocol.VERSION -> {
-                when (val r = KeyVault.respondV1(this, challenge, unlocked)) {
+                when (val r = KeyVault.respondV1ForIp(this, remoteIp, challenge, unlocked)) {
                     is KeyVault.V1RespondResult.Success -> SignedResponse.Ok(r.response, isV2 = false)
                     KeyVault.V1RespondResult.NotPaired -> SignedResponse.Declined("失败(未配对)")
                     KeyVault.V1RespondResult.InvalidChallenge -> SignedResponse.Declined("失败(挑战格式无效)")
@@ -2350,7 +2355,7 @@ class ProximityService : Service() {
         }
         val server = P2pChallengeServer(
             port = P2pChallengeServer.DEFAULT_PORT,
-            responder = ::handleTcpChallenge,
+            responder = { req -> handleTcpChallenge(req, null) },
             onStatus = { listening, err ->
                 isP2pListening = listening
                 if (!listening && err != null) {
@@ -2363,11 +2368,13 @@ class ProximityService : Service() {
                 }
                 notifyStateChanged()
             },
-            discoveryResponder = ::handleDiscovery,
+            discoveryResponder = { pcId, nonce, tsBytes, pcMac -> handleDiscovery(pcId, nonce, tsBytes, pcMac, null) },
             onPeerAuthenticated = { ip ->
                 KeyVault.recordAuthenticatedPcIp(applicationContext, ip)
                 notifyStateChanged()
             },
+            responderWithPeer = { req, ip -> handleTcpChallenge(req, ip) },
+            discoveryResponderWithPeer = { pcId, nonce, tsBytes, pcMac, ip -> handleDiscovery(pcId, nonce, tsBytes, pcMac, ip) },
         )
         if (server.start()) {
             p2pServer = server
@@ -2381,9 +2388,10 @@ class ProximityService : Service() {
         nonce: ByteArray,
         tsBytes: ByteArray,
         pcMac: ByteArray,
+        remoteIp: String? = null,
     ): ByteArray? {
         return try {
-            KeyVault.respondDiscovery(this, reqPcId, nonce, tsBytes, pcMac, P2pChallengeServer.DEFAULT_PORT)
+            KeyVault.respondDiscovery(this, reqPcId, nonce, tsBytes, pcMac, P2pChallengeServer.DEFAULT_PORT, remoteIp)
         } catch (e: Exception) {
             Log.e(TAG, "handleDiscovery 异常: ${e.javaClass.simpleName}: ${e.message}")
             null
@@ -2398,7 +2406,7 @@ class ProximityService : Service() {
         isP2pListening = false
     }
 
-    private fun handleTcpChallenge(challenge: ByteArray): ByteArray? {
+    private fun handleTcpChallenge(challenge: ByteArray, remoteIp: String? = null): ByteArray? {
         return try {
             val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             val unlocked = km != null && !km.isDeviceLocked
@@ -2406,7 +2414,7 @@ class ProximityService : Service() {
                 recordChallenge("已拒绝（要求手机解锁）", tcp = true)
                 return null
             }
-            when (val r = signChallengeByVersion(challenge, unlocked)) {
+            when (val r = signChallengeByVersion(challenge, unlocked, remoteIp)) {
                 is SignedResponse.Ok -> {
                     val state = if (unlocked) "已解锁" else "锁定"
                     val tag = if (r.isV2) "v2 " else ""
@@ -2646,7 +2654,21 @@ class ProximityService : Service() {
             else -> "电脑状态未知"
         }
 
-        internal fun updatePcLockState(locked: Boolean?, pcName: String? = null, detail: String? = null) {
+        internal data class PcLockEntry(
+            val pcIdB64: String,
+            val pcName: String,
+            val locked: Boolean,
+            val updatedAtMs: Long,
+        )
+
+        private val pcLockStates = java.util.concurrent.ConcurrentHashMap<String, PcLockEntry>()
+
+        internal fun updatePcLockState(
+            locked: Boolean?,
+            pcName: String? = null,
+            detail: String? = null,
+            pcIdB64: String? = null,
+        ) {
             if (locked == false) activeInstance?.confirmedLockReceipt = null
             val prev = lastKnownPcLockState
             val next = when (locked) {
@@ -2658,7 +2680,15 @@ class ProximityService : Service() {
             lastPcSyncMs = System.currentTimeMillis()
             val ctx = activeInstance?.applicationContext
             if (ctx != null && locked != null) {
-                val resolvedName = pcName?.takeIf { it.isNotBlank() } ?: KeyVault.activePcDisplayName(ctx)
+                val targetB64 = pcIdB64?.takeIf { it.isNotBlank() } ?: KeyVault.pcId(ctx)?.let {
+                    android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+                }
+                val resolvedName = pcName?.takeIf { it.isNotBlank() }
+                    ?: targetB64?.let { b64 -> KeyVault.listSavedPcs(ctx).firstOrNull { it.pcIdB64 == b64 }?.name }
+                    ?: KeyVault.activePcDisplayName(ctx)
+                if (!targetB64.isNullOrBlank()) {
+                    pcLockStates[targetB64] = PcLockEntry(targetB64, resolvedName, locked, System.currentTimeMillis())
+                }
                 if (locked) lastLockedPcName = resolvedName else lastUnlockedPcName = resolvedName
                 if (prev != next || detail != null) {
                     appendLockLog(ctx, resolvedName, locked, detail ?: if (locked) "电脑已锁定" else "电脑已解锁")

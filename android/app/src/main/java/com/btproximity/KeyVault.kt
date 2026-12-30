@@ -128,6 +128,24 @@ object KeyVault {
     }
 
     @Synchronized
+    fun captureBindingSnapshotForPc(ctx: Context, profile: SavedPcProfile): BindingSnapshot? {
+        if (pcId(ctx)?.let { b64(it) == profile.pcIdB64 } == true) {
+            return captureBindingSnapshot(ctx, resolvePcIp(ctx) ?: profile.ip)
+        }
+        val saved = listSavedPcs(ctx).firstOrNull { it.pcIdB64 == profile.pcIdB64 && !it.unboundByPc }
+            ?: return null
+        if (!hasKeyForPc(ctx, saved.pcIdB64)) return null
+        val id = try {
+            android.util.Base64.decode(saved.pcIdB64, android.util.Base64.NO_WRAP)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (id.size != 16) return null
+        val epoch = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("pairingEpoch", 1L)
+        return BindingSnapshot(id, saved.pcIdB64, epoch, saved.ip.orEmpty(), savedProfileOnly = true)
+    }
+
+    @Synchronized
     fun isBindingCurrent(ctx: Context, snapshot: BindingSnapshot): Boolean {
         val ep = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("pairingEpoch", 1L)
         if (ep != snapshot.epoch) return false
@@ -313,11 +331,30 @@ object KeyVault {
 
     /** 原子性地读取 pcId 并使用 Keystore 密钥生成 v1 应答，防止与 unpair/re-pair 交错。 */
     @Synchronized
-    fun respondV1(ctx: Context, challenge: ByteArray, unlocked: Boolean): V1RespondResult {
+    fun respondV1(ctx: Context, challenge: ByteArray, unlocked: Boolean): V1RespondResult =
+        respondV1ForPcId(ctx, pcId(ctx), challenge, unlocked)
+
+    /** 优先按来访局域网 IP 匹配已绑定电脑的密钥生成 v1 应答，支持多台电脑同时靠近/远离。 */
+    @Synchronized
+    fun respondV1ForIp(ctx: Context, remoteIp: String?, challenge: ByteArray, unlocked: Boolean): V1RespondResult {
+        val cleanIp = remoteIp?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanIp != null) {
+            val matched = listSavedPcs(ctx).firstOrNull { !it.unboundByPc && it.ip == cleanIp }
+            if (matched != null && hasKeyForPc(ctx, matched.pcIdB64)) {
+                val decoded = runCatching { android.util.Base64.decode(matched.pcIdB64, android.util.Base64.NO_WRAP) }.getOrNull()
+                if (decoded != null && decoded.size == 16) {
+                    return respondV1ForPcId(ctx, decoded, challenge, unlocked)
+                }
+            }
+        }
+        return respondV1ForPcId(ctx, pcId(ctx), challenge, unlocked)
+    }
+
+    private fun respondV1ForPcId(ctx: Context, id: ByteArray?, challenge: ByteArray, unlocked: Boolean): V1RespondResult {
         if (challenge.size != BtpProtocol.CHALLENGE_LEN || challenge[0] != BtpProtocol.VERSION) {
             return V1RespondResult.InvalidChallenge
         }
-        val id = pcId(ctx) ?: return V1RespondResult.NotPaired
+        if (id == null) return V1RespondResult.NotPaired
         return try {
             val resp = BtpProtocol.respond({ m -> hmacFor(ctx, id, m) }, id, challenge, unlocked)
                 ?: return V1RespondResult.InvalidChallenge
@@ -336,6 +373,7 @@ object KeyVault {
         tsBytes: ByteArray,
         pcMac: ByteArray,
         port: Int,
+        remoteIp: String? = null,
     ): ByteArray? {
         if (reqPcId.size != 16 || nonce.size != 16 || tsBytes.size != 8 || pcMac.size != 32 || port !in 1..65535) {
             return null
@@ -346,6 +384,10 @@ object KeyVault {
             val expectedPcMac = hmacFor(ctx, matched, reqSigned)
             if (expectedPcMac.size != 32 || !MessageDigest.isEqual(expectedPcMac, pcMac)) {
                 return null
+            }
+            val cleanIp = remoteIp?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanIp != null) {
+                updateSavedPcIpLocked(ctx, b64(matched), cleanIp)
             }
             autoActivateMatchedPcLocked(ctx, matched)
             val macInput = P2pChallengeServer.buildDiscoveryMacInput(matched, nonce, port)
@@ -358,12 +400,15 @@ object KeyVault {
 
     /** 原子性地使用配对 pcId + Keystore HMAC 密钥校验 Step 1 服务端身份 MAC (BTP1-SRV)。 */
     @Synchronized
-    fun verifyServerChallenge(ctx: Context, challenge: ByteArray, serverMac: ByteArray): Boolean {
-        if (challenge.size != BtpProtocol.CHALLENGE_LEN ||
+    fun verifyServerChallenge(ctx: Context, challenge: ByteArray, serverMac: ByteArray): Boolean =
+        verifyServerChallengeForPc(ctx, pcId(ctx), challenge, serverMac)
+
+    @Synchronized
+    fun verifyServerChallengeForPc(ctx: Context, id: ByteArray?, challenge: ByteArray, serverMac: ByteArray): Boolean {
+        if (id == null || challenge.size != BtpProtocol.CHALLENGE_LEN ||
             challenge[0] != BtpProtocol.VERSION ||
             serverMac.size != PcControlClient.MAC_LEN
         ) return false
-        val id = pcId(ctx) ?: return false
         return try {
             val expected = hmacFor(ctx, id, PcControlClient.buildServerChallengeMacInput(id, challenge))
             expected.size == PcControlClient.MAC_LEN && MessageDigest.isEqual(expected, serverMac)
@@ -374,9 +419,12 @@ object KeyVault {
 
     /** 原子性地使用配对 pcId + Keystore HMAC 密钥为 PC 远程控制命令签名 (BTP1-CMD)。 */
     @Synchronized
-    fun signRemoteCommand(ctx: Context, cmd: Byte, challenge: ByteArray): ByteArray? {
-        if (challenge.size != BtpProtocol.CHALLENGE_LEN || challenge[0] != BtpProtocol.VERSION) return null
-        val id = pcId(ctx) ?: return null
+    fun signRemoteCommand(ctx: Context, cmd: Byte, challenge: ByteArray): ByteArray? =
+        signRemoteCommandForPc(ctx, pcId(ctx), cmd, challenge)
+
+    @Synchronized
+    fun signRemoteCommandForPc(ctx: Context, id: ByteArray?, cmd: Byte, challenge: ByteArray): ByteArray? {
+        if (id == null || challenge.size != BtpProtocol.CHALLENGE_LEN || challenge[0] != BtpProtocol.VERSION) return null
         return try {
             val macInput = PcControlClient.buildCommandMacInput(cmd, id, challenge)
             val mac = hmacFor(ctx, id, macInput)
@@ -394,14 +442,23 @@ object KeyVault {
         cmd: Byte,
         jsonBytes: ByteArray,
         respMac: ByteArray,
+    ): Boolean = verifyServerResponseForPc(ctx, pcId(ctx), challenge, cmd, jsonBytes, respMac)
+
+    @Synchronized
+    fun verifyServerResponseForPc(
+        ctx: Context,
+        id: ByteArray?,
+        challenge: ByteArray,
+        cmd: Byte,
+        jsonBytes: ByteArray,
+        respMac: ByteArray,
     ): Boolean {
-        if (challenge.size != BtpProtocol.CHALLENGE_LEN ||
+        if (id == null || challenge.size != BtpProtocol.CHALLENGE_LEN ||
             challenge[0] != BtpProtocol.VERSION ||
             jsonBytes.isEmpty() ||
             jsonBytes.size > PcControlClient.MAX_RESPONSE_BYTES ||
             respMac.size != PcControlClient.MAC_LEN
         ) return false
-        val id = pcId(ctx) ?: return false
         return try {
             val expected = hmacFor(ctx, id, PcControlClient.buildServerResponseMacInput(id, challenge, cmd, jsonBytes))
             expected.size == PcControlClient.MAC_LEN && MessageDigest.isEqual(expected, respMac)
