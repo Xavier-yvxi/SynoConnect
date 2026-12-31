@@ -2613,18 +2613,29 @@ private fun ChromeDialogsHost(
 
     if (state.availableUpdate != null) {
         val up = state.availableUpdate!!
+        val url = up.downloadUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val onlineSource = when {
+            url == null -> null
+            url.contains("gitee.com", ignoreCase = true) -> "Gitee"
+            else -> "GitHub"
+        }
+        val sizeNote = if (up.fileSize > 0L) "（大小 ${"%.1f".format(up.fileSize / 1024.0 / 1024.0)} MB）" else ""
         AlertDialog(
             onDismissRequest = onDismissAppUpdate,
             icon = { Icon(Icons.Rounded.SystemUpdate, contentDescription = null) },
             title = { Text("发现新版本 ${up.versionName}" + if (up.versionCode > 0) " (Build ${up.versionCode})" else "") },
             text = {
                 Text(
-                    "已从配对电脑检测到新版安装包（大小 ${"%.1f".format(up.fileSize / 1024.0 / 1024.0)} MB），将通过 Wi-Fi Direct / P2P 加密直传并安装。"
+                    if (onlineSource != null) {
+                        "已从 $onlineSource 检测到新版安装包$sizeNote，将下载并在校验 SHA-256 与签名后安装。"
+                    } else {
+                        "已从配对电脑检测到新版安装包$sizeNote，将通过 Wi-Fi Direct / P2P 加密直传并安装。"
+                    }
                 )
             },
             confirmButton = {
                 Button(onClick = { onInstallAppUpdate(up) }) {
-                    Text(if (!up.downloadUrl.isNullOrBlank()) "GitHub 下载并安装" else "P2P 下载并安装")
+                    Text(if (onlineSource != null) "$onlineSource 下载并安装" else "P2P 下载并安装")
                 }
             },
             dismissButton = {
