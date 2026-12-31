@@ -21,7 +21,9 @@ public sealed record SynoSharePeer(
     string Platform,
     string Ip,
     int Port,
-    long SeenAtUtcMs);
+    long SeenAtUtcMs,
+    bool IsOwnDevice = false,
+    string? MatchedOwnerToken = null);
 
 public sealed record SynoShareOffer(
     string SenderId,
@@ -30,7 +32,8 @@ public sealed record SynoShareOffer(
     string FileName,
     long FileSize,
     string Sha256,
-    string RemoteIp);
+    string RemoteIp,
+    string? OwnerProof = null);
 
 public sealed record SynoShareOfferReply(bool Accepted, string? Reason = null);
 public sealed record SynoShareFinishReply(bool Saved, string? Message = null);
@@ -63,6 +66,7 @@ public sealed class SynoShareHost : IDisposable
 
     ShareVisibility _visibility = ShareVisibility.SelfOnly;
     long _everyoneUntilUtcMs;
+    readonly List<string> _ownerTokens = new();
     TcpListener? _tcp;
     UdpClient? _udp;
     Task? _tcpTask;
@@ -127,6 +131,50 @@ public sealed class SynoShareHost : IDisposable
         VisibilityChanged?.Invoke();
     }
 
+    public void SetOwnerTokens(IEnumerable<string> tokens)
+    {
+        lock (_gate)
+        {
+            _ownerTokens.Clear();
+            foreach (var tok in tokens)
+            {
+                var clean = tok?.Trim();
+                if (clean is { Length: 64 } && clean.All(Uri.IsHexDigit) && !_ownerTokens.Contains(clean, StringComparer.OrdinalIgnoreCase))
+                    _ownerTokens.Add(clean.ToLowerInvariant());
+            }
+        }
+    }
+
+    static string ComputeOwnerProof(string ownerToken, string scope, string id, string nonceOrSha)
+    {
+        var key = Encoding.UTF8.GetBytes(ownerToken.ToLowerInvariant());
+        var msg = Encoding.UTF8.GetBytes($"SYNO_SHARE_OWN|{scope}|{id}|{nonceOrSha}");
+        return Convert.ToHexString(HMACSHA256.HashData(key, msg)).ToLowerInvariant();
+    }
+
+    string? MatchOwnerProof(string scope, string id, string nonceOrSha, IEnumerable<string> proofs)
+    {
+        List<string> snapshot;
+        lock (_gate)
+        {
+            if (_ownerTokens.Count == 0) return null;
+            snapshot = new List<string>(_ownerTokens);
+        }
+        foreach (var tok in snapshot)
+        {
+            var expected = ComputeOwnerProof(tok, scope, id, nonceOrSha);
+            var expectedBytes = Encoding.ASCII.GetBytes(expected);
+            foreach (var candidate in proofs)
+            {
+                if (string.IsNullOrWhiteSpace(candidate) || candidate.Length != expected.Length) continue;
+                var candBytes = Encoding.ASCII.GetBytes(candidate.ToLowerInvariant());
+                if (CryptographicOperations.FixedTimeEquals(expectedBytes, candBytes))
+                    return tok;
+            }
+        }
+        return null;
+    }
+
     public ShareVisibility CycleVisibility()
     {
         var (cur, _) = GetVisibility();
@@ -181,7 +229,27 @@ public sealed class SynoShareHost : IDisposable
                 if (string.Equals(senderId, _deviceId, StringComparison.Ordinal)) continue;
 
                 var (vis, _) = GetVisibility();
-                if (vis != ShareVisibility.Everyone10Min) continue;
+                if (vis == ShareVisibility.Off) continue;
+
+                string? matchedTok = null;
+                var nonce = root.TryGetProperty("nonce", out var nEl) ? nEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(senderId) && !string.IsNullOrWhiteSpace(nonce) &&
+                    root.TryGetProperty("ownerProofs", out var opEl) && opEl.ValueKind == JsonValueKind.Array)
+                {
+                    var proofs = new List<string>();
+                    foreach (var p in opEl.EnumerateArray())
+                    {
+                        if (p.ValueKind == JsonValueKind.String && p.GetString() is { } s)
+                            proofs.Add(s);
+                    }
+                    matchedTok = MatchOwnerProof("DISC", senderId, nonce, proofs);
+                }
+
+                if (vis == ShareVisibility.SelfOnly && matchedTok is null) continue;
+
+                var ownerReply = matchedTok is not null && !string.IsNullOrWhiteSpace(nonce)
+                    ? ComputeOwnerProof(matchedTok, "HERE", _deviceId, nonce)
+                    : null;
 
                 var replyJson = JsonSerializer.Serialize(new
                 {
@@ -190,6 +258,8 @@ public sealed class SynoShareHost : IDisposable
                     deviceName = _getDeviceName(),
                     platform = "Windows",
                     port = Port,
+                    ownDevice = matchedTok is not null,
+                    ownerReply,
                 }, JsonOpts);
                 var bytes = Encoding.UTF8.GetBytes(replyJson);
                 await udp.SendAsync(bytes, bytes.Length, pkt.RemoteEndPoint).ConfigureAwait(false);
@@ -243,10 +313,21 @@ public sealed class SynoShareHost : IDisposable
                 }
 
                 var (vis, _) = GetVisibility();
-                if (vis != ShareVisibility.Everyone10Min)
+                if (vis == ShareVisibility.Off)
                 {
-                    await WriteFrameJsonAsync(stream, new SynoShareOfferReply(false, "对方未开启对所有人可见"), ct).ConfigureAwait(false);
+                    await WriteFrameJsonAsync(stream, new SynoShareOfferReply(false, "对方已关闭 Syno互传"), ct).ConfigureAwait(false);
                     return;
+                }
+                if (vis == ShareVisibility.SelfOnly)
+                {
+                    var matched = !string.IsNullOrWhiteSpace(offerRaw.OwnerProof)
+                        ? MatchOwnerProof("OFFER", offerRaw.SenderId ?? "", offerRaw.Sha256, [offerRaw.OwnerProof])
+                        : null;
+                    if (matched is null)
+                    {
+                        await WriteFrameJsonAsync(stream, new SynoShareOfferReply(false, "对方未开启对所有人可见"), ct).ConfigureAwait(false);
+                        return;
+                    }
                 }
 
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address is { } addr
@@ -316,10 +397,18 @@ public sealed class SynoShareHost : IDisposable
         string selfName,
         int port = DefaultPort,
         int timeoutMs = 1500,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<string>? ownerTokens = null)
     {
         var peers = new Dictionary<string, SynoSharePeer>(StringComparer.Ordinal);
         using var udp = new UdpClient(0) { EnableBroadcast = true };
+        var validTokens = ownerTokens?
+            .Where(t => t is { Length: 64 } && t.All(Uri.IsHexDigit))
+            .Select(t => t.ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .ToList() ?? [];
+        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        var proofs = validTokens.Select(t => ComputeOwnerProof(t, "DISC", selfId, nonce)).ToList();
         var payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
         {
             type = "SYNO_SHARE_DISC",
@@ -327,6 +416,8 @@ public sealed class SynoShareHost : IDisposable
             senderName = selfName,
             platform = "Windows",
             port,
+            nonce,
+            ownerProofs = proofs,
         }, JsonOpts));
 
         var targets = new HashSet<IPAddress> { IPAddress.Broadcast };
@@ -371,10 +462,30 @@ public sealed class SynoShareHost : IDisposable
                 var plat = root.TryGetProperty("platform", out var pEl) ? pEl.GetString() : "SynoConnect";
                 int peerPort = root.TryGetProperty("port", out var portEl) ? portEl.GetInt32() : DefaultPort;
                 if (string.IsNullOrWhiteSpace(id) || id == selfId) continue;
+                var ownerReply = root.TryGetProperty("ownerReply", out var orEl) ? orEl.GetString() : null;
+                string? matchedTok = null;
+                if (!string.IsNullOrWhiteSpace(ownerReply))
+                {
+                    foreach (var tok in validTokens)
+                    {
+                        var expected = ComputeOwnerProof(tok, "HERE", id, nonce);
+                        if (CryptographicOperations.FixedTimeEquals(
+                                Encoding.ASCII.GetBytes(expected),
+                                Encoding.ASCII.GetBytes(ownerReply.ToLowerInvariant())))
+                        {
+                            matchedTok = tok;
+                            break;
+                        }
+                    }
+                }
                 var ip = pkt.RemoteEndPoint.Address.IsIPv4MappedToIPv6
                     ? pkt.RemoteEndPoint.Address.MapToIPv4().ToString()
                     : pkt.RemoteEndPoint.Address.ToString();
-                peers[id] = new SynoSharePeer(id, name ?? ip, plat ?? "SynoConnect", ip, peerPort, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                peers[id] = new SynoSharePeer(
+                    id, name ?? ip, plat ?? "SynoConnect", ip, peerPort,
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    IsOwnDevice: matchedTok is not null,
+                    MatchedOwnerToken: matchedTok);
             }
             catch { break; }
         }
@@ -387,7 +498,8 @@ public sealed class SynoShareHost : IDisposable
         string senderId,
         string senderName,
         string filePath,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? ownerToken = null)
     {
         var fi = new FileInfo(filePath);
         if (!fi.Exists) return (false, "文件不存在");
@@ -403,7 +515,10 @@ public sealed class SynoShareHost : IDisposable
         await client.ConnectAsync(targetIp, targetPort, connectCts.Token).ConfigureAwait(false);
         using var stream = client.GetStream();
 
-        var offer = new SynoShareOffer(senderId, senderName, "Windows", fi.Name, fi.Length, sha256, "");
+        var ownerProof = !string.IsNullOrWhiteSpace(ownerToken)
+            ? ComputeOwnerProof(ownerToken, "OFFER", senderId, sha256)
+            : null;
+        var offer = new SynoShareOffer(senderId, senderName, "Windows", fi.Name, fi.Length, sha256, "", ownerProof);
         await WriteFrameJsonAsync(stream, offer, ct).ConfigureAwait(false);
 
         using var confirmCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

@@ -1286,6 +1286,12 @@ object InterconnectClient {
     fun findPc(context: Context, host: String): InterconnectResult =
         execute(context, host, OP_FIND_PC, phoneMeta(context), null, timeoutMs = 5000)
 
+    fun shareOwnerToken(context: Context): String {
+        val raw = "syno-owner:" + SynoShareManager.deviceId(context)
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
     fun sendDeviceStatus(
         context: Context,
         host: String,
@@ -1304,6 +1310,7 @@ object InterconnectClient {
             put("bluetooth6Supported", caps.bluetooth6Supported)
             put("wifiAwareSupported", caps.wifiAwareSupported)
             put("bluetoothVersion", caps.bluetoothLabel)
+            put("shareOwnerToken", shareOwnerToken(context))
         }.toString()
         val binding = targetBinding ?: KeyVault.captureBindingSnapshot(context, host)
             ?: return InterconnectResult(ok = false, message = "尚未配对")

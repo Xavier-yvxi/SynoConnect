@@ -957,6 +957,7 @@ public sealed partial class MainWindow : Window
                     : JsonSerializer.Deserialize<DeviceStatusMeta>(req.JsonMeta, InterconnectProtocol.JsonOptions);
                 if (st is not null)
                 {
+                    RegisterSynoShareOwnerToken(st.ShareOwnerToken);
                     try
                     {
                         Directory.CreateDirectory(SystemBridge.DataDir);

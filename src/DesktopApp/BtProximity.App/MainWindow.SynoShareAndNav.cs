@@ -14,11 +14,38 @@ public sealed partial class MainWindow
     SynoShareHost? _synoShareHost;
     bool _updatingShareCombo;
     string _synoShareDeviceId = "";
+    readonly List<string> _synoShareOwnerTokens = new();
     readonly List<NavigationViewItem> _defaultNavItems = new();
     NavMenuPrefs _navPrefs = new([], []);
 
     static string NavPrefsPath => Path.Combine(SystemBridge.DataDir, "ui_nav_prefs.json");
     static string SynoShareIdPath => Path.Combine(SystemBridge.DataDir, "synoshare_id.txt");
+    static string SynoShareOwnersPath => Path.Combine(SystemBridge.DataDir, "synoshare_owners.txt");
+
+    void RegisterSynoShareOwnerToken(string? token)
+    {
+        var clean = token?.Trim().ToLowerInvariant();
+        if (clean is not { Length: 64 } || !clean.All(Uri.IsHexDigit)) return;
+        lock (_synoShareOwnerTokens)
+        {
+            if (_synoShareOwnerTokens.Contains(clean, StringComparer.Ordinal)) return;
+            _synoShareOwnerTokens.Insert(0, clean);
+            if (_synoShareOwnerTokens.Count > 16)
+                _synoShareOwnerTokens.RemoveRange(16, _synoShareOwnerTokens.Count - 16);
+            try
+            {
+                Directory.CreateDirectory(SystemBridge.DataDir);
+                File.WriteAllLines(SynoShareOwnersPath, _synoShareOwnerTokens);
+            }
+            catch { }
+            _synoShareHost?.SetOwnerTokens(_synoShareOwnerTokens);
+        }
+    }
+
+    List<string> GetSynoShareOwnerTokensSnapshot()
+    {
+        lock (_synoShareOwnerTokens) return new List<string>(_synoShareOwnerTokens);
+    }
 
     void InitSynoShareAndNav()
     {
@@ -66,6 +93,20 @@ public sealed partial class MainWindow
             {
                 if (!_closed) UpdateSynoShareUi();
             });
+            if (File.Exists(SynoShareOwnersPath))
+            {
+                lock (_synoShareOwnerTokens)
+                {
+                    _synoShareOwnerTokens.Clear();
+                    foreach (var line in File.ReadAllLines(SynoShareOwnersPath))
+                    {
+                        var clean = line.Trim().ToLowerInvariant();
+                        if (clean is { Length: 64 } && clean.All(Uri.IsHexDigit) && !_synoShareOwnerTokens.Contains(clean, StringComparer.Ordinal))
+                            _synoShareOwnerTokens.Add(clean);
+                    }
+                    _synoShareHost.SetOwnerTokens(_synoShareOwnerTokens);
+                }
+            }
             _synoShareHost.Start();
             UpdateSynoShareUi();
         }
@@ -219,11 +260,6 @@ public sealed partial class MainWindow
                     .OrderByDescending(kv => kv.Value.LastSeen)
                     .ToList();
             }
-            if (ownDevices.Count == 0)
-            {
-                SharePeersPanel.Children.Add(new TextBlock { Text = "当前为「仅对自己设备可见」，暂未发现已配对的在线自有设备（不扫描陌生人设备）。", FontSize = 12 });
-                return;
-            }
             foreach (var dev in ownDevices)
             {
                 var row = new Grid { ColumnSpacing = 10 };
@@ -243,6 +279,50 @@ public sealed partial class MainWindow
                 row.Children.Add(sendBtn);
                 SharePeersPanel.Children.Add(WrapSharePeerCard(row));
             }
+            BtnScanSharePeers.IsEnabled = false;
+            var scanningHint = new TextBlock { Text = "正在扫描同一局域网内的其他自有电脑…", FontSize = 12 };
+            SharePeersPanel.Children.Add(scanningHint);
+            try
+            {
+                var selfName = EffectiveLocalSendAlias();
+                var ownPeers = (await SynoShareHost.DiscoverPeersAsync(
+                        _synoShareDeviceId, selfName, ownerTokens: GetSynoShareOwnerTokensSnapshot()))
+                    .Where(p => p.IsOwnDevice)
+                    .ToList();
+                SharePeersPanel.Children.Remove(scanningHint);
+                foreach (var peer in ownPeers)
+                {
+                    var row = new Grid { ColumnSpacing = 10 };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var label = new TextBlock
+                    {
+                        Text = $"我的设备 · {peer.DeviceName} ({peer.Platform} · {peer.Ip})",
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                    };
+                    var sendBtn = new Button { Content = "发送文件" };
+                    sendBtn.Click += async (_, _) => await SendFileToSharePeerAsync(peer);
+                    Grid.SetColumn(label, 0);
+                    Grid.SetColumn(sendBtn, 1);
+                    row.Children.Add(label);
+                    row.Children.Add(sendBtn);
+                    SharePeersPanel.Children.Add(WrapSharePeerCard(row));
+                }
+                if (ownDevices.Count == 0 && ownPeers.Count == 0)
+                {
+                    SharePeersPanel.Children.Add(new TextBlock
+                    {
+                        Text = "当前为「仅对自己设备可见」，暂未发现已配对手机或其他自有电脑（需同一部手机连接过两台电脑以同步自有设备凭据，或临时开启「所有人可见」）。",
+                        FontSize = 12,
+                        TextWrapping = TextWrapping.Wrap,
+                    });
+                }
+            }
+            finally
+            {
+                BtnScanSharePeers.IsEnabled = true;
+            }
             return;
         }
 
@@ -251,7 +331,8 @@ public sealed partial class MainWindow
         try
         {
             var selfName = EffectiveLocalSendAlias();
-            var peers = await SynoShareHost.DiscoverPeersAsync(_synoShareDeviceId, selfName);
+            var peers = await SynoShareHost.DiscoverPeersAsync(
+                _synoShareDeviceId, selfName, ownerTokens: GetSynoShareOwnerTokensSnapshot());
             SharePeersPanel.Children.Clear();
             if (peers.Count == 0)
             {
@@ -263,9 +344,10 @@ public sealed partial class MainWindow
                 var row = new Grid { ColumnSpacing = 10 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var prefix = peer.IsOwnDevice ? "我的设备 · " : "";
                 var label = new TextBlock
                 {
-                    Text = $"{peer.DeviceName} ({peer.Platform} · {peer.Ip})",
+                    Text = $"{prefix}{peer.DeviceName} ({peer.Platform} · {peer.Ip})",
                     VerticalAlignment = VerticalAlignment.Center,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 };
@@ -294,7 +376,8 @@ public sealed partial class MainWindow
 
         var selfName = EffectiveLocalSendAlias();
         ShowInfoBar(InterconnectStatusBar, true, $"正在等待 {peer.DeviceName} 确认接收 {file.Name}…");
-        var (ok, msg) = await SynoShareHost.SendFileAsync(peer.Ip, peer.Port, _synoShareDeviceId, selfName, file.Path);
+        var (ok, msg) = await SynoShareHost.SendFileAsync(
+            peer.Ip, peer.Port, _synoShareDeviceId, selfName, file.Path, ownerToken: peer.MatchedOwnerToken);
         ShowInfoBar(InterconnectStatusBar, ok, msg);
     }
 

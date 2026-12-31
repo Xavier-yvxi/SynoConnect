@@ -120,7 +120,8 @@ public sealed record DeviceStatusMeta(
     string? DeviceName = null,
     bool? Bluetooth6Supported = null,
     bool? WifiAwareSupported = null,
-    string? BluetoothVersion = null);
+    string? BluetoothVersion = null,
+    string? ShareOwnerToken = null);
 
 public sealed record ClipboardImageMeta(
     string? FileName = null,
