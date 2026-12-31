@@ -132,6 +132,9 @@ data class ChromeUiState(
     val lastPcIp: String? = null,
     val savedPcs: List<KeyVault.SavedPcProfile> = emptyList(),
     val showOnboarding: Boolean = false,
+    val updateBusy: Boolean = false,
+    val updateStatusText: String? = null,
+    val updateProgress: Float? = null,
 )
 
 @Immutable
@@ -206,6 +209,7 @@ data class SettingsUiState(
     val lastPcIp: String? = null,
     val updateBusy: Boolean = false,
     val updateStatusText: String? = null,
+    val updateProgress: Float? = null,
 )
 
 @Stable
@@ -248,6 +252,7 @@ private data class KeystoreSnapshot(
     val interconnectProgressText: String? = null,
     val updateBusy: Boolean = false,
     val updateStatusText: String? = null,
+    val updateProgress: Float? = null,
     val availableUpdate: InterconnectClient.AppUpdateCheckResult? = null,
 )
 
@@ -957,17 +962,27 @@ private object KeystoreWorker {
         updateSnapshot {
             it.copy(
                 updateBusy = true,
-                updateStatusText = if (fromGitHub) "正在从发布渠道下载 v${info.versionName}…" else "正在通过 Wi-Fi Direct / P2P 下载 v${info.versionName}…"
+                updateProgress = 0f,
+                updateStatusText = if (fromGitHub) "正在连接发布渠道下载 v${info.versionName}…" else "正在通过 Wi-Fi Direct / P2P 下载 v${info.versionName}…"
             )
         }
         runNet {
             val apk = if (fromGitHub) {
-                InterconnectClient.downloadGitHubApk(appCtx, info.downloadUrl!!, info.sha256, info.fileSize)
+                InterconnectClient.downloadGitHubApk(appCtx, info.downloadUrl!!, info.sha256, info.fileSize) { done, total ->
+                    val text = if (total > 0L) {
+                        val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
+                        "正在下载 v${info.versionName}… $pct% (${"%.1f".format(done / 1048576.0)} / ${"%.1f".format(total / 1048576.0)} MB)"
+                    } else {
+                        "正在下载 v${info.versionName}… ${"%.1f".format(done / 1048576.0)} MB"
+                    }
+                    val ratio = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                    updateSnapshot { it.copy(updateProgress = ratio, updateStatusText = text) }
+                }
             } else {
                 val host = resolveOrDiscoverHost(appCtx)
                 if (host.isNullOrBlank()) {
                     updateSnapshot(KeystoreEvent.ToastMessage("未发现配对电脑 IP")) {
-                        it.copy(updateBusy = false, updateStatusText = "未发现配对电脑 IP")
+                        it.copy(updateBusy = false, updateProgress = null, updateStatusText = "未发现配对电脑 IP")
                     }
                     return@runNet
                 }
@@ -975,28 +990,28 @@ private object KeystoreWorker {
             }
             if (apk == null) {
                 updateSnapshot(KeystoreEvent.ToastMessage("下载更新失败或校验不通过")) {
-                    it.copy(updateBusy = false, updateStatusText = "下载失败")
+                    it.copy(updateBusy = false, updateProgress = null, updateStatusText = "下载失败")
                 }
                 return@runNet
             }
             if (!InterconnectClient.matchesInstalledApp(appCtx, apk, info)) {
                 apk.delete()
                 val msg = "安装包的包名、版本或签名校验失败，已停止更新"
-                updateSnapshot(KeystoreEvent.ToastMessage(msg)) { it.copy(updateBusy = false, updateStatusText = msg) }
+                updateSnapshot(KeystoreEvent.ToastMessage(msg)) { it.copy(updateBusy = false, updateProgress = null, updateStatusText = msg) }
                 return@runNet
             }
             if (appCtx.rootSilentUpdate && RootHelper.isRootAvailable()) {
-                updateSnapshot { it.copy(updateStatusText = "检测到 Root，正在静默安装 v${info.versionName}…") }
+                updateSnapshot { it.copy(updateProgress = 1f, updateStatusText = "检测到 Root，正在静默安装 v${info.versionName}…") }
                 val suRes = RootHelper.silentInstallUpdate(appCtx, apk)
                 if (suRes.ok) {
                     updateSnapshot(KeystoreEvent.ToastMessage("正在通过 Root 静默安装，完成后自动重启")) {
-                        it.copy(updateBusy = false, availableUpdate = null, updateStatusText = suRes.stdout)
+                        it.copy(updateBusy = false, updateProgress = null, availableUpdate = null, updateStatusText = suRes.stdout)
                     }
                     return@runNet
                 }
             }
             updateSnapshot {
-                it.copy(updateBusy = false, availableUpdate = null, updateStatusText = "下载完成，正在拉起安装…")
+                it.copy(updateBusy = false, updateProgress = null, availableUpdate = null, updateStatusText = "下载完成，正在拉起安装…")
             }
             Handler(Looper.getMainLooper()).post {
                 try {
@@ -1611,6 +1626,7 @@ class MainActivity : ComponentActivity() {
                 autoClipboardSync = autoClipboardSync,
                 updateBusy = snap.updateBusy,
                 updateStatusText = snap.updateStatusText,
+                updateProgress = snap.updateProgress,
             )
         }
         uiStore.chrome.updateIfChanged { cur ->
@@ -1618,6 +1634,9 @@ class MainActivity : ComponentActivity() {
                 paired = snap.paired,
                 lastPcIp = resolvedIp,
                 availableUpdate = snap.availableUpdate,
+                updateBusy = snap.updateBusy,
+                updateStatusText = snap.updateStatusText,
+                updateProgress = snap.updateProgress,
             )
             when (event) {
                 is KeystoreEvent.ErrorDialog -> base.copy(
@@ -1766,6 +1785,7 @@ class MainActivity : ComponentActivity() {
                             lastPcIp = resolvedIp,
                             updateBusy = snap.updateBusy,
                             updateStatusText = snap.updateStatusText,
+                            updateProgress = snap.updateProgress,
                         )
                     }
                 }
@@ -2625,17 +2645,36 @@ private fun ChromeDialogsHost(
             icon = { Icon(Icons.Rounded.SystemUpdate, contentDescription = null) },
             title = { Text("发现新版本 ${up.versionName}" + if (up.versionCode > 0) " (Build ${up.versionCode})" else "") },
             text = {
-                Text(
-                    if (onlineSource != null) {
-                        "已从 $onlineSource 检测到新版安装包$sizeNote，将下载并在校验 SHA-256 与签名后安装。"
-                    } else {
-                        "已从配对电脑检测到新版安装包$sizeNote，将通过 Wi-Fi Direct / P2P 加密直传并安装。"
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        if (onlineSource != null) {
+                            "已从 $onlineSource 检测到新版安装包$sizeNote，将下载并在校验 SHA-256 与签名后安装。"
+                        } else {
+                            "已从配对电脑检测到新版安装包$sizeNote，将通过 Wi-Fi Direct / P2P 加密直传并安装。"
+                        }
+                    )
+                    if (state.updateBusy) {
+                        val p = state.updateProgress
+                        if (p != null) {
+                            LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        if (!state.updateStatusText.isNullOrBlank()) {
+                            Text(state.updateStatusText, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                        }
                     }
-                )
+                }
             },
             confirmButton = {
-                Button(onClick = { onInstallAppUpdate(up) }) {
-                    Text(if (onlineSource != null) "$onlineSource 下载并安装" else "P2P 下载并安装")
+                Button(onClick = { onInstallAppUpdate(up) }, enabled = !state.updateBusy) {
+                    Text(
+                        when {
+                            state.updateBusy -> "正在下载…"
+                            onlineSource != null -> "$onlineSource 下载并安装"
+                            else -> "P2P 下载并安装"
+                        }
+                    )
                 }
             },
             dismissButton = {
@@ -4631,6 +4670,14 @@ private fun SettingsScreen(
             }
             if (!state.updateStatusText.isNullOrBlank()) {
                 Text(state.updateStatusText, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+            }
+            if (state.updateBusy) {
+                val p = state.updateProgress
+                if (p != null) {
+                    LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
             }
             Button(
                 onClick = onCheckAppUpdate,

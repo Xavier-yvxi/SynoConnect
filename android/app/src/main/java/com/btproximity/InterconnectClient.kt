@@ -1134,7 +1134,13 @@ object InterconnectClient {
         return toHexLower(actual).equals(expected.trim(), ignoreCase = true)
     }
 
-    fun downloadGitHubApk(context: Context, downloadUrl: String, expectedSha256: String, expectedSize: Long): File? {
+    fun downloadGitHubApk(
+        context: Context,
+        downloadUrl: String,
+        expectedSha256: String,
+        expectedSize: Long,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): File? {
         if (!validUpdateHash(expectedSha256) ||
             !isAllowedUpdateUrl(downloadUrl)) return null
         var connection: java.net.HttpURLConnection? = null
@@ -1148,10 +1154,14 @@ object InterconnectClient {
                 setRequestProperty("User-Agent", "SynoConnect-Android")
             }
             if (conn.responseCode !in 200..299) return null
+            val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: expectedSize.coerceAtLeast(0L)
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
             val out = File.createTempFile("synoconnect-", ".part", dir)
             partial = out
             val md = MessageDigest.getInstance("SHA-256")
+            var downloaded = 0L
+            var lastNotifyMs = 0L
+            onProgress?.invoke(0L, totalBytes)
             conn.inputStream.use { inp ->
                 FileOutputStream(out).use { fos ->
                     val buf = ByteArray(65536)
@@ -1160,6 +1170,12 @@ object InterconnectClient {
                         if (n <= 0) break
                         md.update(buf, 0, n)
                         fos.write(buf, 0, n)
+                        downloaded += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastNotifyMs >= 100L || (totalBytes > 0L && downloaded >= totalBytes)) {
+                            lastNotifyMs = now
+                            onProgress?.invoke(downloaded, totalBytes)
+                        }
                     }
                 }
             }
