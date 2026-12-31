@@ -572,15 +572,17 @@ object KeyVault {
     }
 
     /** 校验并解析 BLE PC->Phone 锁屏状态同步帧 (BTP1-PCST, 58B)，支持匹配任意已绑定电脑并自动切换。 */
+    data class VerifiedPcState(val pcIdB64: String, val state: Byte)
+
     @Synchronized
-    fun verifyPcStateSync(ctx: Context, packet: ByteArray): Byte? {
+    fun verifyPcStateSync(ctx: Context, packet: ByteArray): VerifiedPcState? {
         if (packet.size != BtpProtocol.PC_STATE_LEN) return null
         val pktPcId = packet.copyOfRange(9, 25)
         val matched = allBoundPcIdsLocked(ctx).firstOrNull { MessageDigest.isEqual(it, pktPcId) } ?: return null
         val state = BtpProtocol.verifyAndParsePcState(packet, matched) { msg -> hmacFor(ctx, matched, msg) } ?: return null
-        autoActivateMatchedPcLocked(ctx, matched)
-        clearUnboundFlagLocked(ctx, b64(matched))
-        return state.takeIf { pcId(ctx)?.contentEquals(matched) == true }
+        val id = b64(matched)
+        clearUnboundFlagLocked(ctx, id)
+        return VerifiedPcState(id, state)
     }
 
     /** 处理电脑发来的 BLE 解绑通知帧：仅当该 pcId 确实在本机已绑定列表中时标记为已被电脑解绑并返回电脑名称。 */
@@ -746,9 +748,11 @@ object KeyVault {
                                 if (!isBindingCurrent(appCtx, snapshot)) return null
                                 if (directNetwork != null || DirectWifi.host(ctx) == senderIp) return senderIp
                                 updateSavedPcIpLocked(appCtx, snapshot.pcIdB64, senderIp)
-                                appCtx.lastPcIp = senderIp
+                                if (!snapshot.savedProfileOnly) {
+                                    appCtx.lastPcIp = senderIp
+                                    ProximityService.updateLastPeerIp(senderIp)
+                                }
                             }
-                            ProximityService.updateLastPeerIp(senderIp)
                             return senderIp
                         }
                     }

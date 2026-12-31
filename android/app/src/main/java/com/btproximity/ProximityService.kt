@@ -109,6 +109,8 @@ class ProximityService : Service() {
     private var savedAlarmVolume: Int = -1
     @Volatile
     private var lastDeviceStatusPushMs: Long = 0L
+    private var nextBackgroundPc = 0
+    private val backgroundPcPollRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var confirmedLockReceipt: KeyVault.BindingSnapshot? = null
     @Volatile
     private var torchBlinkThread: Thread? = null
@@ -265,6 +267,7 @@ class ProximityService : Service() {
                 try {
                     val host = KeyVault.resolvePcIp(this) ?: KeyVault.discoverPcIpThrottled(this)
                     if (KeyVault.isPaired(this) && host != null) {
+                        pollInterconnectInbox(host)
                         if (autoClipboardSync) {
                             val localClip = readLocalClipboardSafely()
                             if (ClipboardSyncFilter.shouldPushLocalClipboard(localClip, lastAppliedRemoteClip, lastPushedLocalClip)) {
@@ -273,11 +276,10 @@ class ProximityService : Service() {
                                 syncClipboardOnce(ClipboardSyncClient.OP_PULL_ONLY, null)
                             }
                         }
-                        pollInterconnectInbox(host)
                         if (retryExhaustedAcksRequested.getAndSet(false)) retryExhaustedAcksNow()
-                        maybePushDeviceStatus(host)
                     }
                     if (KeyVault.isPaired(this)) {
+                        maybePushDeviceStatus(host)
                         maybePollPcLockStaleness()
                     }
                 } catch (_: Exception) {
@@ -705,6 +707,28 @@ class ProximityService : Service() {
         }
     }
 
+    private fun receiveLockReceipt(binding: KeyVault.BindingSnapshot, item: PcInboxItem) {
+        val ctx = applicationContext
+        if (!KeyVault.isBindingCurrent(ctx, binding)) return
+        val prefs = ctx.getSharedPreferences("lock_receipt_cursors", MODE_PRIVATE)
+        val cursorKey = binding.pcIdB64
+        val event = item.fileId?.toLongOrNull() ?: item.seq
+        if (event <= prefs.getLong(cursorKey, 0L)) return
+        val pcName = KeyVault.listSavedPcs(ctx).firstOrNull { it.pcIdB64 == binding.pcIdB64 }?.name
+            ?: KeyVault.activePcDisplayName(ctx)
+        val now = System.currentTimeMillis()
+        val latestState = pcLockStates[binding.pcIdB64]
+        val isRecent = now - event in -5_000L..30_000L
+        val superseded = latestState?.let { !it.locked && it.updatedAtMs >= event } == true
+        if (isRecent && !superseded) {
+            if (!binding.savedProfileOnly) confirmedLockReceipt = binding
+            updatePcLockState(true, pcName = pcName, detail = item.url ?: "电脑已锁屏", pcIdB64 = binding.pcIdB64)
+        }
+        val message = if (isRecent && !superseded) item.url ?: "已收到锁屏回执" else "补收到此前的锁屏回执"
+        showInboxNotification("电脑已锁屏", "$pcName · $message", Intent(this, MainActivity::class.java))
+        prefs.edit().putLong(cursorKey, event).apply()
+    }
+
     private fun pollInterconnectInbox(host: String) {
         val snap = KeyVault.captureBindingSnapshot(applicationContext, host) ?: return
         ensureDeferredLoaded(snap)
@@ -735,13 +759,7 @@ class ProximityService : Service() {
                 "ring" -> {
                     startFindPhoneRing()
                 }
-                "lock_receipt" -> {
-                    val pcName = KeyVault.activePcDisplayName(applicationContext)
-                    confirmedLockReceipt = snap
-                    updatePcLockState(true, pcName = pcName, detail = item.url ?: "电脑已锁屏")
-                    showInboxNotification("电脑已锁屏", "$pcName · ${item.url ?: "已收到锁屏回执"}",
-                        Intent(this, MainActivity::class.java))
-                }
+                "lock_receipt" -> receiveLockReceipt(snap, item)
                 "file" -> {
                     itemHandled = handleInboxFileItem(snap, targetHost, item, isDeferredRetry = false)
                 }
@@ -1052,7 +1070,7 @@ class ProximityService : Service() {
         t?.interrupt()
     }
 
-    private fun maybePushDeviceStatus(host: String) {
+    private fun maybePushDeviceStatus(host: String?) {
         val now = System.currentTimeMillis()
         if (now - lastDeviceStatusPushMs < 30_000L) return
         lastDeviceStatusPushMs = now
@@ -1063,7 +1081,7 @@ class ProximityService : Service() {
             val plugged = statusIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
             val charging = plugged != 0
             val ssid = readCurrentWifiSsid()
-            if (pct >= 0) {
+            if (pct >= 0 && !host.isNullOrBlank()) {
                 InterconnectClient.sendDeviceStatus(
                     context = applicationContext,
                     host = host,
@@ -1072,6 +1090,37 @@ class ProximityService : Service() {
                     wifiSsid = ssid,
                     deviceName = Build.MODEL,
                 )
+            }
+            val inactive = KeyVault.listSavedPcs(applicationContext).filter { !it.unboundByPc }
+                .mapNotNull { KeyVault.captureBindingSnapshotForPc(applicationContext, it) }
+                .filter { it.savedProfileOnly }
+            if (inactive.isNotEmpty()) {
+                nextBackgroundPc %= inactive.size
+                val target = inactive[nextBackgroundPc++]
+                if (backgroundPcPollRunning.compareAndSet(false, true)) {
+                    kotlin.concurrent.thread(name = "SynoBackgroundPc", isDaemon = true) {
+                        try {
+                            val ctx = applicationContext
+                            var address = target.host
+                            val first = if (address.isBlank()) null else
+                                InterconnectClient.sendDeviceStatus(ctx, address, pct, charging, ssid, Build.MODEL, target)
+                            if (first?.ok != true) {
+                                val discovered = KeyVault.discoverPcIpThrottledForBinding(ctx, target)
+                                if (!discovered.isNullOrBlank() && discovered != address) {
+                                    address = discovered
+                                    InterconnectClient.sendDeviceStatus(ctx, address, pct, charging, ssid, Build.MODEL, target)
+                                }
+                            }
+                            if (address.isBlank() || !KeyVault.isBindingCurrent(ctx, target)) return@thread
+                            val after = ctx.getSharedPreferences("lock_receipt_cursors", MODE_PRIVATE)
+                                .getLong(target.pcIdB64, 0L)
+                            val receipts = InterconnectClient.pollPcInbox(ctx, address, 0L, binding = target, lockReceiptAfter = after)
+                            receipts.filter { it.kind == "lock_receipt" }.forEach { receiveLockReceipt(target, it) }
+                        } finally {
+                            backgroundPcPollRunning.set(false)
+                        }
+                    }
+                }
             }
         } catch (_: Exception) {
         }
@@ -2097,7 +2146,8 @@ class ProximityService : Service() {
     } == true
 
     private fun formatPcNotificationText(bleConnected: Boolean): String {
-        val state = if (hasConfirmedLockReceipt()) BtpProtocol.PC_STATE_LOCKED else lastKnownPcLockState
+        val confirmed = hasConfirmedLockReceipt()
+        val state = if (confirmed) BtpProtocol.PC_STATE_LOCKED else lastKnownPcLockState
         val activeName = KeyVault.activePcDisplayName(applicationContext)
         val boundPcs = KeyVault.listSavedPcs(applicationContext).filter { !it.unboundByPc }
         val multiPc = boundPcs.size > 1
@@ -2125,7 +2175,7 @@ class ProximityService : Service() {
         }
         return when (state) {
             BtpProtocol.PC_STATE_UNLOCKED -> "$activeName 已解锁$bleSuffix"
-            BtpProtocol.PC_STATE_LOCKED -> "$activeName 已锁定$bleSuffix"
+            BtpProtocol.PC_STATE_LOCKED -> if (confirmed) "电脑已锁屏" else "$activeName 已锁定$bleSuffix"
             else -> if (bleConnected) "已连接 $activeName · 等待同步电脑状态" else "正在广播，电脑可通过蓝牙确认手机在附近"
         }
     }
@@ -2143,6 +2193,7 @@ class ProximityService : Service() {
         val pollHost = KeyVault.resolvePcIp(this) ?: KeyVault.discoverPcIpThrottled(applicationContext)
         if (pollHost.isNullOrBlank()) {
             if (hasConfirmedLockReceipt() || lastKnownPcLockState == BtpProtocol.PC_STATE_LOCKED) refreshPcNotification()
+            else if (KeyVault.listSavedPcs(applicationContext).any { !it.unboundByPc && pcLockStates.containsKey(it.pcIdB64) }) refreshPcNotification()
             else updateNotification("未检测到电脑")
             return
         }
@@ -2155,6 +2206,7 @@ class ProximityService : Service() {
             updatePcLockState(snap.locked)
         } else {
             if (hasConfirmedLockReceipt() || lastKnownPcLockState == BtpProtocol.PC_STATE_LOCKED) refreshPcNotification()
+            else if (KeyVault.listSavedPcs(applicationContext).any { !it.unboundByPc && pcLockStates.containsKey(it.pcIdB64) }) refreshPcNotification()
             else updateNotification("未检测到电脑")
         }
     }
@@ -2180,9 +2232,9 @@ class ProximityService : Service() {
         if (data.size == BtpProtocol.PC_STATE_LEN &&
             data.copyOfRange(0, BtpProtocol.PC_STATE_LABEL.size).contentEquals(BtpProtocol.PC_STATE_LABEL)
         ) {
-            val state = KeyVault.verifyPcStateSync(this, data) ?: return false
+            val verified = KeyVault.verifyPcStateSync(this, data) ?: return false
+            val state = verified.state
             authenticatedBleDevices.add(deviceAddress)
-            if (state == BtpProtocol.PC_STATE_UNLOCKED) confirmedLockReceipt = null
             Log.i(TAG, "已通过 BLE GATT 同步电脑锁屏状态: ${formatPcLockStateLabel(state)}")
             updatePcLockState(
                 locked = when (state) {
@@ -2191,6 +2243,7 @@ class ProximityService : Service() {
                     else -> null
                 },
                 detail = "BLE 状态同步",
+                pcIdB64 = verified.pcIdB64,
             )
             return true
         }
@@ -2669,15 +2722,22 @@ class ProximityService : Service() {
             detail: String? = null,
             pcIdB64: String? = null,
         ) {
-            if (locked == false) activeInstance?.confirmedLockReceipt = null
+            val service = activeInstance
+            val activeId = service?.applicationContext?.let { ctx -> KeyVault.pcId(ctx)?.let {
+                android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+            } }
+            val isActive = pcIdB64.isNullOrBlank() || pcIdB64 == activeId
+            if (locked == false && isActive) service?.confirmedLockReceipt = null
             val prev = lastKnownPcLockState
             val next = when (locked) {
                 true -> BtpProtocol.PC_STATE_LOCKED
                 false -> BtpProtocol.PC_STATE_UNLOCKED
                 null -> BtpProtocol.PC_STATE_UNKNOWN
             }
-            lastKnownPcLockState = next
-            lastPcSyncMs = System.currentTimeMillis()
+            if (isActive) {
+                lastKnownPcLockState = next
+                lastPcSyncMs = System.currentTimeMillis()
+            }
             val ctx = activeInstance?.applicationContext
             if (ctx != null && locked != null) {
                 val targetB64 = pcIdB64?.takeIf { it.isNotBlank() } ?: KeyVault.pcId(ctx)?.let {

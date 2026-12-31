@@ -525,17 +525,26 @@ public sealed partial class MainWindow : Window
             $"检测源：{modeText}\n离开锁屏：断开 {awaySec:0.###} 秒后触发\n靠近判定：{presentSec:0.###} 秒\n锁屏模式：{dryText}\n最近认证：{_lastPolicyAuth}";
     }
 
-    void ProcessLockReceipts(LogSummary liveSummary)
+    void ProcessLockReceipts()
     {
-        var receiptTimes = liveSummary.LockReceiptTimes ?? new[] { liveSummary.LastLockReceiptUtcMs };
-        var firstRead = _lastSeenLockReceiptUtcMs == 0;
-        foreach (var receiptTime in receiptTimes)
+        lock (_interconnectGate)
         {
-            if (receiptTime <= _lastSeenLockReceiptUtcMs) continue;
-            var ageMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - receiptTime;
-            if (!firstRead || ageMs is >= -16 and <= 30_000)
-                EnqueuePcInbox("lock_receipt", url: liveSummary.LastLockReceiptReason ?? "电脑已锁屏");
-            _lastSeenLockReceiptUtcMs = receiptTime;
+            if (_serviceLockReceiptPath is not { } path || !File.Exists(path)) return;
+            try
+            {
+                var times = System.Text.Json.JsonSerializer.Deserialize<long[]>(File.ReadAllText(path)) ?? [];
+                foreach (var receiptTime in times.Order())
+                {
+                    if (receiptTime <= _lastSeenLockReceiptUtcMs) continue;
+                    EnqueuePcInbox("lock_receipt", url: "电脑已锁屏",
+                        fileId: receiptTime.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    _lastSeenLockReceiptUtcMs = receiptTime;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                System.Diagnostics.Debug.WriteLine($"Service lock receipts could not be read: {ex.GetType().Name}");
+            }
         }
     }
 
@@ -545,11 +554,7 @@ public sealed partial class MainWindow : Window
         if (Interlocked.CompareExchange(ref _pollingLockReceipts, 1, 0) != 0) return;
         try
         {
-            var svc = await Task.Run(() => SystemBridge.GetServiceStatus()).ConfigureAwait(false);
-            if (svc != "运行中") return;
-            var liveSummary = await SystemBridge.TryReadLiveSummaryAsync(_windowCts.Token).ConfigureAwait(false);
-            if (liveSummary is not null)
-                ProcessLockReceipts(liveSummary);
+            await Task.Run(ProcessLockReceipts, _windowCts.Token).ConfigureAwait(false);
         }
         catch { }
         finally
@@ -584,7 +589,7 @@ public sealed partial class MainWindow : Window
                 if (liveSummary is not null)
                 {
                     _usedLogFallbackForOverview = false;
-                    ProcessLockReceipts(liveSummary);
+                    ProcessLockReceipts();
                     if (!Equals(liveSummary, _lastLiveSummary))
                     {
                         _lastLiveSummary = liveSummary;

@@ -2,7 +2,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="SynoConnect"
            Manufacturer="SynoConnect"
-           Version="0.7.212"
+           Version="0.7.214"
            ProductCode="$(var.ProductCode)"
            UpgradeCode="{8C9E5E8A-4D2B-4A31-9B1F-6D4C2A7E1B20}"
            Scope="perMachine"

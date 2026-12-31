@@ -209,6 +209,36 @@ public sealed class ProximityWorker : BackgroundService
             lastLockReceiptUtcMs = Math.Max(lastLockReceiptUtcMs + 1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             lockReceipts.Enqueue(lastLockReceiptUtcMs);
             while (lockReceipts.Count > 16) lockReceipts.Dequeue();
+            PersistLockReceipt(lastLockReceiptUtcMs);
+        }
+
+        static void PersistLockReceipt(long time)
+        {
+            try
+            {
+                if (!new PairingStore().TryLoad(out var pcId, out var key)) return;
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(key);
+                var path = Path.Combine(FileLog.Dir, "lock-receipts-" + Convert.ToHexString(pcId) + ".json");
+                if (FileLog.IsReparsePoint(path)) return;
+                var previous = File.Exists(path)
+                    ? System.Text.Json.JsonSerializer.Deserialize<long[]>(File.ReadAllText(path)) ?? []
+                    : [];
+                var next = previous.Append(time).Distinct().Order().TakeLast(32).ToArray();
+                var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, System.Text.Json.JsonSerializer.Serialize(next));
+                    if (FileLog.HardenFile(temp)) File.Move(temp, path, overwrite: true);
+                }
+                finally
+                {
+                    if (File.Exists(temp)) File.Delete(temp);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                FileLog.Write($"锁屏回执持久化失败: {ex.GetType().Name}");
+            }
         }
 
         bool IsAutoUnlockSuppressed()

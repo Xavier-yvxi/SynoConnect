@@ -71,6 +71,7 @@ public sealed partial class MainWindow : Window
                 msg => AppendInterconnectFeed($"[互联] {msg}"),
                 HandleMirrorStreamAsync,
                 onUdpMove: RemoteInputExecutor.MoveMouse);
+            LoadLockReceiptJournal(pcId);
             try { srv.Start(); }
             catch { srv.Dispose(); throw; }
             _interconnectServer = srv;
@@ -96,7 +97,7 @@ public sealed partial class MainWindow : Window
     sealed record FileMeta(string FileName, long FileSize);
     sealed record UrlMeta(string Url);
     sealed record MediaMeta(byte Action);
-    sealed record PollInboxMeta(long AfterSeq, string? DeviceName = null);
+    sealed record PollInboxMeta(long AfterSeq, string? DeviceName = null, long? LockReceiptAfter = null);
     sealed record AppUpdateCheckMeta(int VersionCode, string? VersionName);
 
     void PruneStaleOnlinePhonesLocked(DateTimeOffset now)
@@ -643,11 +644,13 @@ public sealed partial class MainWindow : Window
             case InterconnectOp.PollPcInbox:
             {
                 long afterSeq = 0;
+                long? lockReceiptAfter = null;
                 string? devName = null;
                 if (!string.IsNullOrEmpty(req.JsonMeta))
                 {
                     var p = JsonSerializer.Deserialize<PollInboxMeta>(req.JsonMeta, InterconnectProtocol.JsonOptions);
                     afterSeq = p?.AfterSeq ?? 0;
+                    lockReceiptAfter = p?.LockReceiptAfter;
                     devName = p?.DeviceName?.Trim();
                 }
                 bool nameUpdated = false;
@@ -662,10 +665,12 @@ public sealed partial class MainWindow : Window
                         _onlinePhones[req.RemoteIp] = (devName, DateTimeOffset.Now);
                     }
                     if (afterSeq > _pcInboxSeq) afterSeq = 0;
-                    items = _pcInbox.Where(x =>
-                        x.Seq > afterSeq &&
+                    items = (lockReceiptAfter.HasValue ? _lockReceiptJournal : _pcInbox.Concat(_lockReceiptJournal)).Where(x =>
+                        (lockReceiptAfter is long receiptCursor
+                            ? (long.TryParse(x.FileId, out var eventId) ? eventId : x.Seq) > receiptCursor
+                            : x.Seq > afterSeq) &&
                         (string.IsNullOrEmpty(x.TargetIp) || string.Equals(x.TargetIp, req.RemoteIp, StringComparison.OrdinalIgnoreCase))
-                    ).ToList();
+                    ).OrderBy(x => x.Seq).ToList();
                 }
                 if (nameUpdated)
                 {
@@ -1083,12 +1088,72 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    readonly List<PcInboxItem> _lockReceiptJournal = [];
+    string? _lockReceiptJournalPath;
+    string? _serviceLockReceiptPath;
+
+    void LoadLockReceiptJournal(byte[] pcId)
+    {
+        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SynoConnect", "LockReceipts");
+        var path = Path.Combine(folder, Convert.ToHexString(pcId) + ".json");
+        lock (_interconnectGate)
+        {
+            if (_lockReceiptJournalPath == path) return;
+            _lockReceiptJournalPath = path;
+            _serviceLockReceiptPath = Path.Combine(SystemBridge.DataDir, "lock-receipts-" + Convert.ToHexString(pcId) + ".json");
+            _lastSeenLockReceiptUtcMs = 0;
+            _lockReceiptJournal.Clear();
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var stored = JsonSerializer.Deserialize<PcInboxItem[]>(File.ReadAllText(path));
+                    if (stored is not null)
+                        _lockReceiptJournal.AddRange(stored.Where(x => x.Kind == "lock_receipt").TakeLast(32));
+                }
+                if (_lockReceiptJournal.Count != 0)
+                    _pcInboxSeq = Math.Max(_pcInboxSeq, _lockReceiptJournal.Max(x => x.Seq));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                System.Diagnostics.Debug.WriteLine($"Lock receipt journal could not be read: {ex.GetType().Name}");
+            }
+        }
+    }
+
+    void PersistLockReceiptJournal()
+    {
+        if (_lockReceiptJournalPath is not { } path) return;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var temp = path + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(_lockReceiptJournal));
+            File.Move(temp, path, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            System.Diagnostics.Debug.WriteLine($"Lock receipt journal could not be saved: {ex.GetType().Name}");
+        }
+    }
+
     void EnqueuePcInbox(string kind, string? url = null, string? fileId = null, string? fileName = null, long fileSize = 0, string? targetIp = null)
     {
         lock (_interconnectGate)
         {
+            if (kind == "lock_receipt" && fileId is not null && _lockReceiptJournal.Any(x => x.FileId == fileId)) return;
             var seq = ++_pcInboxSeq;
-            _pcInbox.Add(new PcInboxItem(seq, kind, url, fileId, fileName, fileSize, targetIp));
+            var item = new PcInboxItem(seq, kind, url, fileId, fileName, fileSize, targetIp);
+            if (kind == "lock_receipt")
+            {
+                _lockReceiptJournal.Add(item);
+                if (_lockReceiptJournal.Count > 32)
+                    _lockReceiptJournal.RemoveAt(0);
+                PersistLockReceiptJournal();
+                return;
+            }
+            _pcInbox.Add(item);
             while (_pcInbox.Count > 100)
             {
                 int evictIdx = _pcInbox.FindIndex(x =>

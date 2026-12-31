@@ -552,13 +552,16 @@ object InterconnectClient {
         host: String,
         afterSeq: Long,
         binding: KeyVault.BindingSnapshot? = null,
+        lockReceiptAfter: Long? = null,
     ): List<PcInboxItem> {
         val devName = phoneDisplayName(context)
         val meta = JSONObject()
             .put("afterSeq", afterSeq)
             .put("deviceName", devName)
+            .put("lockReceiptAfter", lockReceiptAfter)
             .toString()
-        val res = execute(context, host, OP_POLL_PC_INBOX, meta, null, timeoutMs = 3000, binding = binding)
+        val res = execute(context, host, OP_POLL_PC_INBOX, meta, null, timeoutMs = 3000, binding = binding,
+            retryDiscovery = binding?.savedProfileOnly != true, allowDirectFallback = binding?.savedProfileOnly != true)
         if (!res.ok || res.status != STATUS_OK || res.jsonMeta.isNullOrBlank()) return emptyList()
         return try {
             val arr = JSONArray(res.jsonMeta)
@@ -1260,6 +1263,7 @@ object InterconnectClient {
         isCharging: Boolean,
         wifiSsid: String?,
         deviceName: String?,
+        targetBinding: KeyVault.BindingSnapshot? = null,
     ): InterconnectResult {
         val caps = TransportCapabilityDetector.detect(context)
         val meta = JSONObject().apply {
@@ -1271,9 +1275,10 @@ object InterconnectClient {
             put("wifiAwareSupported", caps.wifiAwareSupported)
             put("bluetoothVersion", caps.bluetoothLabel)
         }.toString()
-        val binding = KeyVault.captureBindingSnapshot(context, host)
+        val binding = targetBinding ?: KeyVault.captureBindingSnapshot(context, host)
             ?: return InterconnectResult(ok = false, message = "尚未配对")
-        val result = execute(context, host, OP_DEVICE_STATUS, meta, null, timeoutMs = 4000, binding = binding)
+        val result = execute(context, host, OP_DEVICE_STATUS, meta, null, timeoutMs = 4000, binding = binding,
+            retryDiscovery = !binding.savedProfileOnly, allowDirectFallback = !binding.savedProfileOnly)
         if (result.ok) {
             val model = result.jsonMeta?.let { runCatching { JSONObject(it).optString("computerModel", "") }.getOrNull() }
             if (!model.isNullOrBlank() && KeyVault.updateDefaultPcName(context, binding, model))
