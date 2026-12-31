@@ -115,7 +115,7 @@ object KeyVault {
             return captureBindingSnapshot(ctx, resolvePcIp(ctx) ?: profile?.ip)
         val saved = listSavedPcs(ctx).firstOrNull { it.pcIdB64 == profile.pcIdB64 && !it.unboundByPc }
             ?: return null
-        val host = saved.ip?.takeIf { it.isNotBlank() } ?: return null
+        val host = saved.ip.orEmpty()
         if (!hasKeyForPc(ctx, saved.pcIdB64)) return null
         val id = try {
             android.util.Base64.decode(saved.pcIdB64, android.util.Base64.NO_WRAP)

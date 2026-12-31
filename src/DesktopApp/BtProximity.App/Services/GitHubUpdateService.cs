@@ -23,7 +23,7 @@ public sealed record GitHubUpdateInfo(
 
 public static class GitHubUpdateService
 {
-    public const string CurrentVersion = "0.7.02.14";
+    public const string CurrentVersion = "0.7.02.16";
     public const string DisplayVersion = "0.7.02";
     public const bool IsCurrentPreRelease = false;
     const string GitHubReleasesApi = "https://api.github.com/repos/Xavier-yvxi/SynoConnect/releases?per_page=100";

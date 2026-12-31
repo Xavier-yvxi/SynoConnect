@@ -74,11 +74,25 @@ object InterconnectClient {
     const val STATUS_NO_DATA: Byte = 1
 
     fun notifyPcBeforeUnbinding(context: Context, binding: KeyVault.BindingSnapshot): Boolean {
-        val result = execute(
-            context, binding.host, OP_PHONE_UNBOUND, phoneMeta(context), null,
-            timeoutMs = 1200, binding = binding, retryDiscovery = false,
-        )
-        return result.ok && result.status == STATUS_OK
+        if (!KeyVault.isBindingCurrent(context, binding)) return false
+        val discovered = KeyVault.discoverPcIpThrottledForBinding(context, binding, minIntervalMs = 0)
+        val candidates = linkedSetOf<String>()
+        if (!binding.savedProfileOnly) DirectWifi.host(context)?.let(candidates::add)
+        discovered?.let(candidates::add)
+        if (!binding.savedProfileOnly) KeyVault.resolveLanPcIp(context)?.let(candidates::add)
+        binding.host.takeIf { it.isNotBlank() }?.let(candidates::add)
+        val meta = JSONObject(phoneMeta(context))
+            .put("eventId", java.util.UUID.randomUUID().toString()).toString()
+        for (host in candidates) {
+            if (!KeyVault.isBindingCurrent(context, binding)) return false
+            val result = execute(
+                context, host, OP_PHONE_UNBOUND, meta, null,
+                timeoutMs = 2000, binding = binding, retryDiscovery = false, allowDirectFallback = false,
+            )
+            // Every attempt is authenticated to the same PC and uses the same event ID.
+            if (result.ok && result.status == STATUS_OK) return true
+        }
+        return false
     }
 
     const val MEDIA_PLAY_PAUSE: Byte = 1

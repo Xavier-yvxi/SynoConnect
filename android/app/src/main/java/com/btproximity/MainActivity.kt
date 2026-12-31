@@ -450,7 +450,7 @@ private object KeystoreWorker {
             refreshKeystoreFields(
                 appCtx,
                 v2Generating = false,
-                event = KeystoreEvent.ToastMessage(if (pcNotified) "已取消配对，电脑已收到通知" else "已取消配对，电脑未确认收到通知"),
+                event = KeystoreEvent.ToastMessage(if (pcNotified) "已解绑，电脑已收到通知" else "已在本机解绑，电脑未确认"),
                 clearRemoteStatus = true,
             )
         }
@@ -1349,8 +1349,8 @@ class MainActivity : ComponentActivity() {
                             }
                             runOnUiThread {
                                 if (!isDestroyed && !isFinishing) {
-                                    val notice = if (pcNotified) "对端已收到通知" else "对端未确认收到通知"
-                                    toast("已解绑「${profile.name}」，$notice")
+                                    val notice = if (pcNotified) "已解绑「${profile.name}」，电脑已收到通知" else "已在本机解绑，电脑未确认"
+                                    toast(notice)
                                     refreshState(includeKeystore = true)
                                 }
                             }

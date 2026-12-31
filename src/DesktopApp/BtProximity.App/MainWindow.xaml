@@ -866,6 +866,12 @@
                                          ScrollViewer.VerticalScrollBarVisibility="Auto"
                                          BorderThickness="0"
                                          Background="Transparent" />
+                                <TextBlock Text="解绑记录" local:AppLoc.En="Unbinding history" FontWeight="SemiBold" />
+                                <TextBox x:Name="PhoneUnbindHistoryBox"
+                                         IsReadOnly="True"
+                                         TextWrapping="Wrap"
+                                         MaxHeight="200"
+                                         ScrollViewer.VerticalScrollBarVisibility="Auto" />
                             </StackPanel>
                         </Border>
 

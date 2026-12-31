@@ -34,6 +34,7 @@ public sealed partial class MainWindow : Window
         TxtPhoneBatteryWifi.Text = $"手机状态：等待同步 · Rust 内核：{(rustOk ? "syno_core.dll 已加载" : "托管回退")} · 本机 MAC：{(macs.Count > 0 ? string.Join(", ", macs) : "无")}";
         EnsureDropZoneInitialized();
         _interconnectUiReady = true;
+        RestorePhoneUnbindHistory();
         if (_config.LocalSendEnabled)
         {
             SwLocalSend_Toggled(SwLocalSend, new RoutedEventArgs());
@@ -1039,17 +1040,31 @@ public sealed partial class MainWindow : Window
                         _onlinePhones.Remove(req.RemoteIp);
                     }
                 }
+                name = new string(name.Where(ch => !char.IsControl(ch)).Take(80).ToArray());
                 var message = $"「{name}」已在手机端解除绑定。如需恢复，请在手机上重新扫码。";
-                AppendInterconnectFeed($"[{DateTime.Now:HH:mm:ss}] {message}");
-                var queued = DispatcherQueue.TryEnqueue(() =>
+                Guid? eventId = null;
+                if (!string.IsNullOrWhiteSpace(req.JsonMeta))
+                {
+                    using var meta = JsonDocument.Parse(req.JsonMeta);
+                    if (meta.RootElement.TryGetProperty("eventId", out var value) &&
+                        value.ValueKind == JsonValueKind.String && Guid.TryParse(value.GetString(), out var parsed))
+                        eventId = parsed;
+                }
+                if (!SavePhoneUnbindNotice(eventId, message, out var notice))
+                    return new InterconnectResponse(InterconnectStatus.Rejected, null, null);
+                if (notice is null) return new InterconnectResponse(InterconnectStatus.Ok, null, null);
+                AppendInterconnectFeed(FormatPhoneUnbindNotice(notice));
+                DispatcherQueue.TryEnqueue(() =>
                 {
                     if (_closed) return;
                     RefreshInterconnectTargets();
                     if (PageDevices.Visibility == Visibility.Visible) RefreshDevicesPage();
                     ShowInfoBar(InterconnectStatusBar, true, message);
-                    ShowWindowsToast("SynoConnect", "手机已解除绑定", message, sourceDeviceName: name);
+                    RestorePhoneUnbindHistory();
+                    var toast = ShowWindowsToast("SynoConnect", "手机已解除绑定", message, sourceDeviceName: name);
+                    if (!toast.Ok) ShowInfoBar(InterconnectStatusBar, true, message + " 系统弹窗未送出，可查看下方解绑记录。");
                 });
-                return new InterconnectResponse(queued ? InterconnectStatus.Ok : InterconnectStatus.Rejected, null, null);
+                return new InterconnectResponse(InterconnectStatus.Ok, null, null);
             }
             case InterconnectOp.RemoteInput:
             {
@@ -1207,6 +1222,68 @@ public sealed partial class MainWindow : Window
             selectedIdx = _interconnectTargetIps.Count - 1;
         }
         CmbInterconnectTarget.SelectedIndex = selectedIdx;
+    }
+
+    sealed record PhoneUnbindNotice(Guid? EventId, DateTimeOffset Time, string Message);
+
+    static string PhoneUnbindHistoryPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SynoConnect", "phone-unbind-history.json");
+
+    static string FormatPhoneUnbindNotice(PhoneUnbindNotice notice) =>
+        $"[{notice.Time.ToLocalTime():MM-dd HH:mm:ss}] {notice.Message}";
+
+    static List<PhoneUnbindNotice> ReadPhoneUnbindHistory(string path) =>
+        File.Exists(path) ? JsonSerializer.Deserialize<List<PhoneUnbindNotice>>(File.ReadAllText(path)) ?? [] : [];
+
+    bool SavePhoneUnbindNotice(Guid? eventId, string message, out PhoneUnbindNotice? notice)
+    {
+        notice = null;
+        lock (_interconnectGate)
+        {
+            var path = PhoneUnbindHistoryPath;
+            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                var history = ReadPhoneUnbindHistory(path);
+                if (eventId.HasValue && history.Any(x => x.EventId == eventId)) return true;
+                var record = new PhoneUnbindNotice(eventId, DateTimeOffset.UtcNow, message);
+                history.Add(record);
+                File.WriteAllText(temp, JsonSerializer.Serialize(history.TakeLast(30)));
+                File.Move(temp, path, overwrite: true);
+                notice = record;
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                System.Diagnostics.Debug.WriteLine($"Unbind history could not be saved: {ex.GetType().Name}");
+                return false;
+            }
+            finally
+            {
+                try { File.Delete(temp); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    void RestorePhoneUnbindHistory()
+    {
+        try
+        {
+            List<PhoneUnbindNotice> history;
+            lock (_interconnectGate)
+                history = ReadPhoneUnbindHistory(PhoneUnbindHistoryPath);
+            PhoneUnbindHistoryBox.Text = history.Count == 0
+                ? AppLoc.T("暂无解绑记录", "No unbinding records")
+                : string.Join(Environment.NewLine, history.TakeLast(30).Reverse().Select(FormatPhoneUnbindNotice));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            PhoneUnbindHistoryBox.Text = AppLoc.T("无法读取解绑记录", "Unable to read unbinding history");
+            System.Diagnostics.Debug.WriteLine($"Unbind history could not be loaded: {ex.GetType().Name}");
+        }
     }
 
     void AppendInterconnectFeed(string line)
